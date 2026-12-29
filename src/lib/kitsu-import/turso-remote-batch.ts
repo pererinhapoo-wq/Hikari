@@ -1,4 +1,4 @@
-import { createClient, type Client, type InStatement } from "@libsql/client/node";
+import { createClient, type Client, type InStatement, type InValue } from "@libsql/client/node";
 import type { FourDbLogicalName } from "./offline-four-db";
 
 export interface TursoTargetConfig {
@@ -128,7 +128,7 @@ const INSERT_PRIMARY_KEYS: Readonly<Record<string, readonly string[]>> = {
   public_anime_alias_projection: ["old_id"], public_episode_projection: ["episode_id"],
 };
 
-interface ParsedInsert { table: string; columns: string[]; args: unknown[]; }
+interface ParsedInsert { table: string; columns: string[]; args: InValue[]; }
 
 function parseOfflineInsert(statement: InStatement): ParsedInsert {
   if (typeof statement === "string") throw new Error("Reconciliação aceita somente INSERT parametrizado.");
@@ -137,13 +137,15 @@ function parseOfflineInsert(statement: InStatement): ParsedInsert {
   const table = match[1]!;
   const columns = match[2]!.split(",").map((column) => column.trim().replace(/^"|"$/g, ""));
   const valueTokens = match[3]!.split(",").map((value) => value.trim());
-  const suppliedArgs = statement.args ?? [];
+  const rawArgs = statement.args ?? [];
+  if (!Array.isArray(rawArgs)) throw new Error("Reconciliação aceita somente parâmetros posicionais.");
+  const suppliedArgs = rawArgs as InValue[];
   if (!INSERT_PRIMARY_KEYS[table] || columns.length === 0 || columns.length !== valueTokens.length ||
       new Set(columns).size !== columns.length ||
       columns.some((column) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(column))) {
     throw new Error("INSERT não reconhecido ou incompleto para reconciliação: " + table + ".");
   }
-  const args: unknown[] = [];
+  const args: InValue[] = [];
   let argIndex = 0;
   for (const token of valueTokens) {
     if (token === "?") {
