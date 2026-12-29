@@ -85,15 +85,15 @@ export const EXPECTED_OFFLINE_VOLUMES = {
   },
   episodes: {
     seasons: 22_767,
-    episodes: 293_050,
+    episodes: 293_052,
     rawAuditKitsuEpisodes: 293_100,
-    totalNormalized: 315_817,
+    totalNormalized: 315_819,
   },
   publicRead: {
     publicAnimeProjection: 22_669,
     publicAnimeAliasProjection: 22_669,
-    publicEpisodeProjection: 293_050,
-    total: 338_388,
+    publicEpisodeProjection: 293_052,
+    total: 338_390,
   },
 } as const;
 
