@@ -2904,6 +2904,9 @@ export async function prepareOfflineStagingStatementSource(
   }
 
   const quotedPk = primaryKeyColumns.map(quoteStagingIdentifier);
+  // Force a binary total order even when a column declares a non-binary
+  // default collation that differs from the primary-key index collation.
+  const orderedPk = quotedPk.map((column) => `${column} COLLATE BINARY`);
   const nullPredicate = quotedPk.map((column) => `${column} IS NULL`).join(" OR ");
   const nullResult = await source.execute(
     `SELECT 1 FROM ${quotedTable} WHERE ${nullPredicate} LIMIT 1`,
@@ -2932,8 +2935,8 @@ export async function prepareOfflineStagingStatementSource(
       if (cursor) {
         const alternatives: string[] = [];
         for (let index = 0; index < quotedPk.length; index += 1) {
-          const equalPrefix = quotedPk.slice(0, index).map((column) => `${column} = ?`);
-          const greater = `${quotedPk[index]} > ?`;
+          const equalPrefix = orderedPk.slice(0, index).map((column) => `${column} = ?`);
+          const greater = `${orderedPk[index]} > ?`;
           alternatives.push(`(${[...equalPrefix, greater].join(" AND ")})`);
           for (let prefix = 0; prefix < index; prefix += 1) args.push(cursor[prefix]!);
           args.push(cursor[index]!);
@@ -2942,7 +2945,7 @@ export async function prepareOfflineStagingStatementSource(
       }
       args.push(pageSize);
       const page = await source.execute({
-        sql: `SELECT ${columns.map(quoteStagingIdentifier).join(", ")} FROM ${quotedTable}${whereSql} ORDER BY ${quotedPk.join(", ")} LIMIT ?`,
+        sql: `SELECT ${columns.map(quoteStagingIdentifier).join(", ")} FROM ${quotedTable}${whereSql} ORDER BY ${orderedPk.join(", ")} LIMIT ?`,
         args,
       });
       if (page.rows.length === 0) break;
