@@ -31,9 +31,11 @@ import {
   readSocialDatabaseUrl,
 } from "@/lib/social-db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getCatalogSql } from "@/lib/catalog-db";
 import {
   fetchProfileByUserId,
   fetchProfileMapByUserIds,
+  getProfileSql,
   fetchProfilePrivacyByUserId,
   resolveProfileSql,
 } from "@/lib/profile-db";
@@ -1473,9 +1475,18 @@ export async function executeGetPublicProfileBundle(
       : Promise.resolve(0),
     getMutualBlockedUserIds(sql, row.userId, viewerUserId),
     canFetchTracking
-      ? executeGetPublicTrackingStatsSummary(sql, row.userId, viewerUserId, {
-          privacy,
-        }).catch((err) => {
+      ? (async () => {
+          const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
+            getProfileSql(),
+            getCatalogSql(),
+          ]);
+          return executeGetPublicTrackingStatsSummary(
+            trackingProfileSql,
+            row.userId,
+            viewerUserId,
+            { privacy, catalogSql: trackingCatalogSql },
+          );
+        })().catch((err) => {
           trackingStatsFailed = true;
           console.warn(
             "[profile] Falha parcial ao carregar Anime Stats no perfil público:",
@@ -1612,7 +1623,17 @@ export async function executeGetAccountProfileBundle(
         profileSqlOverride,
       ),
       executeGetReceivedFollowRequestsCount(sql, cleanUserId, socialSqlOverride),
-      executeGetMyTrackingStatsSummary(sql, cleanUserId),
+      (async () => {
+        const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
+          getProfileSql(),
+          getCatalogSql(),
+        ]);
+        return executeGetMyTrackingStatsSummary(
+          trackingProfileSql,
+          cleanUserId,
+          trackingCatalogSql,
+        );
+      })(),
       executeGetMyProfileFavorites(sql, cleanUserId, {}),
     ]);
 
