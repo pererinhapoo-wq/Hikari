@@ -788,6 +788,7 @@ export async function executeClearEpisodeProgress(
     sql,
     resolved.candidateIds,
     episodeId,
+    episodesSql,
   );
 
   const query = `
