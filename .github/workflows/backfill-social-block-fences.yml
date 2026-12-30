@@ -1,0 +1,91 @@
+name: Backfill SOCIAL Block Fences (CORE -> SOCIAL)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modo de execução (dry-run é somente leitura; apply transfere bloqueios ativos)"
+        required: true
+        type: choice
+        default: "dry-run"
+        options:
+          - "dry-run"
+          - "apply"
+      confirm_backfill:
+        description: "Para apply, digite exatamente BACKFILL_SOCIAL_BLOCK_FENCES"
+        required: true
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backfill-social-block-fences
+  cancel-in-progress: false
+
+jobs:
+  backfill-social-block-fences:
+    name: Controlled block fence backfill
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate explicit mode and confirmation
+        env:
+          EXECUTION_MODE: ${{ inputs.mode }}
+          CONFIRM_BACKFILL: ${{ inputs.confirm_backfill }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${EXECUTION_MODE}" != "dry-run" && "${EXECUTION_MODE}" != "apply" ]]; then
+            echo "::error::Modo inválido."
+            exit 1
+          fi
+          if [[ "${EXECUTION_MODE}" == "apply" && "${CONFIRM_BACKFILL}" != "BACKFILL_SOCIAL_BLOCK_FENCES" ]]; then
+            echo "::error::Apply bloqueado: digite exatamente BACKFILL_SOCIAL_BLOCK_FENCES."
+            exit 1
+          fi
+          echo "::notice::Modo ${EXECUTION_MODE} validado."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate CORE and SOCIAL secrets
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${DATABASE_URL:-}" ]]; then
+            echo "::error::DATABASE_URL (CORE) ausente."
+            exit 1
+          fi
+          if [[ -z "${DATABASE_URL_SOCIAL:-}" ]]; then
+            echo "::error::DATABASE_URL_SOCIAL (SOCIAL) ausente."
+            exit 1
+          fi
+          echo "::notice::Secrets CORE e SOCIAL presentes (valores mascarados)."
+
+      - name: Run read-only dry-run audit
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+        run: node scripts/backfill-social-block-fences.mjs --dry-run
+
+      - name: Apply transactional backfill (apply mode only)
+        if: inputs.mode == 'apply'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          SOCIAL_BLOCK_FENCE_BACKFILL_CONFIRM: ${{ inputs.confirm_backfill }}
+        run: node scripts/backfill-social-block-fences.mjs --apply

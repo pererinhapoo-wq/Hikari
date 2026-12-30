@@ -1,0 +1,56 @@
+name: Validate SOCIAL block fence cutover
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/backfill-social-block-fences.mjs"
+      - "scripts/backfill-social-block-fences.test.mjs"
+      - "src/lib/profile-block-follow-preservation.test.ts"
+      - "src/lib/neon-core-isolation-final.test.ts"
+      - "src/lib/social-mutations.ts"
+      - "src/lib/social-queries.ts"
+      - "src/lib/profile.functions.ts"
+      - "src/lib/profile-tracking.functions.ts"
+      - "src/lib/notifications.functions.ts"
+      - "src/lib/notification-create.server.ts"
+      - "src/lib/social-outbox.ts"
+      - "src/lib/db-registry.ts"
+      - "src/routes/api/comments.ts"
+      - "src/routes/api/comments.like.ts"
+      - "src/routes/api/cron.social-outbox.ts"
+      - "src/lib/ban-and-episode-notifications.test.ts"
+      - "src/lib/db-registry-comments-cu.test.ts"
+      - "src/lib/comments-maintenance-write-lock.test.ts"
+      - "migrations/social/**"
+      - ".github/workflows/validate-social-block-fence-cutover.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-backfill-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test CORE-to-SOCIAL block fence planner
+        run: npm run test:social-block-fences
+
+      - name: Test block, unblock and privacy integration across isolated databases
+        run: npx tsx --test src/lib/profile-block-follow-preservation.test.ts
+
+      - name: Test comments and notification block isolation
+        run: npx tsx --test src/lib/ban-and-episode-notifications.test.ts src/lib/db-registry-comments-cu.test.ts src/lib/comments-maintenance-write-lock.test.ts

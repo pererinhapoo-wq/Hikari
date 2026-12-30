@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware, optionalAuthMiddleware } from "@/lib/auth/middleware";
-import { getLegacyCoreSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getSocialSql } from "@/lib/social-db";
 import { getProfileSql } from "@/lib/profile-db";
 import { getCatalogSql } from "@/lib/catalog-db";
 import { getEpisodeSql } from "@/lib/episode-db";
@@ -77,11 +78,9 @@ async function getTrackingPrivacySql(
   viewerId: string | null,
   ownerId: string,
 ): Promise<Sql> {
-  // Dependência provisória e isolada: user_block ainda pertence ao CORE.
-  // Tracking e metadados são lidos/gravados somente nos bancos proprietários.
-  return viewerId && viewerId !== ownerId
-    ? getLegacyCoreSql("Verificação de bloqueio do perfil")
-    : profileSql;
+  // A privacidade entre usuários consulta as cercas ativas no SOCIAL.
+  // Dono/visitante anônimo não precisam abrir outra conexão.
+  return viewerId && viewerId !== ownerId ? getSocialSql() : profileSql;
 }
 
 /**

@@ -60,6 +60,41 @@ async function createIsolatedCommentsTestDb(): Promise<{
   return { commentsPg, commentsSql: wrapExec(commentsPg) };
 }
 
+async function createIsolatedSocialTestDb(): Promise<{
+  socialPg: PGlite;
+  socialSql: Sql;
+}> {
+  const socialPg = new PGlite();
+  const dir = path.join(process.cwd(), "migrations", "social");
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  for (const file of files) {
+    await socialPg.exec(fs.readFileSync(path.join(dir, file), "utf8"));
+  }
+  const wrapSocialExec = (exec: Pick<PGlite, "query">): Sql => {
+    const fn = (async <T = Record<string, unknown>>(
+      strings: TemplateStringsArray,
+      ...values: unknown[]
+    ): Promise<T[]> => {
+      let query = strings[0];
+      const params: unknown[] = [];
+      for (let i = 0; i < values.length; i++) {
+        params.push(values[i]);
+        query += `${params.length}${strings[i + 1]}`;
+      }
+      const result = await exec.query<T>(query, params);
+      return result.rows;
+    }) as unknown as Sql;
+    fn.query = async <T = Record<string, unknown>>(text: string, params: unknown[] = []) => {
+      const result = await exec.query<T>(text, params);
+      return result.rows;
+    };
+    fn.transaction = <T>(callback: (tx: Sql) => Promise<T>) =>
+      socialPg.transaction((tx) => callback(wrapSocialExec(tx)));
+    return fn;
+  };
+  return { socialPg, socialSql: wrapSocialExec(socialPg) };
+}
+
 describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${dbSource})`, () => {
   const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const adminId = `notif-admin-${runId}`;
@@ -77,12 +112,18 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
   let commentsSql: Sql;
   let profilePg: PGlite | null = null;
   let profileSql: Sql;
+  let socialPg: PGlite | null = null;
+  let socialSql: Sql;
 
   before(async () => {
     const sql = await getSql();
     const isolated = await createIsolatedCommentsTestDb();
     commentsPg = isolated.commentsPg;
     commentsSql = isolated.commentsSql;
+
+    const isolatedSocial = await createIsolatedSocialTestDb();
+    socialPg = isolatedSocial.socialPg;
+    socialSql = isolatedSocial.socialSql;
 
     profilePg = new PGlite();
     await profilePg.exec(
@@ -220,6 +261,10 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       await profilePg.close();
       profilePg = null;
     }
+  });
+
+  after(async () => {
+    if (socialPg) await socialPg.close();
   });
 
   it("1 & 3. Banimento temporário notifica apenas o usuário banido com motivo e duração/término", async () => {
@@ -394,8 +439,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
     const [b1, b2, n1, c1] = await Promise.all([
       getActiveUserBan(sql, userCId, Date.now()),
       getActiveUserBan(sql, userCId, Date.now()),
-      executeGetNotifications(sql, userCId, undefined, undefined, commentsSql, profileSql),
-      executeGetUnreadNotificationCount(sql, userCId, commentsSql),
+      executeGetNotifications(sql, userCId, undefined, socialSql, commentsSql, profileSql),
+      executeGetUnreadNotificationCount(sql, userCId, commentsSql, socialSql),
     ]);
 
     assert.equal(b1, null);
@@ -429,7 +474,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       message: "Banimento encerrado: duplicata",
       dedupKey: `ban_ended:${userCId}:${expiredBan.banId}`,
       bypassLock: true,
-    });
+    }, socialSql);
+
     assert.equal(retryRes.success, false);
     assert.equal(retryRes.reason, "duplicate");
 
@@ -543,7 +589,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       episodeTitle: "Episódio Manual",
       episodeNumber: 1,
       publisherId: userAId,
-    });
+    }, socialSql);
+
     assert.equal(resManual.resolvedAuthorId, userAId);
     assert.ok(resManual.excludedUserIds.includes(userAId));
 
@@ -580,7 +627,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       episodeTitle: "Episódio Cadastrado por A e Publicado por Admin2",
       episodeNumber: 2,
       publisherId: admin2Id, // outro usuário logado na publicação!
-    });
+    }, socialSql);
+
 
     assert.equal(resCross.resolvedAuthorId, userAId);
     assert.ok(resCross.excludedUserIds.includes(userAId));
@@ -613,7 +661,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       message: "Tentativa direta para o autor do episódio",
       animeId,
       episodeId: epCrossAdminId,
-    });
+    }, socialSql);
+
     assert.equal(directSelfAttempt.success, false);
     assert.equal(directSelfAttempt.reason, "self_episode_author");
   });
@@ -626,7 +675,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       actorId: userOtherId,
       type: "new_follower",
       message: "Outro Usuário começou a seguir você.",
-    });
+    }, socialSql);
+
     assert.equal(followRes.success, true);
 
     const replyRes = await executeCreateNotification(sql, {
@@ -637,7 +687,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       commentId: replyId,
       animeId,
       episodeId: epManualId,
-    });
+    }, socialSql);
+
     assert.equal(replyRes.success, true);
 
     const likeRes = await executeCreateNotification(sql, {
@@ -648,14 +699,15 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       commentId,
       animeId,
       episodeId: epManualId,
-    });
+    }, socialSql);
+
     assert.equal(likeRes.success, true);
 
     const listBefore = await executeGetNotifications(
       sql,
       userCId,
       { limit: 50 },
-      undefined,
+      socialSql,
       commentsSql,
       profileSql,
     );
@@ -663,6 +715,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       sql,
       userCId,
       commentsSql,
+      socialSql,
     );
 
     assert.equal(listBefore.unreadCount, countBefore.unreadCount);
@@ -684,6 +737,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
         sql,
         userCId,
         commentsSql,
+        socialSql,
       );
       assert.equal(countAfter.unreadCount, countBefore.unreadCount - 1);
     }

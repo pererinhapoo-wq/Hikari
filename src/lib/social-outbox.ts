@@ -357,7 +357,7 @@ async function dispatchEventToCore(
         actorId,
         type: "new_follower",
         message: `${actorName} começou a seguir você.`,
-      });
+      }, socialSql);
       return { success: true };
     }
 
@@ -372,7 +372,7 @@ async function dispatchEventToCore(
         actorId,
         type: "follow_request",
         message: `${actorName} solicitou para seguir você.`,
-      });
+      }, socialSql);
       return { success: true };
     }
 
@@ -388,7 +388,7 @@ async function dispatchEventToCore(
         actorId,
         type: "follow_accept",
         message: `${actorName} aceitou sua solicitação para seguir.`,
-      });
+      }, socialSql);
       // Clean up the initial follow_request notification in CORE
       await coreSql`
         DELETE FROM "notification"

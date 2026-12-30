@@ -45,6 +45,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       "src/lib/profile-favorites.functions.ts",
       "src/lib/profile-lists.functions.ts",
       "src/lib/profile-tracking.functions.ts",
+      "src/lib/social-queries.ts",
       "src/lib/profile-playback.functions.ts",
       "src/lib/notifications.functions.ts",
       "src/lib/social-mutations.ts",
@@ -53,6 +54,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       "src/routes/api/comments.ts",
       "src/routes/api/comments.edit.ts",
       "src/routes/api/comments.like.ts",
+      "src/lib/notification-create.server.ts",
       "src/routes/api/comments.moderation.ts",
       "src/routes/api/admin/comments.ts",
       "src/routes/api/admin/comment-reports.ts",
@@ -76,15 +78,48 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
           /JOIN "catalog_anime"/,
           "tracking must hydrate CATALOG metadata separately from PROFILE rows",
         );
-        assert.equal(
-          (content.match(/getLegacyCoreSql\(/g) ?? []).length,
-          1,
-          "tracking may only retain the isolated CORE user_block privacy check",
+        assert.doesNotMatch(
+          content,
+          /getLegacyCoreSql/,
+          "tracking privacy and user data must not fall back to legacy CORE",
+        );
+        assert.match(content, /getSocialSql/);
+      }
+      if (file === "src/lib/profile.functions.ts") {
+        assert.doesNotMatch(
+          content,
+          /\bfrom\s+"user_block"/i,
+          "profile privacy and block management must read SOCIAL block fences, never CORE user_block",
+        );
+      }
+      if (file === "src/lib/notifications.functions.ts") {
+        assert.doesNotMatch(
+          content,
+          /\bfrom\s+"user_block"/i,
+          "notification actor filtering must use SOCIAL block fences",
+        );
+      }
+      if (
+        file === "src/routes/api/comments.ts" ||
+        file === "src/routes/api/comments.like.ts" ||
+        file === "src/lib/notification-create.server.ts"
+      ) {
+        assert.doesNotMatch(
+          content,
+          /\bfrom\s+"user_block"/i,
+          "comments and notification creation must use SOCIAL block fences, not CORE user_block",
         );
         assert.match(
           content,
-          /function getTrackingPrivacySql[\s\S]*?getLegacyCoreSql\("Verificação de bloqueio do perfil"\)/,
-          "the remaining CORE call must be isolated to the legacy user_block privacy check",
+          /getSocialSql|social-queries/,
+          "the module must explicitly use the SOCIAL database for block checks",
+        );
+      }
+      if (file === "src/lib/social-mutations.ts") {
+        assert.doesNotMatch(
+          content,
+          /readLiveCoreBlockStatesCombined|readLiveCoreBlockState\(|assertNoLiveCoreBlockAndSyncFenceInTx|\bfrom\s+"user_block"/i,
+          "social interaction authorization must use SOCIAL block fences",
         );
       }
       if (file === "src/lib/storage/blob-cleanup.server.ts") {
@@ -107,6 +142,44 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
         `${file} ainda faz fallback para getSql quando deps.getSql não é fornecido`,
       );
     }
+  });
+
+  it("bloqueios ativos têm SOCIAL como fonte e o cron não executa mais reconciliação CORE -> SOCIAL", () => {
+    const registry = readFileSync("src/lib/db-registry.ts", "utf8");
+    assert.match(registry, /blocks:\s*"social"/);
+    assert.match(
+      registry,
+      /SOCIAL_DATABASE_SPEC[\s\S]*?"social_block_fences"/,
+      "SOCIAL precisa exigir social_block_fences no registry",
+    );
+
+    const cron = readFileSync("src/routes/api/cron.social-outbox.ts", "utf8");
+    assert.doesNotMatch(
+      cron,
+      /processCoreBlockOutboxBatch|reconcileCoreBlockOutbox|recoverStaleCoreBlockOutboxLocks/,
+      "o cron não pode mais reprocessar o antigo estado de bloqueios do CORE",
+    );
+
+    const socialMutations = readFileSync("src/lib/social-mutations.ts", "utf8");
+    assert.doesNotMatch(
+      socialMutations,
+      /\bfrom\s+"user_block"|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/i,
+      "mutations sociais devem autorizar interações usando as cercas do SOCIAL",
+    );
+
+    const profile = readFileSync("src/lib/profile.functions.ts", "utf8");
+    assert.doesNotMatch(
+      profile,
+      /\bfrom\s+"user_block"/i,
+      "privacidade e gestão de bloqueios de perfil não podem consultar user_block no CORE",
+    );
+
+    const notifications = readFileSync("src/lib/notifications.functions.ts", "utf8");
+    assert.doesNotMatch(
+      notifications,
+      /\bfrom\s+"user_block"/i,
+      "notificações devem filtrar atores bloqueados usando SOCIAL",
+    );
   });
 
   it("catálogo, calendário e episódios de hoje não dependem de getSql()", () => {
