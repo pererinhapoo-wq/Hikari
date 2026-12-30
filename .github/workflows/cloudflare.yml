@@ -128,8 +128,7 @@ jobs:
             TURSO_CATALOG_PRIMARY_DATABASE_URL \
             TURSO_CATALOG_PRIMARY_AUTH_TOKEN \
             TURSO_EPISODES_DATABASE_URL \
-            TURSO_EPISODES_AUTH_TOKEN \
-            TURSO_CATALOG_PRIMARY_AUTH_TOKEN; do
+            TURSO_EPISODES_AUTH_TOKEN; do
             if [ -z "${!secret_name}" ]; then
               echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
               exit 1
