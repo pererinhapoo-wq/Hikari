@@ -129,7 +129,7 @@ jobs:
             TURSO_CATALOG_PRIMARY_AUTH_TOKEN \
             TURSO_EPISODES_DATABASE_URL \
             TURSO_EPISODES_AUTH_TOKEN \
-            TURSO_EPISODES_AUTH_TOKEN; do
+            TURSO_CATALOG_PRIMARY_AUTH_TOKEN; do
             if [ -z "${!secret_name}" ]; then
               echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
               exit 1
@@ -164,7 +164,7 @@ jobs:
             TURSO_PUBLIC_READ_AUTH_TOKEN; do
             if printf '%s' "$secrets_json" | jq -e --arg name "$secret_name" '.[] | select(.name == $name)' >/dev/null; then
               echo "Removendo ${secret_name} do Worker hikari"
-              yes | npx wrangler secret delete "${secret_name}" --name hikari
+              npx wrangler secret delete "${secret_name}" --name hikari </dev/null
             else
               echo "${secret_name} já está ausente no Worker hikari"
             fi
