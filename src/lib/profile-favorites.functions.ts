@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware, optionalAuthMiddleware } from "@/lib/auth/middleware";
-import { assertLegacyCoreEnabled, getLegacyCoreSql, withTransaction, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import {
@@ -963,11 +963,9 @@ export async function executeAddProfileFavorite(
     (await import("@/lib/profile-db")).getProfileSql(),
     (await import("@/lib/catalog-db")).getCatalogSql(),
   ]);
-  return (await import("@/lib/profile-db")).withProfileTransaction(async (tx) => {
-    const sql = tx;
-
-    // 1. Verifica se a entidade existe no catálogo (com resolução canônica e reativação segura dentro da transação)
-    const { canonicalId } = await assertCatalogEntityExists(
+  const { canonicalId } = await (await import("@/lib/db-registry")).withDatabaseTransaction(
+    "catalog",
+    (catalogTx) => assertCatalogEntityExists(
       targetType,
       targetId,
       {
@@ -976,9 +974,13 @@ export async function executeAddProfileFavorite(
         studio: studioSnapshot,
         person: personSnapshot,
       },
-      catalogSql,
-    );
-    const finalTargetId = canonicalId || targetId;
+      catalogTx,
+    ),
+  );
+  const finalTargetId = canonicalId || targetId;
+
+  return (await import("@/lib/profile-db")).withProfileTransaction(async (tx) => {
+    const sql = tx;
 
     let candidateAnimeIds: string[] = [];
     let animeSnapshotJson: string | null = null;
@@ -1676,7 +1678,9 @@ async function resolveProfileFavoritesForUser(
 
   const items = [...animeResolvedItems, ...nonAnimeItems];
   const grouped = createEmptyFavoritesGrouped();
-  for (const item of items) grouped[item.targetType].push(item);
+  for (const item of items) {
+    if (grouped[item.targetType]) grouped[item.targetType].push(item);
+  }
   return {items,grouped};
 }
 
