@@ -840,7 +840,7 @@ function AdminTursoImportPage() {
     if (!snapshots) return;
     setSchemaCheckLoading(true);
     setVerifyResult(null);
-    appendLog("Comparando os 4 schemas locais com os destinos Turso (catálogo principal 2; demais bancos sem alteração), somente leitura...");
+    appendLog("Comparando os schemas e aplicando somente o ajuste necessário no catálogo principal 2; os demais bancos não são acessados...");
     try {
       const result = await requestTursoSchemaCheck(snapshots, getBearerToken);
       setSchemaCheck(result);
