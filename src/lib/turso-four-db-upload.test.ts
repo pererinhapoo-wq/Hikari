@@ -17,6 +17,8 @@ import {
   stagingTableName,
   type FourDbLogicalName,
   type LocalDbSnapshot,
+  type PrepareGenerationRequest,
+  type PrepareGenerationResponse,
   type SchemaObjectEntry,
   type TursoUploadCheckpoint,
 } from "./turso-four-db-upload";
@@ -311,6 +313,28 @@ async function createTestHarness(): Promise<TestHarness> {
   };
 }
 
+async function prepareAllFourDbs(
+  request: Omit<PrepareGenerationRequest, "db">,
+  deps: TursoServerDependencies,
+): Promise<PrepareGenerationResponse> {
+  const results: PrepareGenerationResponse["results"] = [];
+  const blockers: string[] = [];
+  for (const db of FOUR_DB_TARGET_NAMES) {
+    const response = await runFourDbPrepareGeneration({ ...request, db }, deps);
+    results.push(...response.results);
+    blockers.push(...response.blockers);
+  }
+  return {
+    ok: blockers.length === 0 && results.length === FOUR_DB_TARGET_NAMES.length && results.every((result) => result.ok),
+    runId: request.runId,
+    genSuffix: results[0]?.genSuffix ?? await deriveGenerationSuffix(request.runId),
+    sourceFingerprintSha256: request.sourceFingerprintSha256,
+    liveDataTouched: false,
+    results,
+    blockers,
+  };
+}
+
 test("target validation enforces distinct Turso hostnames and rejects missing credentials", () => {
   const validEnv = {
     TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://hikari-catalog-principal-org.aws-sa-east-1.turso.io",
@@ -435,7 +459,7 @@ test("staging isolation, idempotent replay, hash mismatch conflict, and intact l
     });
     const fp = await h.fingerprint(snapshots);
 
-    const prep = await runFourDbPrepareGeneration(
+    const prep = await prepareAllFourDbs(
       { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
       h.deps,
     );
@@ -533,7 +557,7 @@ test("verify-staging blocks publication on cross-DB orphans and orphaned live ep
     });
     const fp = await h.fingerprint(snapshots);
     assert.equal(
-      (await runFourDbPrepareGeneration(
+      (await prepareAllFourDbs(
         { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
         h.deps,
       )).ok,
