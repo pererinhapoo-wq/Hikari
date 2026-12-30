@@ -70,6 +70,7 @@ export const SOCIAL_DATABASE_SPEC: DatabaseSpec = {
     "social_outbox_events",
     "social_ledger_events",
     "social_checkpoints",
+    "social_block_fences",
   ],
   poolMax: 10,
 };
