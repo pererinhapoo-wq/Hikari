@@ -1,4 +1,6 @@
 import type { Sql } from "@/lib/db";
+import { getSocialSql } from "@/lib/social-db";
+import { isBlockedEitherDirection } from "@/lib/social-queries";
 
 export type NotificationType =
   | "new_follower"
@@ -91,13 +93,14 @@ function isForeignKeyViolation(err: unknown): boolean {
  * Criação atômica de notificação com validação de:
  * 1. Não gerar auto-notificações (actorId === userId).
  * 2. Não notificar o autor real de um episódio sobre o episódio que ele próprio cadastrou/publicou.
- * 3. Bloqueio mútuo via user_block em qualquer direção.
+ * 3. Bloqueio mútuo via cercas ativas do SOCIAL em qualquer direção.
  * 4. Deduplicação persistente no PostgreSQL via UNIQUE ("dedupKey") e ON CONFLICT.
  * 5. Mutex em memória (notificationLocks) como otimização local adicional.
  */
 export async function executeCreateNotification(
   sql: Sql,
   params: CreateNotificationParams,
+  socialSqlOverride?: Sql,
 ): Promise<{ success: boolean; notificationId?: string; reason?: string }> {
   const cleanUserId = typeof params.userId === "string" ? params.userId.trim() : "";
   const cleanActorId =
@@ -122,7 +125,7 @@ export async function executeCreateNotification(
   const dedupKey = buildNotificationDedupKey(normalizedParams);
 
   if (normalizedParams.bypassLock) {
-    return executeCreateNotificationInternal(sql, normalizedParams, dedupKey);
+    return executeCreateNotificationInternal(sql, normalizedParams, dedupKey, socialSqlOverride);
   }
 
   const lockKey = dedupKey;
@@ -135,7 +138,7 @@ export async function executeCreateNotification(
 
   await previous;
   try {
-    return await executeCreateNotificationInternal(sql, normalizedParams, dedupKey);
+    return await executeCreateNotificationInternal(sql, normalizedParams, dedupKey, socialSqlOverride);
   } finally {
     release();
     if (notificationLocks.get(lockKey) === current) {
@@ -148,6 +151,7 @@ async function executeCreateNotificationInternal(
   sql: Sql,
   params: CreateNotificationParams,
   dedupKey: string,
+  socialSqlOverride?: Sql,
 ): Promise<{ success: boolean; notificationId?: string; reason?: string }> {
   const { userId, actorId, type, message, commentId, animeId, episodeId } = params;
 
@@ -177,16 +181,11 @@ async function executeCreateNotificationInternal(
     }
   }
 
-  // 3. Não criar ou entregar notificações entre usuários com bloqueio ativo em qualquer direção
+  // 3. Não criar notificações entre usuários bloqueados em qualquer direção.
+  // Abrir SOCIAL apenas quando há ator; nunca consultar user_block no CORE.
   if (actorId) {
-    const blockRows = await sql<{ count: string }>`
-      select count(*)::text as count
-      from "user_block"
-      where ("blockerId" = ${userId} and "blockedId" = ${actorId})
-         or ("blockerId" = ${actorId} and "blockedId" = ${userId})
-      limit 1
-    `;
-    if (Number(blockRows[0]?.count ?? "0") > 0) {
+    const socialSql = socialSqlOverride ?? (await getSocialSql());
+    if (await isBlockedEitherDirection(socialSql, userId, actorId)) {
       return { success: false, reason: "blocked_user" };
     }
   }
