@@ -1535,7 +1535,7 @@ function AdminTursoImportPage() {
           {catalogOnlyFeedback && <p role="status" aria-live="polite" className="text-xs text-sky-100/90">{catalogOnlyFeedback}</p>}
           {catalogOnlySchemaCheck && !catalogOnlySchemaCheck.ok && (
             <div className="space-y-2 rounded-lg border border-rose-500/30 bg-rose-500/[0.06] p-3">
-              <p className="text-xs font-semibold text-rose-200">Detalhes da divergência do schema — somente leitura</p>
+              <p className="text-xs font-semibold text-rose-200">Detalhes da divergência do schema</p>
               {catalogOnlySchemaCheck.results.map((result) => (
                 <div key={result.db} className="space-y-2">
                   {result.changedDetails?.map((detail) => (
@@ -1882,7 +1882,7 @@ function AdminTursoImportPage() {
               <span className="inline-flex size-6 items-center justify-center rounded-lg bg-white/10 text-xs font-bold">
                 3
               </span>
-              Compatibilidade dos schemas (somente leitura)
+              Compatibilidade dos schemas
             </h2>
             <button
               type="button"
