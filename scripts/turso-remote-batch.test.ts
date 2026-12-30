@@ -53,6 +53,16 @@ test("Turso identity accepts legacy and regional AWS endpoints for the exact dat
   for (const name of targetNames) {
     assert.doesNotThrow(() => assertTursoUrlMatchesDatabase(`libsql://${regionalHosts[name]}`, name));
     assert.doesNotThrow(() => assertTursoUrlMatchesDatabase(`libsql://${name}-org.turso.io`, name));
+    if (name === "hikari-catalog-principal") {
+      assert.doesNotThrow(() => assertTursoUrlMatchesDatabase(
+        "libsql://hikari-catalog-principal-2-hikari-catalog-principal-2.aws-sa-east-1.turso.io",
+        "hikari-catalog-principal-2",
+      ));
+      assert.doesNotThrow(() => assertTursoUrlMatchesDatabase(
+        "libsql://hikari-catalog-principal-2-hikari-catalog-principal-2.edge.aws-sa-east-1.turso.io",
+        "hikari-catalog-principal-2",
+      ));
+    }
   }
 
   assert.throws(
