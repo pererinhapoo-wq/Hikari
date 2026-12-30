@@ -1403,7 +1403,7 @@ export async function executeRemoveProfileFavorite(
 
   const deleteQuery = `
     WITH user_lock AS (
-      SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+      SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
     )
     DELETE FROM "user_favorite" uf
     USING user_lock
@@ -1841,7 +1841,7 @@ export const reorderProfileFavorites = createServerFn({
     // e atualização sequencial das posições (de zero em diante) em uma única instrução SQL atômica.
     const atomicReorderQuery = `
       WITH user_lock AS (
-        SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+        SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
       ),
       incoming AS (
         SELECT elem AS id, (ord - 1)::int AS new_pos
@@ -1852,7 +1852,7 @@ export const reorderProfileFavorites = createServerFn({
         FROM "user_favorite" uf
         CROSS JOIN user_lock ul
         WHERE uf."userId" = $1
-        WHERE uf."targetType" = $3
+          AND uf."targetType" = $3
       ),
       validation AS (
         SELECT
