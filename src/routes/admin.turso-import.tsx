@@ -42,6 +42,7 @@ import {
 import {
   clearUploadCheckpoint,
   loadUploadCheckpoint,
+  saveUploadCheckpoint,
   requestTursoCleanup,
   requestTursoPreflight,
   requestTursoGenerationStatus,
