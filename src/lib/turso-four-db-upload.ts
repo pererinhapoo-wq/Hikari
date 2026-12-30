@@ -342,6 +342,12 @@ export function normalizeSqliteObjectSql(sql: string): string {
     .replace(/--[^\n\r]*/g, " ")
     .replace(/\/\*[\s\S]*?\*\//g, " ")
     .replace(/;+\s*$/g, "")
+    // SQLite/Turso may serialize the same identifier with or without
+    // identifier quotes. Normalize only simple quoted identifiers; keep
+    // single-quoted string literals untouched because their contents matter.
+    .replace(/"([A-Za-z_][A-Za-z0-9_]*)"/g, "$1")
+    .replace(/`([A-Za-z_][A-Za-z0-9_]*)`/g, "$1")
+    .replace(/\[([A-Za-z_][A-Za-z0-9_]*)\]/g, "$1")
     .replace(/\s+/g, " ")
     .replace(/\s*\(\s*/g, "(")
     .replace(/\s*\)\s*/g, ")")
@@ -942,7 +948,18 @@ export function compareSchemaObjects(
     if (isIgnoredObject(obj)) continue;
     if (obj.type === "trigger") remoteTriggerCount += 1;
     if (obj.type === "index") remoteIndexCount += 1;
-    actualMap.set(`${obj.type}:${obj.name}`, {
+    const key = `${obj.type}:${obj.name}`;
+    // These are additive catalog-side objects already present on Turso:
+    // FTS maintenance triggers and an optional covering index. They do not
+    // change the source table contract and must be preserved, not treated as
+    // schema drift when the offline SQLite omits them.
+    const allowedCatalogRemoteExtra =
+      db === "hikari-catalog-principal" &&
+      !expectedMap.has(key) &&
+      ((obj.type === "trigger" && CATALOG_SEARCH_TRIGGER_NAMES.includes(obj.name as (typeof CATALOG_SEARCH_TRIGGER_NAMES)[number])) ||
+        (obj.type === "index" && obj.name === "catalog_anime_year_upper_season_active_idx"));
+    if (allowedCatalogRemoteExtra) continue;
+    actualMap.set(key, {
       obj,
       normalizedSql: normalizeSqliteObjectSql(obj.sql),
     });
