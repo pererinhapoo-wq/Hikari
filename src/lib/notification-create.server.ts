@@ -302,6 +302,7 @@ export interface DispatchEpisodeNotificationsParams {
 export async function dispatchEpisodePublishedNotifications(
   sql: Sql,
   params: DispatchEpisodeNotificationsParams,
+  socialSqlOverride?: Sql,
 ): Promise<{
   notifiedCount: number;
   excludedUserIds: string[];
@@ -399,8 +400,17 @@ export async function dispatchEpisodePublishedNotifications(
           [animeIdsToMatch],
         );
 
+  const socialSql =
+    socialSqlOverride ?? (resolvedAuthorId ? await getSocialSql() : null);
+  const blockedFollowerIds = socialSql && resolvedAuthorId
+    ? await getBlockedUserIds(socialSql, resolvedAuthorId)
+    : new Set<string>();
+
   const validFollowers = followerQuery.filter(
-    (f) => f.userId && !excludedSet.has(f.userId.trim()),
+    (f) =>
+      f.userId &&
+      !excludedSet.has(f.userId.trim()) &&
+      !blockedFollowerIds.has(f.userId.trim()),
   );
 
   if (validFollowers.length === 0) {
