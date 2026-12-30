@@ -2995,6 +2995,23 @@ export async function socialClearFollowRequestsOnBlock(params: {
   }, params.socialSqlOverride);
 
   if (coreSql) {
+    // Limpa notificações mútuas já existentes ao efetivar o bloqueio, inclusive
+    // avisos new_follower antigos; esta ponte só toca no armazenamento legado.
+    for (const [userId, actorId] of [
+      [blockerId, targetId],
+      [targetId, blockerId],
+    ] as const) {
+      try {
+        await coreSql`
+          DELETE FROM "notification"
+          WHERE "userId" = ${userId}
+            AND "actorId" = ${actorId}
+        `;
+      } catch {
+        // Não reabre o bloqueio; o estado autoritativo já foi confirmado no SOCIAL.
+      }
+    }
+
     for (const outboxEventId of result.outboxEventIds) {
       try {
         await dispatchSocialOutboxEventImmediately(outboxEventId, {
