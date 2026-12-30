@@ -2440,8 +2440,7 @@ export async function executeGetUserActivities(
       const episodeNumber = Number(event.metadata.episodeNumber) || 0;
       event.description = `Atualizou o progresso de ${resourceTitle} para o episódio ${episodeNumber}.`;
     } else if (event.type === "tracking_added" && event.description) {
-      const snapTitle = event.rawTitle || resourceTitle;
-      event.description = event.description.replace(event.rawTitle || "o anime", snapTitle);
+      event.description = event.description.replace(event.rawTitle || "o anime", resourceTitle);
     }
     return {
       id:event.id,type:event.type,createdAt:event.createdAt instanceof Date ? event.createdAt.toISOString() : String(event.createdAt),
@@ -2490,9 +2489,9 @@ export const getMyActivities = createServerFn({
   .middleware([authMiddleware])
   .validator((d?: { page?: number; limit?: number; includeCount?: boolean; preview?: boolean; cursor?: string }) => d)
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const [profileSql, catalogSql] = await Promise.all([getProfileSql(), getCatalogSql()]);
     return executeGetUserActivities(
-      sql,
+      profileSql,
       context.userId,
       {
         isOwner: true,
@@ -2505,6 +2504,7 @@ export const getMyActivities = createServerFn({
         includeCount: data?.includeCount,
         preview: data?.preview,
         cursor: data?.cursor,
+        catalogSqlOverride: catalogSql,
       },
     );
   });
@@ -2521,14 +2521,16 @@ export const getPublicActivities = createServerFn({
       throw new Error("Usuário não informado.");
     }
 
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    const privacy = await evaluateUserPrivacy(sql, userId, viewerUserId);
+    const [core2Sql, profileSql, catalogSql] = await Promise.all([
+      getCore2Sql(), getProfileSql(), getCatalogSql(),
+    ]);
+    const privacy = await evaluateUserPrivacy(core2Sql, userId, viewerUserId, undefined, undefined, profileSql);
     if (!privacy.canViewHistory) {
       throw new Error("A atividade deste perfil é privada.");
     }
 
     return executeGetUserActivities(
-      sql,
+      profileSql,
       userId,
       {
         isOwner: privacy.isOwner,
@@ -2541,6 +2543,7 @@ export const getPublicActivities = createServerFn({
         includeCount: data?.includeCount,
         preview: data?.preview,
         cursor: data?.cursor,
+        catalogSqlOverride: catalogSql,
       },
     );
   });
