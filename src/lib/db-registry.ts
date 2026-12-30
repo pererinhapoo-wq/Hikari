@@ -99,7 +99,15 @@ export const PROFILE_DATABASE_SPEC: DatabaseSpec = {
   migrationsDir: "migrations/profile",
   migrationsTable: "_profile_migrations",
   advisoryLockId: "884192038474",
-  requiredTables: ["profile"],
+  requiredTables: [
+    "profile",
+    "user_favorite",
+    "user_anime_tracking",
+    "user_custom_list",
+    "user_custom_list_item",
+    "user_episode_progress",
+    "user_watched_episode",
+  ],
   poolMax: 2,
 };
 
@@ -160,8 +168,8 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   // Leituras públicas de catálogo operam via Turso; escrita/admin via HIKARI ADMIN (hikari-admin-db.server.ts).
   catalog: "catalog",
   episodes: "episodes",
-  // Pendente: user_episode_progress / user_watched_episode / user_anime_tracking / user_favorite / profile lists ainda sem banco separado.
-  progress: "core",
+  // Dados privados de tracking, favoritos, listas e progresso pertencem ao PROFILE.
+  progress: "profile",
   // Operações administrativas e admin_settings usam HIKARI ADMIN via getHikariAdminSql() (sem fallback para CORE antigo).
   admin: "core",
   settings: "core",
