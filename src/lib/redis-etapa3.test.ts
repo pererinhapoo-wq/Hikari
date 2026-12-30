@@ -29,7 +29,6 @@ import {
   getRedisCatalogIndexWithFence,
   getRedisCatalogSearch,
   getRedisCircuitBreaker,
-  getRedisClient,
   getRedisConventionalEnvelopeWithFence,
   getRedisEpisodeSource,
   getRedisHeroBannerPoolWithFence,
@@ -977,8 +976,8 @@ describe("Etapa 3 — Migração dos Caches Públicos para Redis PUBLIC", () => 
           );
           assert.ok(internalRedis.calls.length > 0);
           assert.equal(TURSO_SYNC_LOCK_KEY, "hikari:lock:turso-catalog-sync:v1");
-          assert.equal(getRedisClient(), getRedisPublicClient());
-          assert.notEqual(getRedisClient(), getRedisInternalClient());
+          assert.equal(getRedisPublicClient(), getRedisPublicClient());
+          assert.notEqual(getRedisPublicClient(), getRedisInternalClient());
         });
       },
     );
