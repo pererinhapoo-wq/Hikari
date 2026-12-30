@@ -25,16 +25,18 @@ export type {
 export async function executeCreateNotification(
   sql: Sql,
   params: CreateNotificationParams,
+  socialSqlOverride?: Sql,
 ): Promise<{ success: boolean; notificationId?: string; reason?: string }> {
   const { executeCreateNotification: runCreateNotification } = await import(
     "@/lib/notification-create.server"
   );
-  return runCreateNotification(sql, params);
+  return runCreateNotification(sql, params, socialSqlOverride);
 }
 
 export async function dispatchEpisodePublishedNotifications(
   sql: Sql,
   params: DispatchEpisodeNotificationsParams,
+  socialSqlOverride?: Sql,
 ): Promise<{
   notifiedCount: number;
   excludedUserIds: string[];
@@ -43,7 +45,7 @@ export async function dispatchEpisodePublishedNotifications(
   const { dispatchEpisodePublishedNotifications: runDispatch } = await import(
     "@/lib/notification-create.server"
   );
-  return runDispatch(sql, params);
+  return runDispatch(sql, params, socialSqlOverride);
 }
 
 export type NotificationItem = {
