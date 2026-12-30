@@ -177,7 +177,11 @@ export function saveCatalogOnlyCheckpoint(checkpoint: CatalogOnlyCheckpoint): vo
   if (typeof window === "undefined") return;
   try {
     checkpoint.updatedAt = new Date().toISOString();
-    window.localStorage.setItem(CATALOG_CHECKPOINT_KEY, JSON.stringify(checkpoint));
+    // Remote batch receipts are authoritative on resume. Keep the potentially
+    // large per-batch index arrays in memory only, not in localStorage; this
+    // avoids repeatedly serializing a growing array during long catalog uploads.
+    const { confirmedBatchIndexesByTable: _confirmedIndexes, ...durableCheckpoint } = checkpoint;
+    window.localStorage.setItem(CATALOG_CHECKPOINT_KEY, JSON.stringify(durableCheckpoint));
   } catch {
     // A local checkpoint must never interrupt a confirmed remote batch.
   }
