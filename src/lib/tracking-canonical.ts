@@ -295,9 +295,10 @@ function areIdentitiesSameAnime(a: NormalizedIdentity, b: NormalizedIdentity): b
 }
 
 export async function lookupCatalogRowForTracking(
-  sql: Sql,
+  profileSql: Sql,
   requestedAnimeId: string,
   snapshot?: AnimeSnapshot | null,
+  catalogSql: Sql = profileSql,
 ): Promise<TrackingCatalogRow | null> {
   const cleanId = requestedAnimeId.trim();
   const snapshotServerId =
@@ -309,7 +310,7 @@ export async function lookupCatalogRowForTracking(
   let fallbackSnapshot = snapshot;
   if (!fallbackSnapshot) {
     try {
-      const trackingRows = await sql.query<{ animeSnapshot: unknown }>(
+      const trackingRows = await profileSql.query<{ animeSnapshot: unknown }>(
         `SELECT "animeSnapshot" FROM "user_anime_tracking" WHERE "animeId" = $1 LIMIT 1`,
         [cleanId],
       );
@@ -332,7 +333,7 @@ export async function lookupCatalogRowForTracking(
     titleNative: fallbackSnapshot?.titleNative,
   });
 
-  const resolved = await findCanonicalCatalogAnime(sql, {
+  const resolved = await findCanonicalCatalogAnime(catalogSql, {
     id: cleanId,
     serverCatalogId: snapshotServerId,
     anilistId,
@@ -435,72 +436,71 @@ export function buildMergedTrackingSnapshot(
 }
 
 async function fetchJoinedTrackingRowsForUser(
-  sql: Sql,
+  profileSql: Sql,
+  catalogSql: Sql,
   userId: string,
 ): Promise<JoinedUserTrackingRow[]> {
-  const rows = await sql.query<JoinedUserTrackingRow>(
+  // PROFILE stores only user-owned tracking. Catalog metadata is fetched separately
+  // from CATALOG; this deliberately avoids cross-database joins.
+  const profileRows = await profileSql.query<Omit<
+    JoinedUserTrackingRow,
+    | "catalogId"
+    | "catalogTitle"
+    | "catalogAnilistId"
+    | "catalogMalId"
+    | "catalogKitsuId"
+    | "catalogTitleRomaji"
+    | "catalogTitleEnglish"
+    | "catalogTitleNative"
+    | "catalogCover"
+    | "catalogBanner"
+    | "catalogFormat"
+    | "catalogYear"
+    | "catalogEpisodesCount"
+    | "catalogStatus"
+  >>(
     `SELECT
-       uat."userId",
-       uat."animeId",
-       uat."status",
-       uat."score",
-       uat."episodesWatched",
-       uat."animeSnapshot",
-       uat."startedAt",
-       uat."completedAt",
-       uat."createdAt",
-       uat."updatedAt",
-       ca."id" AS "catalogId",
-       ca."title" AS "catalogTitle",
-       ca."anilistId" AS "catalogAnilistId",
-       ca."malId" AS "catalogMalId",
-       ca."kitsuId" AS "catalogKitsuId",
-       ca."titleRomaji" AS "catalogTitleRomaji",
-       ca."titleEnglish" AS "catalogTitleEnglish",
-       ca."titleNative" AS "catalogTitleNative",
-       ca."cover" AS "catalogCover",
-       ca."banner" AS "catalogBanner",
-       ca."format" AS "catalogFormat",
-       ca."year" AS "catalogYear",
-       ca."episodesCount" AS "catalogEpisodesCount",
-       ca."status" AS "catalogStatus"
-     FROM "user_anime_tracking" uat
-     LEFT JOIN "catalog_anime" ca
-       ON ca."id" = uat."animeId"
-      AND ca."archived_at" IS NULL
-     WHERE uat."userId" = $1
-     ORDER BY uat."updatedAt" DESC;`,
+       "userId",
+       "animeId",
+       "status",
+       "score",
+       "episodesWatched",
+       "animeSnapshot",
+       "startedAt",
+       "completedAt",
+       "createdAt",
+       "updatedAt"
+     FROM "user_anime_tracking"
+     WHERE "userId" = $1
+     ORDER BY "updatedAt" DESC;`,
     [userId],
   );
 
-  const unresolvedIds = rows
-    .filter((r) => !r.catalogId)
-    .map((r) => r.animeId);
-  if (unresolvedIds.length === 0) {
-    return rows;
-  }
+  const unresolvedIds = Array.from(new Set(profileRows.map((row) => row.animeId)));
+  const resolvedMap =
+    unresolvedIds.length > 0
+      ? await resolveCatalogMetadataMap(catalogSql, unresolvedIds)
+      : new Map();
 
-  const resolvedMap = await resolveCatalogMetadataMap(sql, unresolvedIds);
-  return rows.map((row) => {
-    if (row.catalogId) return row;
+  return profileRows.map((row) => {
     const meta = resolvedMap.get(row.animeId);
-    if (!meta || !meta.isActive) return row;
+    const activeMeta = meta?.isActive ? meta : undefined;
     return {
       ...row,
-      catalogId: meta.canonicalId,
-      catalogTitle: meta.title,
-      catalogAnilistId: meta.anilistId,
-      catalogMalId: meta.malId,
-      catalogKitsuId: meta.kitsuId,
-      catalogTitleRomaji: meta.titleRomaji,
-      catalogTitleEnglish: meta.titleEnglish,
-      catalogTitleNative: meta.titleNative,
-      catalogCover: meta.cover,
-      catalogBanner: meta.banner,
-      catalogFormat: meta.format,
-      catalogYear: meta.year,
-      catalogEpisodesCount: meta.episodesCount,
-      catalogStatus: meta.status,
+      catalogId: activeMeta?.canonicalId ?? null,
+      catalogTitle: activeMeta?.title ?? null,
+      catalogAnilistId: activeMeta?.anilistId ?? null,
+      catalogMalId: activeMeta?.malId ?? null,
+      catalogKitsuId: activeMeta?.kitsuId ?? null,
+      catalogTitleRomaji: activeMeta?.titleRomaji ?? null,
+      catalogTitleEnglish: activeMeta?.titleEnglish ?? null,
+      catalogTitleNative: activeMeta?.titleNative ?? null,
+      catalogCover: activeMeta?.cover ?? null,
+      catalogBanner: activeMeta?.banner ?? null,
+      catalogFormat: activeMeta?.format ?? null,
+      catalogYear: activeMeta?.year ?? null,
+      catalogEpisodesCount: activeMeta?.episodesCount ?? null,
+      catalogStatus: activeMeta?.status ?? null,
     };
   });
 }
@@ -733,10 +733,11 @@ export async function consolidateMatchingTrackingRows(
  * consolidando automaticamente entradas duplicadas existentes do mesmo anime.
  */
 export async function resolveAndConsolidateTrackingTarget(
-  sql: Sql,
+  profileSql: Sql,
   userId: string,
   requestedAnimeId: string,
   inputSnapshot?: AnimeSnapshot | null,
+  catalogSql: Sql = profileSql,
 ): Promise<{
   canonicalAnimeId: string;
   catalogRow: TrackingCatalogRow | null;
@@ -746,9 +747,9 @@ export async function resolveAndConsolidateTrackingTarget(
 }> {
   const cleanId = requestedAnimeId.trim();
   const [catalogRow, dbAliasResolution, userRows] = await Promise.all([
-    lookupCatalogRowForTracking(sql, cleanId, inputSnapshot),
-    resolveAnimeCandidateIdsFromDb(sql, cleanId),
-    fetchJoinedTrackingRowsForUser(sql, userId),
+    lookupCatalogRowForTracking(profileSql, cleanId, inputSnapshot, catalogSql),
+    resolveAnimeCandidateIdsFromDb(catalogSql, cleanId),
+    fetchJoinedTrackingRowsForUser(profileSql, catalogSql, userId),
   ]);
   const targetIdentity = buildIdentityFromParts({
     animeId: cleanId,
@@ -777,7 +778,7 @@ export async function resolveAndConsolidateTrackingTarget(
 
   if (matchingRows.length > 1) {
     const consolidated = await consolidateMatchingTrackingRows(
-      sql,
+      profileSql,
       userId,
       matchingRows,
       catalogRow,
@@ -824,10 +825,11 @@ export async function resolveAndConsolidateTrackingTarget(
  * quaisquer duplicatas pré-existentes do mesmo anime (idempotente e rápido: só escreve se achar duplicatas).
  */
 export async function consolidateUserTrackingDuplicates(
-  sql: Sql,
+  profileSql: Sql,
   userId: string,
+  catalogSql: Sql = profileSql,
 ): Promise<void> {
-  const rows = await fetchJoinedTrackingRowsForUser(sql, userId);
+  const rows = await fetchJoinedTrackingRowsForUser(profileSql, catalogSql, userId);
   if (rows.length <= 1) return;
 
   const identities = rows.map((row) => buildIdentityFromJoinedRow(row));
@@ -853,7 +855,7 @@ export async function consolidateUserTrackingDuplicates(
       const clusterRows = clusterIndices.map((idx) => rows[idx]);
       const preferredCatalog = clusterRows.find((r) => r.catalogId) ?? null;
       await consolidateMatchingTrackingRows(
-        sql,
+        profileSql,
         userId,
         clusterRows,
         preferredCatalog

@@ -60,6 +60,13 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
     ];
     for (const file of guardedFiles) {
       const content = readFileSync(file, "utf8");
+      if (file === "src/lib/profile-playback.functions.ts") {
+        assert.doesNotMatch(
+          content,
+          /getLegacyCoreSql|isLegacyCoreDisabled/,
+          "playback must use PROFILE, CATALOG and EPISODES instead of legacy CORE",
+        );
+      }
       if (file === "src/lib/storage/blob-cleanup.server.ts") {
         // deleteCommentTreeAndCleanupBlobs must use getHikariAdminSql, not getSql
         assert.equal(
