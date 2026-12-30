@@ -1759,19 +1759,94 @@ async function restoreSingleDbFromBackup(
  *      (e) On failure in DB N, already-published DBs (1..N-1) are automatically
  *          rolled back from _hkb_<gen>_* in reverse order.
  */
+async function checkStagedVerificationReceipts(
+  request: PublishGenerationRequest,
+  deps: TursoServerDependencies,
+): Promise<{ ok: boolean; blockers: string[] }> {
+  const targetValidation = validateAllFourDbTargets(deps);
+  const blockers = [...targetValidation.blockers];
+  const factory = deps.clientFactory ?? defaultWebClientFactory;
+
+  if (!targetValidation.ok) return { ok: false, blockers };
+
+  for (const slot of FOUR_DB_SLOTS) {
+    let client: Client | null = null;
+    try {
+      client = factory(slot.db, targetValidation.validatedTargets[slot.db]!);
+      const result = await client.execute({
+        sql: "SELECT \"state\", \"source_fingerprint\", \"staged_counts_json\" FROM " +
+          quoteIdent(IMPORT_RUNS_CONTROL_TABLE) + " WHERE \"run_id\" = ?",
+        args: [request.runId],
+      });
+      const row = result.rows[0];
+      if (!row) {
+        blockers.push(slot.db + ": recibo de validação da geração não encontrado.");
+        continue;
+      }
+      if (String(row.state ?? "") !== "staged_verified") {
+        blockers.push(slot.db + ": staging não está marcado como staged_verified.");
+        continue;
+      }
+      if (String(row.source_fingerprint ?? "").toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
+        blockers.push(slot.db + ": fingerprint do recibo staged_verified diverge dos arquivos.");
+        continue;
+      }
+
+      let storedCounts: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(String(row.staged_counts_json ?? ""));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("contagens inválidas");
+        }
+        storedCounts = parsed as Record<string, unknown>;
+      } catch {
+        blockers.push(slot.db + ": recibo staged_counts_json ausente ou inválido.");
+        continue;
+      }
+
+      for (const table of slot.insertOrder) {
+        const expected = request.expectedCounts[slot.db][table] ?? 0;
+        const actual = Number(storedCounts[table]);
+        if (!Number.isSafeInteger(actual) || actual !== expected) {
+          blockers.push(
+            slot.db + "." + table + ": contagem do recibo staged_verified=" +
+            String(storedCounts[table] ?? "ausente") + ", esperado=" + expected + ".",
+          );
+        }
+      }
+    } catch (err) {
+      blockers.push(
+        slot.db + ": falha ao consultar recibo staged_verified: " +
+        (err instanceof Error ? err.message : "erro desconhecido") + ".",
+      );
+    } finally {
+      safeClose(client);
+    }
+  }
+
+  return { ok: blockers.length === 0, blockers };
+}
+
 export async function runFourDbPublishGeneration(
   request: PublishGenerationRequest,
   deps: TursoServerDependencies = {},
 ): Promise<PublishGenerationResponse> {
   const genSuffix = await deriveGenerationSuffix(request.runId);
-  const stagingCheck = await runFourDbVerifyStaging(
-    {
-      runId: request.runId,
-      sourceFingerprintSha256: request.sourceFingerprintSha256,
-      expectedCounts: request.expectedCounts,
-    },
-    deps,
-  );
+  // The browser workflow already performs the full read-only cross-DB
+  // verification. Reuse its durable staged_verified receipts when unchanged;
+  // only rerun the expensive verifier if any DB is still staging or a receipt
+  // no longer matches this fingerprint/count manifest.
+  const verifiedReceipt = await checkStagedVerificationReceipts(request, deps);
+  const stagingCheck = verifiedReceipt.ok
+    ? { ok: true, blockers: [] as string[] }
+    : await runFourDbVerifyStaging(
+        {
+          runId: request.runId,
+          sourceFingerprintSha256: request.sourceFingerprintSha256,
+          expectedCounts: request.expectedCounts,
+        },
+        deps,
+      );
 
   if (!stagingCheck.ok) {
     return {
