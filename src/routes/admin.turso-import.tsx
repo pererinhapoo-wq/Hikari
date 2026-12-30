@@ -1718,11 +1718,16 @@ function AdminTursoImportPage() {
                     <span className="sr-only">Selecionar {slot.expectedFileName}</span>
                     <input
                       type="file"
-                      accept=".db,.sqlite,.sqlite3"
+                      accept={slot.db === "hikari-catalog-principal" ? ".zip,.db,.sqlite,.sqlite3" : ".db,.sqlite,.sqlite3"}
                       disabled={isUploading || artifactZipBusy || state.status === "validating"}
                       onChange={(e) => {
                         const file = e.target.files?.[0] ?? null;
-                        void handleFileSelected(slot.db, file);
+                        if (slot.db === "hikari-catalog-principal" && file?.name.toLowerCase().endsWith(".zip")) {
+                          void handleCatalogOnlyFileSelected(file);
+                        } else {
+                          void handleFileSelected(slot.db, file);
+                        }
+                        e.currentTarget.value = "";
                       }}
                       className="block w-full text-xs text-white/75 file:mr-3 file:rounded-lg file:border-0 file:bg-white/10 file:px-3 file:py-2 file:text-xs file:font-medium file:text-white hover:file:bg-white/15 file:cursor-pointer disabled:opacity-50"
                     />
