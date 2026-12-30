@@ -994,7 +994,7 @@ export async function runFourDbUploadWorkflow(
           expectedCounts,
         }),
       },
-      120_000,
+      300_000,
       getAuthToken,
     );
     const publishResponse = pubRes.data ?? undefined;
