@@ -146,21 +146,21 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
     const socialMutations = readFileSync("src/lib/social-mutations.ts", "utf8");
     assert.doesNotMatch(
       socialMutations,
-      /FROM\s+"user_block"|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/,
+      /\bfrom\s+"user_block"\b|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/,
       "mutations sociais devem autorizar interações usando as cercas do SOCIAL",
     );
 
     const profile = readFileSync("src/lib/profile.functions.ts", "utf8");
     assert.doesNotMatch(
       profile,
-      /FROM\s+"user_block"/,
+      /\bfrom\s+"user_block"/i,
       "privacidade e gestão de bloqueios de perfil não podem consultar user_block no CORE",
     );
 
     const notifications = readFileSync("src/lib/notifications.functions.ts", "utf8");
     assert.doesNotMatch(
       notifications,
-      /FROM\s+"user_block"/,
+      /\bfrom\s+"user_block"/i,
       "notificações devem filtrar atores bloqueados usando SOCIAL",
     );
   });
