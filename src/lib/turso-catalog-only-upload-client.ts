@@ -24,6 +24,7 @@ const CATALOG_CHECKPOINT_KEY = "hikari.catalog-principal-2.upload.checkpoint.v1"
 const CATALOG_ACTION_URL = "/api/admin/turso-import/catalog-only";
 const MAX_TRANSIENT_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1200;
+const CATALOG_ANIME_BATCH_CONCURRENCY = 2;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -50,7 +51,9 @@ export interface CatalogOnlyCheckpoint {
   prepared: boolean;
   completedTables: string[];
   lastConfirmedBatchByTable: Record<string, number>;
+  confirmedBatchIndexesByTable?: Record<string, number[]>;
   confirmedRowsByTable: Record<string, number>;
+  pendingBatches?: Array<{ table: string; batchIndex: number; payloadSha256: string }>;
   pendingBatch: { table: string; batchIndex: number; payloadSha256: string } | null;
   updatedAt: string;
   lastError: string | null;
@@ -235,7 +238,9 @@ export async function runCatalogOnlyUploadWorkflow(
         ...options.resumeCheckpoint!,
         completedTables: [...options.resumeCheckpoint!.completedTables],
         lastConfirmedBatchByTable: { ...options.resumeCheckpoint!.lastConfirmedBatchByTable },
+        confirmedBatchIndexesByTable: { ...(options.resumeCheckpoint!.confirmedBatchIndexesByTable ?? {}) },
         confirmedRowsByTable: { ...options.resumeCheckpoint!.confirmedRowsByTable },
+        pendingBatches: [...(options.resumeCheckpoint!.pendingBatches ?? [])],
         state: "staging",
         lastError: null,
       }
@@ -248,8 +253,10 @@ export async function runCatalogOnlyUploadWorkflow(
         prepared: false,
         completedTables: [],
         lastConfirmedBatchByTable: {},
+        confirmedBatchIndexesByTable: {},
         confirmedRowsByTable: {},
         pendingBatch: null,
+        pendingBatches: [],
         updatedAt: new Date().toISOString(),
         lastError: null,
       };
@@ -297,6 +304,8 @@ export async function runCatalogOnlyUploadWorkflow(
           const receipt = remote.committedBatchesByTable[table];
           if (receipt) {
             checkpoint.lastConfirmedBatchByTable[table] = receipt.lastConfirmedBatch;
+            checkpoint.confirmedBatchIndexesByTable ??= {};
+            checkpoint.confirmedBatchIndexesByTable[table] = [...(receipt.committedBatchIndexes ?? Array.from({ length: receipt.lastConfirmedBatch + 1 }, (_, index) => index))];
             checkpoint.confirmedRowsByTable[table] = receipt.confirmedRows;
             if (receipt.confirmedRows >= (snapshot.rowCounts[table] ?? 0)) {
               checkpoint.completedTables = [...new Set([...checkpoint.completedTables, table])];
@@ -305,6 +314,7 @@ export async function runCatalogOnlyUploadWorkflow(
             }
           } else {
             delete checkpoint.lastConfirmedBatchByTable[table];
+            if (checkpoint.confirmedBatchIndexesByTable) delete checkpoint.confirmedBatchIndexesByTable[table];
             delete checkpoint.confirmedRowsByTable[table];
             checkpoint.completedTables = checkpoint.completedTables.filter((item) => item !== table);
           }
@@ -315,8 +325,10 @@ export async function runCatalogOnlyUploadWorkflow(
         checkpoint.prepared = false;
         checkpoint.completedTables = [];
         checkpoint.lastConfirmedBatchByTable = {};
+        checkpoint.confirmedBatchIndexesByTable = {};
         checkpoint.confirmedRowsByTable = {};
         checkpoint.pendingBatch = null;
+        checkpoint.pendingBatches = [];
         persist();
       }
     }
@@ -353,22 +365,20 @@ export async function runCatalogOnlyUploadWorkflow(
 
       let batchIndex = 0;
       let done = false;
-      const lastConfirmed = checkpoint.lastConfirmedBatchByTable[table] ?? -1;
-      while (!done) {
-        if (signal?.aborted) throw new DOMException("Envio pausado pelo administrador.", "AbortError");
-        const batch = await reader.readNextBatch(CATALOG_DB, table, batchIndex);
-        done = batch.done;
-        if (batch.rows.length === 0) break;
+      const confirmedIndexes = new Set(
+        checkpoint.confirmedBatchIndexesByTable?.[table] ??
+        Array.from({ length: (checkpoint.lastConfirmedBatchByTable[table] ?? -1) + 1 }, (_, index) => index),
+      );
+      const concurrency = table === "catalog_anime" ? CATALOG_ANIME_BATCH_CONCURRENCY : 1;
 
-        if (batchIndex <= lastConfirmed) {
-          batchIndex += 1;
-          continue;
-        }
-
+      const uploadOneBatch = async (
+        batch: Awaited<ReturnType<BatchReaderAdapter["readNextBatch"]>>,
+        currentBatchIndex: number,
+      ): Promise<void> => {
         const payloadSha256 = await computeBatchPayloadSha256({
           db: CATALOG_DB,
           table,
-          batchIndex,
+          batchIndex: currentBatchIndex,
           columns: batch.columns,
           rows: batch.rows,
         });
@@ -376,15 +386,20 @@ export async function runCatalogOnlyUploadWorkflow(
           runId: checkpoint.runId,
           db: CATALOG_DB,
           table,
-          batchIndex,
+          batchIndex: currentBatchIndex,
           payloadSha256,
           columns: batch.columns,
           rows: batch.rows,
         };
 
-        checkpoint.pendingBatch = { table, batchIndex, payloadSha256 };
+        checkpoint.pendingBatches ??= [];
+        checkpoint.pendingBatches = [
+          ...checkpoint.pendingBatches.filter((item) => !(item.table === table && item.batchIndex === currentBatchIndex)),
+          { table, batchIndex: currentBatchIndex, payloadSha256 },
+        ];
+        checkpoint.pendingBatch = checkpoint.pendingBatches[checkpoint.pendingBatches.length - 1] ?? null;
         persist();
-        emit("staging-upload", table, batchIndex, `Enviando ${table}, lote #${batchIndex + 1}, somente para o catálogo novo...`);
+        emit("staging-upload", table, currentBatchIndex, `Enviando ${table}, lote #${currentBatchIndex + 1}, somente para o catálogo novo...`);
 
         let committed = false;
         let attempt = 0;
@@ -406,19 +421,19 @@ export async function runCatalogOnlyUploadWorkflow(
 
           if (classification === "transient") {
             if (attempt >= MAX_TRANSIENT_RETRIES) {
-              throw new Error(`Lote ${table} #${batchIndex + 1} pausado após ${MAX_TRANSIENT_RETRIES} tentativas temporárias: ${errorMessage}`);
+              throw new Error(`Lote ${table} #${currentBatchIndex + 1} pausado após ${MAX_TRANSIENT_RETRIES} tentativas temporárias: ${errorMessage}`);
             }
             attempt += 1;
-            emit("staging-upload", table, batchIndex, `Falha temporária no lote #${batchIndex + 1}; tentativa ${attempt}/${MAX_TRANSIENT_RETRIES}...`);
+            emit("staging-upload", table, currentBatchIndex, `Falha temporária no lote #${currentBatchIndex + 1}; tentativa ${attempt}/${MAX_TRANSIENT_RETRIES}...`);
             await sleep(RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1), signal);
             continue;
           }
 
           if (classification === "permanent") {
-            throw new Error(`Lote ${table} #${batchIndex + 1} interrompido: ${errorMessage}`);
+            throw new Error(`Lote ${table} #${currentBatchIndex + 1} interrompido: ${errorMessage}`);
           }
 
-          emit("reconciling", table, batchIndex, `Resultado incerto no lote #${batchIndex + 1}; conferindo recibo antes de reenviar...`);
+          emit("reconciling", table, currentBatchIndex, `Resultado incerto no lote #${currentBatchIndex + 1}; conferindo recibo antes de reenviar...`);
           const reconcile = await postCatalogAction<ReconcileBatchResponse>(
             { action: "reconcile", batch: batchPayload },
             getAuthToken,
@@ -437,14 +452,49 @@ export async function runCatalogOnlyUploadWorkflow(
           }
 
           const reason = reconcile.data?.reason ?? reconcile.error ?? errorMessage ?? "Estado do lote desconhecido.";
-          throw new Error(`Lote ${table} #${batchIndex + 1} pausado com segurança: ${reason}`);
+          throw new Error(`Lote ${table} #${currentBatchIndex + 1} pausado com segurança: ${reason}`);
         }
 
-        checkpoint.lastConfirmedBatchByTable[table] = batchIndex;
-        checkpoint.confirmedRowsByTable[table] = batch.processedRows;
-        checkpoint.pendingBatch = null;
+        checkpoint.confirmedBatchIndexesByTable ??= {};
+        const indexes = new Set(checkpoint.confirmedBatchIndexesByTable[table] ?? []);
+        indexes.add(currentBatchIndex);
+        checkpoint.confirmedBatchIndexesByTable[table] = [...indexes].sort((left, right) => left - right);
+        checkpoint.lastConfirmedBatchByTable[table] = Math.max(
+          checkpoint.lastConfirmedBatchByTable[table] ?? -1,
+          currentBatchIndex,
+        );
+        checkpoint.confirmedRowsByTable[table] = Math.max(
+          checkpoint.confirmedRowsByTable[table] ?? 0,
+          batch.processedRows,
+        );
+        checkpoint.pendingBatches = (checkpoint.pendingBatches ?? []).filter(
+          (item) => !(item.table === table && item.batchIndex === currentBatchIndex),
+        );
+        checkpoint.pendingBatch = checkpoint.pendingBatches[checkpoint.pendingBatches.length - 1] ?? null;
         persist();
-        batchIndex += 1;
+      };
+
+      while (!done) {
+        if (signal?.aborted) throw new DOMException("Envio pausado pelo administrador.", "AbortError");
+        const pending: Array<{ batch: Awaited<ReturnType<BatchReaderAdapter["readNextBatch"]>>; index: number }> = [];
+
+        while (pending.length < concurrency && !done) {
+          const currentIndex = batchIndex;
+          const batch = await reader.readNextBatch(CATALOG_DB, table, currentIndex);
+          done = batch.done;
+          batchIndex += 1;
+          if (batch.rows.length === 0) break;
+          if (confirmedIndexes.has(currentIndex)) continue;
+          pending.push({ batch, index: currentIndex });
+        }
+
+        if (pending.length > 0) {
+          const results = await Promise.allSettled(
+            pending.map(({ batch, index }) => uploadOneBatch(batch, index)),
+          );
+          const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+          if (failed) throw failed.reason;
+        }
       }
 
       checkpoint.completedTables = [...new Set([...checkpoint.completedTables, table])];
