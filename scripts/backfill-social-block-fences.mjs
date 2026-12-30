@@ -169,8 +169,13 @@ export function buildBackfillPlan(sourceRows, targetRows) {
     });
   }
 
+  const orphanedActiveFences = Array.from(target.entries()).filter(
+    ([key, fence]) => fence.active && !seenSource.has(key),
+  ).length;
+
   return {
     sourcePairCount: source.length,
+    orphanedActiveFences,
     activeCoreBlocks: source.filter((x) => x.active).length,
     inactiveCorePairs: source.filter((x) => !x.active).length,
     targetFenceCount: target.size,
@@ -334,6 +339,10 @@ async function applyBackfillPlan(socialClient, plan) {
       `UPDATE "social_block_fences"
        SET
          "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", $3),
+         "lastBlockOperationId" = CASE
+           WHEN $3 > "lastProcessedGeneration" THEN NULL
+           ELSE "lastBlockOperationId"
+         END,
          "updatedAt" = clock_timestamp()
        WHERE "blockerId" = $1 AND "blockedId" = $2
          AND "active" = $4`,
@@ -440,6 +449,7 @@ export async function runSocialBlockFenceBackfill({
         },
         counts: {
           sourceCorePairs: plan.sourcePairCount,
+          orphanedActiveFences: plan.orphanedActiveFences,
           activeCoreBlocks: plan.activeCoreBlocks,
           inactiveCorePairs: plan.inactiveCorePairs,
           existingSocialFences: plan.targetFenceCount,
@@ -457,6 +467,11 @@ export async function runSocialBlockFenceBackfill({
       return report;
     }
 
+    if (plan.orphanedActiveFences > 0) {
+      throw new SocialBlockFenceBackfillError(
+        `BLOQUEIO DE INTEGRIDADE: ${plan.orphanedActiveFences} fences ativos no SOCIAL não possuem par correspondente no histórico CORE; revisar manualmente antes do apply.`,
+      );
+    }
     await applyBackfillPlan(socialClient, plan);
     await socialClient.query("COMMIT");
     socialTx = false;
@@ -473,6 +488,7 @@ export async function runSocialBlockFenceBackfill({
       },
       counts: {
         sourceCorePairs: plan.sourcePairCount,
+        orphanedActiveFences: plan.orphanedActiveFences,
         activeCoreBlocks: plan.activeCoreBlocks,
         inactiveCorePairs: plan.inactiveCorePairs,
         existingSocialFences: plan.targetFenceCount,
