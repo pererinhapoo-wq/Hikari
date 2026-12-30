@@ -146,7 +146,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
     const socialMutations = readFileSync("src/lib/social-mutations.ts", "utf8");
     assert.doesNotMatch(
       socialMutations,
-      /\bfrom\s+"user_block"\b|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/,
+      /\bfrom\s+"user_block"|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/,
       "mutations sociais devem autorizar interações usando as cercas do SOCIAL",
     );
 
