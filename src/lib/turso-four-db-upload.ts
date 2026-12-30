@@ -794,7 +794,7 @@ export interface GenerationDbStatus {
   exists: boolean;
   state?: ImportRunState;
   sourceFingerprintSha256?: string;
-  committedBatchesByTable: Record<string, { lastConfirmedBatch: number; confirmedRows: number; batchCount: number }>;
+  committedBatchesByTable: Record<string, { lastConfirmedBatch: number; confirmedRows: number; batchCount: number; committedBatchIndexes?: number[] }>;
   error?: string;
 }
 
