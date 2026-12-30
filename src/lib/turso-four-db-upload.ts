@@ -994,7 +994,8 @@ export function compareSchemaObjects(
             // inside these three known destination-only CHECK clauses.
             .replace(/ check\(trim\(old_id\)\s*<>\s*''\)/, "")
             .replace(/ check\(current_id is null or\(trim\(current_id\)\s*<>\s*'' and current_id\s*<>\s*old_id\)\)/, "")
-            .replace(/ check\(is_dubbed in\(0,1\)\)/, "")        : compatibleCatalogAnimeSql;
+            .replace(/ check\(is_dubbed in\(0,1\)\)/, "")
+        : compatibleCatalogAnimeSql;
     actualMap.set(key, {
       obj,
       normalizedSql: compatibleAliasSql,
