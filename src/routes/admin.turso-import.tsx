@@ -23,6 +23,8 @@ import { getBearerToken } from "@/lib/auth/client";
 import {
   loadArtifactZipForResume,
   saveArtifactZipForResume,
+  loadCatalogSqliteForResume,
+  saveCatalogSqliteForResume,
 } from "@/lib/turso-import-source-storage";
 import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import {
@@ -186,6 +188,8 @@ function AdminTursoImportPage() {
   const callCounterRef = useRef(0);
   const sourceRestoreStartedRef = useRef(false);
   const manualSourceSelectedRef = useRef(false);
+  const catalogManualSourceSelectedRef = useRef(false);
+  const catalogSourceRestoreStartedRef = useRef(false);
 
   const appendLog = useCallback((line: string) => {
     const stamp = new Date().toLocaleTimeString("pt-BR");
@@ -474,6 +478,15 @@ function AdminTursoImportPage() {
   const handleCatalogOnlyFileSelected = useCallback(
     async (file: File | null) => {
       if (!file || isUploading || catalogOnlyBusy || artifactZipBusy) return;
+      catalogManualSourceSelectedRef.current = true;
+      try {
+        await saveCatalogSqliteForResume(file);
+        appendLog("Arquivo do catálogo preservado neste navegador para retomada após fechar a página.");
+      } catch (storageError) {
+        appendLog("Aviso: não foi possível preservar o arquivo do catálogo neste navegador: " +
+          (storageError instanceof Error ? storageError.message : "erro de armazenamento") +
+          ". A retomada após fechar o navegador exigirá selecionar o arquivo novamente.");
+      }
       setCatalogOnlyFile({
         status: "validating",
         fileName: file.name,
@@ -740,6 +753,24 @@ function AdminTursoImportPage() {
     },
     [isUploading, artifactZipBusy, sendWorkerRequest, appendLog],
   );
+
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin || catalogSourceRestoreStartedRef.current) return;
+    catalogSourceRestoreStartedRef.current = true;
+    void loadCatalogSqliteForResume()
+      .then((saved) => {
+        if (!saved || catalogManualSourceSelectedRef.current) return;
+        appendLog(`Arquivo de catálogo salvo encontrado (${formatBytes(saved.fileSizeBytes)}). Restaurando automaticamente para permitir retomar o envio...`);
+        const restoredFile = new File([saved.blob], saved.fileName, {
+          type: saved.fileName.toLowerCase().endsWith(".zip") ? "application/zip" : "application/vnd.sqlite3",
+        });
+        void handleCatalogOnlyFileSelected(restoredFile);
+      })
+      .catch((err) => {
+        appendLog("Não foi possível restaurar automaticamente o arquivo do catálogo: " +
+          (err instanceof Error ? err.message : "erro desconhecido"));
+      });
+  }, [isAuthenticated, isAdmin, handleCatalogOnlyFileSelected, appendLog]);
 
   useEffect(() => {
     if (!isAuthenticated || !isAdmin || sourceRestoreStartedRef.current) return;
