@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const FOUR_DB_CONFIRMATION_TOKEN = "HIKARI_PRINCIPAL_FOUR_DBS" as const;
+export const THREE_DB_CONFIRMATION_TOKEN = "HIKARI_REMAINING_THREE_DBS" as const;
 
 export const FOUR_DB_TARGET_NAMES = [
   "hikari-catalog-principal",
@@ -525,7 +526,7 @@ export const VerifyStagingRequestSchema = z.object({
 export type VerifyStagingRequest = z.infer<typeof VerifyStagingRequestSchema>;
 
 export const PublishGenerationRequestSchema = z.object({
-  confirmationToken: z.literal(FOUR_DB_CONFIRMATION_TOKEN),
+  confirmationToken: z.string(),
   runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
   sourceFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/i),
   publishOnlyRemaining: z.boolean().optional(),
@@ -535,6 +536,17 @@ export const PublishGenerationRequestSchema = z.object({
     "hikari-episodes": z.record(z.string(), z.number().int().min(0)),
     "hikari-public-read": z.record(z.string(), z.number().int().min(0)),
   }),
+}).superRefine((value, ctx) => {
+  const expectedToken = value.publishOnlyRemaining
+    ? THREE_DB_CONFIRMATION_TOKEN
+    : FOUR_DB_CONFIRMATION_TOKEN;
+  if (value.confirmationToken !== expectedToken) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["confirmationToken"],
+      message: "Token de confirmação não corresponde ao escopo de publicação.",
+    });
+  }
 });
 
 export type PublishGenerationRequest = z.infer<typeof PublishGenerationRequestSchema>;
