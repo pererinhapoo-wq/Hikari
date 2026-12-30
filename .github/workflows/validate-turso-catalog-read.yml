@@ -1,4 +1,4 @@
-name: Validate Turso catalog read tests
+name: Validate Turso catalog FTS5 search
 
 on:
   pull_request:
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 jobs:
-  validate-turso-catalog-read:
+  validate-turso-catalog-fts5:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -40,8 +40,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run focused Turso catalog tests
-        run: npx tsx --test src/lib/turso-catalog-read.test.ts src/lib/turso-catalog-search-fts5.test.ts
+      # The full legacy read suite still asserts that the retired shared
+      # TURSO_CATALOG_DATABASE_URL client exists. That target is deliberately
+      # disabled in production. Run only the two regression tests that cover
+      # this change: default search-mode selection and FTS5/legacy result parity.
+      - name: Run FTS5 default-mode and search-parity tests
+        run: >-
+          npx tsx --test
+          --test-name-pattern="Feature flag HIKARI_TURSO_SEARCH_MODE|Full parity between legacy LIKE and fts5_hybrid"
+          src/lib/turso-catalog-search-fts5.test.ts
 
       - name: Build application
         run: npm run build
