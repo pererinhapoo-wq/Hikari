@@ -166,7 +166,7 @@ function validateAndOpenSingleClient(
       throw new Error("Credenciais do hikari-catalog-principal-2 ausentes no Worker.");
     }
     if (!deps.skipHostnameCheckForTests) {
-      assertTursoUrlMatchesDatabase(url, "hikari-catalog-principal-2");
+      assertTursoUrlMatchesDatabase(url, "hikari-catalogo-principal-2");
     }
     return factory(db, { url, authToken });
   }
@@ -204,7 +204,7 @@ export function validateAllFourDbTargets(deps: TursoServerDependencies): {
     }
     try {
       if (!deps.skipHostnameCheckForTests) {
-        assertTursoUrlMatchesDatabase(url, "hikari-catalog-principal-2");
+        assertTursoUrlMatchesDatabase(url, "hikari-catalogo-principal-2");
       }
       return {
         ok: true,
