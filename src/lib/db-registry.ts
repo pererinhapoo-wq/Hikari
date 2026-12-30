@@ -168,8 +168,14 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   // Leituras públicas de catálogo operam via Turso; escrita/admin via HIKARI ADMIN (hikari-admin-db.server.ts).
   catalog: "catalog",
   episodes: "episodes",
-  // Dados privados de tracking, favoritos, listas e progresso pertencem ao PROFILE.
+  // Dados privados de perfil e atividade do usuário pertencem ao PROFILE.
+  // Os aliases explícitos impedem que novos módulos usem o CORE legado por omissão.
   progress: "profile",
+  tracking: "profile",
+  playback: "profile",
+  history: "profile",
+  favorites: "profile",
+  lists: "profile",
   // Operações administrativas e admin_settings usam HIKARI ADMIN via getHikariAdminSql() (sem fallback para CORE antigo).
   admin: "core",
   settings: "core",
