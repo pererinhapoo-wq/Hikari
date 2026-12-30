@@ -48,11 +48,18 @@ export function assertTursoUrlMatchesDatabase(
   // Turso endpoints may include one or more routing/region labels between
   // the database-org label and turso.io. Validate the database label exactly
   // while accepting those provider-managed regional hostname variants.
-  const isTursoDomain =
-    hostnameLabels.length >= 3 &&
-    hostnameLabels.at(-2) === "turso" &&
-    hostnameLabels.at(-1) === "io" &&
-    hostnameLabels.slice(1, -2).every((label) => /^[a-z0-9-]+$/.test(label));
+  const isLegacyTursoDomain =
+    hostnameLabels.length === 3 &&
+    hostnameLabels[1] === "turso" &&
+    hostnameLabels[2] === "io";
+
+  const isRegionalTursoDomain =
+    hostnameLabels.length === 4 &&
+    /^aws-[a-z0-9-]+-\\d+$/.test(hostnameLabels[1] ?? "") &&
+    hostnameLabels[2] === "turso" &&
+    hostnameLabels[3] === "io";
+
+  const isTursoDomain = isLegacyTursoDomain || isRegionalTursoDomain;
 
   if (!databaseLabelMatches || !isTursoDomain) {
     throw new Error(
