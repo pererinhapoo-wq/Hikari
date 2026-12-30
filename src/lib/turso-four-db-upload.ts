@@ -102,8 +102,8 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
     acceptedFileNames: ["catalog.db", "staging-catalog.sqlite"],
     label: "Catálogo Principal",
     description: "Animes, aliases e índice FTS5 de busca.",
-    urlEnvVar: "TURSO_CATALOG_PRIMARY_DATABASE_URL",
-    tokenEnvVar: "TURSO_CATALOG_PRIMARY_AUTH_TOKEN",
+    urlEnvVar: "TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL",
+    tokenEnvVar: "TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN",
     requiredTables: [
       "catalog_anime",
       "anime_alias",
