@@ -12,36 +12,43 @@ export interface HydratedProfileData {
 }
 
 /**
- * Fetch blocked user IDs for a given user from CORE (both incoming and outgoing blocks).
+ * Lista os bloqueios ativos no SOCIAL nas duas direções.
+ * A tabela social_block_fences é a fonte operacional de bloqueios após o cutover.
  */
 export async function getBlockedUserIds(
-  coreSql: Sql,
+  socialSql: Sql,
   userId: string,
 ): Promise<Set<string>> {
-  if (!userId) return new Set();
-  const rows = await coreSql<{ otherId: string }>`
-    SELECT CASE WHEN "blockerId" = ${userId} THEN "blockedId" ELSE "blockerId" END AS "otherId"
-    FROM "user_block"
-    WHERE "blockerId" = ${userId} OR "blockedId" = ${userId}
+  const cleanUserId = userId.trim();
+  if (!cleanUserId) return new Set();
+  const rows = await socialSql<{ otherId: string }>`
+    SELECT CASE
+      WHEN "blockerId" = ${cleanUserId} THEN "blockedId"
+      ELSE "blockerId"
+    END AS "otherId"
+    FROM "social_block_fences"
+    WHERE "active" = true
+      AND ("blockerId" = ${cleanUserId} OR "blockedId" = ${cleanUserId})
   `;
   return new Set(rows.map((r) => r.otherId).filter(Boolean));
 }
 
 /**
- * Fetch mutual blocked user IDs involving userA or userB from CORE.
+ * Lista todos os usuários bloqueados que envolvem userA ou userB no SOCIAL.
  */
 export async function getMutualBlockedUserIds(
-  coreSql: Sql,
+  socialSql: Sql,
   userA: string,
   userB?: string | null,
 ): Promise<Set<string>> {
-  const ids = [userA, userB].filter(Boolean) as string[];
+  const ids = [userA, userB].filter((id): id is string => Boolean(id && id.trim())).map((id) => id.trim());
   if (ids.length === 0) return new Set();
 
-  const rows = await coreSql<{ blockerId: string; blockedId: string }>`
+  const rows = await socialSql<{ blockerId: string; blockedId: string }>`
     SELECT "blockerId", "blockedId"
-    FROM "user_block"
-    WHERE "blockerId" = ANY(${ids}::text[]) OR "blockedId" = ANY(${ids}::text[])
+    FROM "social_block_fences"
+    WHERE "active" = true
+      AND ("blockerId" = ANY(${ids}::text[]) OR "blockedId" = ANY(${ids}::text[]))
   `;
   const blocked = new Set<string>();
   for (const r of rows) {
