@@ -1572,63 +1572,14 @@ export async function buildLocalAnimeFromDb(
       return null;
     }
 
-    const seasonRows = await sql.query<{
-      number: number;
-      title: string | null;
-      position: number;
-    }>(
-      `SELECT "number", "title", "position"
-       FROM "catalog_season"
-       WHERE "animeId" = $1
-       ORDER BY "position" ASC, "number" ASC;`,
-      [row.id],
+    const { getTursoPublishedEpisodesByCanonicalAnimeId } = await import(
+      "@/lib/turso-catalog-read.server"
     );
-
-    const episodeRows = await sql.query<{
-      id: string;
-      seasonNumber: number;
-      number: number;
-      title: string | null;
-      thumbnail: string | null;
-      duration: string | null;
-      synopsis: string | null;
-      videoUrl: string | null;
-      videoUrl2: string | null;
-      videoUrl3: string | null;
-      videoUrl4: string | null;
-      videoUrl5: string | null;
-      hikariPlayerEpisodeId: string | null;
-      audio: string | null;
-      hasValidDubSource: boolean;
-      published: boolean;
-      publishedAt: string | Date | null;
-      createdAt: string | Date | null;
-      badgeLancamento: boolean;
-      badgeNovo: boolean;
-      badgeFinal: boolean;
-    }>(
-      `SELECT
-         "id", "seasonNumber", "number", "title", "thumbnail",
-         "duration", "synopsis", "videoUrl", "videoUrl2",
-         "videoUrl3", "videoUrl4", "videoUrl5",
-         "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
-         "audio",
-         EXISTS (
-           SELECT 1
-           FROM "episode_sources" es
-           WHERE es."episode_id" = "catalog_episode"."id"
-             AND es."lang" = 'dub'
-             AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
-         ) AS "hasValidDubSource",
-         "published", "publishedAt", "createdAt",
-         COALESCE("badge_lancamento", false) AS "badgeLancamento",
-         COALESCE("badge_novo", false) AS "badgeNovo",
-         COALESCE("badge_final", false) AS "badgeFinal"
-       FROM "catalog_episode"
-       WHERE "animeId" = $1 AND "published" = true
-       ORDER BY "seasonNumber" ASC, "number" ASC;`,
-      [row.id],
+    const episodeData = await getTursoPublishedEpisodesByCanonicalAnimeId(
+      row.id,
     );
+    const seasonRows = episodeData.seasons;
+    const episodeRows = episodeData.episodes;
 
     const seasonMap = new Map<number, Season>();
     for (const s of seasonRows) {
@@ -1640,22 +1591,7 @@ export async function buildLocalAnimeFromDb(
       });
     }
 
-    let resolvedEpisodeRows = episodeRows;
-    if (episodeRows.length > 0 && isEpisodeDatabaseConfigured()) {
-      try {
-        const epSql = await getEpisodeSql();
-        const authEpRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, [row.id]);
-        if (authEpRows.length > 0) {
-          resolvedEpisodeRows = applyAuthoritativeEpisodeOverlay(episodeRows, authEpRows);
-        }
-      } catch (epMetaErr) {
-        console.warn(
-          "[catalog-server-overlay] Falha ao aplicar overlay de episódios do novo Neon:",
-          epMetaErr instanceof Error ? epMetaErr.message : String(epMetaErr),
-        );
-      }
-    }
-
+    const resolvedEpisodeRows = episodeRows;
     for (const ep of resolvedEpisodeRows) {
       let targetSeason = seasonMap.get(ep.seasonNumber);
       if (!targetSeason) {
