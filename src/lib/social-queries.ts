@@ -33,6 +33,32 @@ export async function getBlockedUserIds(
 }
 
 /**
+ * Verifica um par de usuários nas duas direções com uma única consulta pontual.
+ */
+export async function isBlockedEitherDirection(
+  socialSql: Sql,
+  userA: string,
+  userB: string,
+): Promise<boolean> {
+  const cleanA = userA.trim();
+  const cleanB = userB.trim();
+  if (!cleanA || !cleanB || cleanA === cleanB) return false;
+  const rows = await socialSql<{ blocked: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+      FROM "social_block_fences"
+      WHERE "active" = true
+        AND (
+          ("blockerId" = ${cleanA} AND "blockedId" = ${cleanB})
+          OR
+          ("blockerId" = ${cleanB} AND "blockedId" = ${cleanA})
+        )
+    ) AS blocked
+  `;
+  return Boolean(rows[0]?.blocked);
+}
+
+/**
  * Lista todos os usuários bloqueados que envolvem userA ou userB no SOCIAL.
  */
 export async function getMutualBlockedUserIds(
