@@ -496,15 +496,15 @@ afterEach(() => {
   }
 });
 
-test("1. Feature flag HIKARI_TURSO_SEARCH_MODE defaults strictly to legacy and parses fts5_hybrid explicitly", () => {
-  assert.equal(getConfiguredTursoSearchMode({}), "legacy");
+test("1. Feature flag HIKARI_TURSO_SEARCH_MODE defaults to FTS5 and requires explicit legacy opt-in", () => {
+  assert.equal(getConfiguredTursoSearchMode({}), "fts5_hybrid");
   assert.equal(
     getConfiguredTursoSearchMode({ HIKARI_TURSO_SEARCH_MODE: "" }),
-    "legacy",
+    "fts5_hybrid",
   );
   assert.equal(
     getConfiguredTursoSearchMode({ HIKARI_TURSO_SEARCH_MODE: "unknown_mode" }),
-    "legacy",
+    "fts5_hybrid",
   );
   assert.equal(
     getConfiguredTursoSearchMode({ HIKARI_TURSO_SEARCH_MODE: "legacy" }),
