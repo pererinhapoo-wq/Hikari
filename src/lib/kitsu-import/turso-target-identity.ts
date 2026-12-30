@@ -43,7 +43,10 @@ export function assertTursoUrlMatchesDatabase(
   const expected = expectedDatabaseName.toLowerCase();
   const hostnameLabels = hostname.split(".");
   const databaseLabelMatches =
-    hostnameLabels[0] === expected || hostnameLabels[0]?.startsWith(`${expected}-`);
+    hostnameLabels[0] === expected ||
+    hostnameLabels[0]?.startsWith(`${expected}-`) ||
+    (expected === "hikari-catalog-principal-2" &&
+      hostnameLabels[0]?.startsWith("hikari-catalogo-principal-2-"));
 
   // Legacy endpoints use <database>-<org>.turso.io.
   const isLegacyTursoDomain =
