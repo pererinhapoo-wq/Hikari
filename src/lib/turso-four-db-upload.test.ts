@@ -826,6 +826,7 @@ test("automatic reverse rollback triggers when publishing hikari-public-read fai
     );
 
     // Inject a failure on hikari-public-read's publish transaction!
+    let publicReadTransactionCalls = 0;
     let failedOnce = false;
     const baseFactory = h.deps.clientFactory!;
     const flakyDeps: TursoServerDependencies = {
@@ -837,9 +838,12 @@ test("automatic reverse rollback triggers when publishing hikari-public-read fai
           get(target, prop) {
             if (prop === "transaction") {
               return async (mode?: "write" | "read" | "deferred") => {
-                if (!failedOnce) {
+                publicReadTransactionCalls += 1;
+                // The first transaction creates the pre-publish backup in Phase A.
+                // Fail the second transaction, which is the actual live cutover in Phase B.
+                if (publicReadTransactionCalls === 2 && !failedOnce) {
                   failedOnce = true;
-                  throw new Error("Simulated Turso outage on hikari-public-read");
+                  throw new Error("Simulated Turso outage during hikari-public-read cutover");
                 }
                 return target.transaction(mode);
               };
