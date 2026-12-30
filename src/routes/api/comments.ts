@@ -46,6 +46,8 @@ import {
   CommentsMaintenanceBlockedError,
 } from "@/lib/settings/comments-maintenance.server";
 import type { Sql } from "@/lib/db";
+import { getSocialSql as getSocialSqlClient } from "@/lib/social-db";
+import { getBlockedUserIds } from "@/lib/social-queries";
 
 const GET_COMMENTS_NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -1140,6 +1142,7 @@ export async function handlePostComments(
   request: Request,
   deps?: {
     getSql?: () => Promise<Sql>;
+    getSocialSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
@@ -1170,6 +1173,21 @@ export async function handlePostComments(
               { status: 401 },
             );
           }
+
+          let socialSqlPromise: Promise<Sql> | null = null;
+          let blockedIdsPromise: Promise<Set<string>> | null = null;
+          const getSocialSqlForRequest = () => {
+            socialSqlPromise ??= deps?.getSocialSql
+              ? deps.getSocialSql()
+              : getSocialSqlClient();
+            return socialSqlPromise;
+          };
+          const getBlockedIdsForRequest = () => {
+            blockedIdsPromise ??= getSocialSqlForRequest().then((socialSql) =>
+              getBlockedUserIds(socialSql, apiUser.id),
+            );
+            return blockedIdsPromise;
+          };
 
           const activeBan = adminSql
             ? await getActiveUserBan(adminSql, apiUser.id)
@@ -1345,30 +1363,19 @@ export async function handlePostComments(
 
             parentAuthorId = parent.userId ? String(parent.userId) : null;
 
-            // Bloqueio mútuo (CORE legado): verificado apenas quando legacyCoreSql está disponível (dev/testes)
-            if (legacyCoreSql && parentAuthorId && parentAuthorId !== apiUser.id) {
-              const blockCheck = await legacyCoreSql.query(
-                `
-                  select 1 from "user_block"
-                  where ("blockerId" = $1 and "blockedId" = $2)
-                     or ("blockerId" = $2 and "blockedId" = $1)
-                  limit 1
-                `,
-                [apiUser.id, parentAuthorId],
+            // Bloqueios ativos e direcionais são verificados no SOCIAL.
+            if (
+              parentAuthorId &&
+              parentAuthorId !== apiUser.id &&
+              (await getBlockedIdsForRequest()).has(parentAuthorId)
+            ) {
+              return Response.json(
+                {
+                  error:
+                    "Não é possível interagir ou responder a este comentário devido a um bloqueio ativo entre os usuários.",
+                },
+                { status: 403 },
               );
-              const blockRows: any[] = Array.isArray(blockCheck)
-                ? blockCheck
-                : (blockCheck as any)?.rows ?? [];
-
-              if (blockRows.length > 0) {
-                return Response.json(
-                  {
-                    error:
-                      "Não é possível interagir ou responder a este comentário devido a um bloqueio ativo entre os usuários.",
-                  },
-                  { status: 403 },
-                );
-              }
             }
           }
 
@@ -1432,15 +1439,19 @@ export async function handlePostComments(
           if (legacyCoreSql && parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
             try {
               const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
-              await executeCreateNotification(legacyCoreSql, {
-                userId: parentAuthorId,
-                actorId: apiUser.id,
-                type: "comment_reply",
-                message: replyMessage,
-                commentId,
-                animeId: targetAnimeId,
-                episodeId: targetEpisodeId,
-              });
+              await executeCreateNotification(
+                legacyCoreSql,
+                {
+                  userId: parentAuthorId,
+                  actorId: apiUser.id,
+                  type: "comment_reply",
+                  message: replyMessage,
+                  commentId,
+                  animeId: targetAnimeId,
+                  episodeId: targetEpisodeId,
+                },
+                await getSocialSqlForRequest(),
+              );
             } catch (notifError) {
               console.error(
                 "[api/comments] Erro ao criar notificação de resposta:",
@@ -1474,35 +1485,10 @@ export async function handlePostComments(
                   ),
                 );
 
-                let blockedIdSet = new Set<string>();
-                if (candidateTargetIds.length > 0) {
-                  const blockRes = await legacyCoreSql.query<{
-                    blockerId: string;
-                    blockedId: string;
-                  }>(
-                    `
-                      select "blockerId", "blockedId"
-                      from "user_block"
-                      where ("blockerId" = $1 and "blockedId" = any($2::text[]))
-                         or ("blockedId" = $1 and "blockerId" = any($2::text[]))
-                    `,
-                    [apiUser.id, candidateTargetIds],
-                  );
-                  const blockRows: Array<{
-                    blockerId?: string;
-                    blockedId?: string;
-                  }> = Array.isArray(blockRes)
-                    ? blockRes
-                    : (blockRes as any)?.rows ?? [];
-                  blockedIdSet = new Set(
-                    blockRows
-                      .flatMap((row) => [
-                        String(row?.blockerId || ""),
-                        String(row?.blockedId || ""),
-                      ])
-                      .filter((uid) => Boolean(uid) && uid !== apiUser.id),
-                  );
-                }
+                const blockedIdSet =
+                  candidateTargetIds.length > 0
+                    ? await getBlockedIdsForRequest()
+                    : new Set<string>();
 
                 const targetUserIds = candidateTargetIds.filter(
                   (uid) => !blockedIdSet.has(uid),
