@@ -792,7 +792,7 @@ test("automatic reverse rollback triggers when publishing hikari-public-read fai
       "hikari-catalog-principal": { catalog_anime: 1 },
       "hikari-entities": { catalog_character: 1 },
       "hikari-episodes": { catalog_season: 1, catalog_episode: 1 },
-      "hikari-public-read": { public_anime_projection: 1 },
+      "hikari-public-read": { public_anime_projection: 1, public_episode_projection: 1 },
     });
     const fp = await h.fingerprint(snapshots);
 
@@ -818,6 +818,10 @@ test("automatic reverse rollback triggers when publishing hikari-public-read fai
     );
     await runFourDbStageBatch(
       { runId, db: "hikari-public-read", table: "public_anime_projection", batchIndex: 0, columns: ["anime_id", "title"], rows: [["live-1", "New Pub"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-public-read", table: "public_episode_projection", batchIndex: 0, columns: ["episode_id", "anime_id"], rows: [["ep-keep", "live-1"]] },
       h.deps,
     );
 
