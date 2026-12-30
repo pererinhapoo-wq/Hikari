@@ -188,26 +188,29 @@ async function handleValidateAndLoad(
   const database = new SQL.Database(bytes);
 
   try {
-    // 1. PRAGMA integrity_check
-    const integrityValue = String(readSingleScalar(database, "PRAGMA integrity_check") ?? "");
-    if (integrityValue !== "ok") {
-      throw new Error(`PRAGMA integrity_check falhou em ${msg.fileName}: ${integrityValue}.`);
-    }
-
-    // 2. PRAGMA foreign_key_check
-    const fkStmt = database.prepare("PRAGMA foreign_key_check");
-    let fkViolations = 0;
-    try {
-      if (fkStmt.step()) {
-        fkViolations = 1;
+    // sql.js não inclui o módulo FTS5. No modo catálogo isolado, executar
+    // integrity_check/foreign_key_check pode tentar carregar a tabela virtual
+    // FTS5 e falhar com "no such module: fts5". O arquivo é validado por
+    // cabeçalho, schema, PKs e contagens; a integridade FTS5 será conferida
+    // no Turso de destino, que possui FTS5.
+    if (!msg.catalogOnly) {
+      const integrityValue = String(readSingleScalar(database, "PRAGMA integrity_check") ?? "");
+      if (integrityValue !== "ok") {
+        throw new Error(`PRAGMA integrity_check falhou em ${msg.fileName}: ${integrityValue}.`);
       }
-    } finally {
-      fkStmt.free();
-    }
-    if (fkViolations > 0) {
-      throw new Error(
-        `PRAGMA foreign_key_check encontrou violações referenciais em ${msg.fileName}.`,
-      );
+
+      const fkStmt = database.prepare("PRAGMA foreign_key_check");
+      let fkViolations = 0;
+      try {
+        if (fkStmt.step()) fkViolations = 1;
+      } finally {
+        fkStmt.free();
+      }
+      if (fkViolations > 0) {
+        throw new Error(`PRAGMA foreign_key_check encontrou violações referenciais em ${msg.fileName}.`);
+      }
+    } else {
+      warnings.push("Integridade FTS5/SQLite será conferida no banco Turso de destino; sql.js local não possui FTS5.");
     }
 
     // 3. Capture sqlite_master schema objects
