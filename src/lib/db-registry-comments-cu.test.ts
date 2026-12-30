@@ -174,6 +174,26 @@ async function createIsolatedProfileDatabase(): Promise<{
   return { profilePg, profileSql: sql };
 }
 
+async function createIsolatedSocialDatabase(): Promise<{
+  socialPg: PGlite;
+  socialSql: Sql;
+}> {
+  const socialPg = new PGlite();
+  await socialPg.exec(`
+    CREATE TABLE "social_block_fences" (
+      "blockerId" text NOT NULL,
+      "blockedId" text NOT NULL,
+      "lastProcessedGeneration" bigint NOT NULL DEFAULT 0,
+      "active" boolean NOT NULL DEFAULT false,
+      "lastBlockOperationId" varchar(128),
+      "updatedAt" timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY ("blockerId", "blockedId")
+    );
+  `);
+  const wrapped = wrapPGliteWithSpy(socialPg);
+  return { socialPg, socialSql: wrapped.sql };
+}
+
 const ALLOW_GATE: AdaptiveGateResult = {
   status: "allow",
   reason: "ok",
@@ -198,6 +218,8 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
   let resetCommentQueries: () => void;
   let profilePg: PGlite;
   let profileSql: Sql;
+  let socialPg: PGlite;
+  let socialSql: Sql;
 
   before(async () => {
     const coreSql = await getSql();
@@ -214,6 +236,10 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     const isolatedProfile = await createIsolatedProfileDatabase();
     profilePg = isolatedProfile.profilePg;
     profileSql = isolatedProfile.profileSql;
+
+    const isolatedSocial = await createIsolatedSocialDatabase();
+    socialPg = isolatedSocial.socialPg;
+    socialSql = isolatedSocial.socialSql;
 
     for (const u of [
       { id: userId, name: "Autor Separação", nick: `sep1_${runTag.slice(-5)}`, role: "user" },
@@ -281,6 +307,9 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     if (profilePg) {
       await profilePg.close();
     }
+    if (socialPg) {
+      await socialPg.close();
+    }
     const coreSql = await getSql();
     await coreSql.query(`DELETE FROM "notification" WHERE "userId" = ANY($1::text[]);`, [
       [userId, otherUserId, adminUserId],
@@ -309,6 +338,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
       "social_outbox_events",
       "social_ledger_events",
       "social_checkpoints",
+      "social_block_fences",
     ]);
     assert.equal(COMMENTS_DATABASE_SPEC.envVar, "DATABASE_URL_COMMENTS");
     assert.equal(COMMENTS_DATABASE_SPEC.allowPgliteFallbackInDev, false);
@@ -415,6 +445,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     });
     const postRes = await handlePostComments(postReq, {
       getSql: async () => spyCoreSql,
+      getSocialSql: async () => socialSql,
       getCommentsSql: async () => commentsSql,
       getProfileSql: async () => profileSql,
       evaluateGate: async () => ALLOW_GATE,
@@ -439,6 +470,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     );
     const getRes = await handleGetComments(getReq, {
       getSql: async () => spyCoreSql,
+      getSocialSql: async () => socialSql,
       getCommentsSql: async () => commentsSql,
       getProfileSql: async () => profileSql,
       evaluateGate: async () => ALLOW_GATE,
@@ -466,6 +498,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     });
     const likeRes = await handlePostCommentLike(likeReq, {
       getSql: async () => spyCoreSql,
+      getSocialSql: async () => socialSql,
       getCommentsSql: async () => commentsSql,
       getProfileSql: async () => profileSql,
       evaluateGate: async () => ALLOW_GATE,
@@ -498,6 +531,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     });
     const reportRes = await handlePostCommentsModeration(reportReq, {
       getSql: async () => spyCoreSql,
+      getSocialSql: async () => socialSql,
       getCommentsSql: async () => commentsSql,
       evaluateGate: async () => ALLOW_GATE,
     });
@@ -567,6 +601,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
       }),
       {
         getSql: async () => spyCoreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -591,6 +626,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
           email: `${adminUserId}@hikaritv.test`,
         }),
         getSql: async () => spyCoreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -615,6 +651,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
           email: `${adminUserId}@hikaritv.test`,
         }),
         getSql: async () => spyCoreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -636,6 +673,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
       }),
       {
         getSql: async () => spyCoreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -653,6 +691,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
       }),
       {
         getSql: async () => spyCoreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
