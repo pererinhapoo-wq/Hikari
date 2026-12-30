@@ -103,6 +103,18 @@ export const PROFILE_DATABASE_SPEC: DatabaseSpec = {
   poolMax: 2,
 };
 
+export const CATALOG_DATABASE_SPEC: DatabaseSpec = {
+  id: "catalog",
+  label: "Hikari CATALOG",
+  envVar: "HIKARI_CATALOG_DATABASE_URL",
+  allowPgliteFallbackInDev: false,
+  migrationsDir: "",
+  migrationsTable: "_catalog_migrations",
+  advisoryLockId: "884192038477",
+  requiredTables: ["catalog_anime", "catalog_episode", "catalog_season"],
+  poolMax: 2,
+};
+
 export const EPISODES_DATABASE_SPEC: DatabaseSpec = {
   id: "episodes",
   label: "Hikari EPISODES",
@@ -133,6 +145,7 @@ const BUILTIN_DATABASE_SPECS: Record<string, DatabaseSpec> = {
   comments: COMMENTS_DATABASE_SPEC,
   profile: PROFILE_DATABASE_SPEC,
   episodes: EPISODES_DATABASE_SPEC,
+  catalog: CATALOG_DATABASE_SPEC,
   operations: OPERATIONS_DATABASE_SPEC,
 };
 
@@ -145,7 +158,7 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   blocks: "core",
   notifications: "core",
   // Leituras públicas de catálogo operam via Turso; escrita/admin via HIKARI ADMIN (hikari-admin-db.server.ts).
-  catalog: "core",
+  catalog: "catalog",
   episodes: "episodes",
   // Pendente: user_episode_progress / user_watched_episode / user_anime_tracking / user_favorite / profile lists ainda sem banco separado.
   progress: "core",
