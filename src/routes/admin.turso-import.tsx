@@ -477,14 +477,6 @@ function AdminTursoImportPage() {
     async (file: File | null) => {
       if (!file || isUploading || catalogOnlyBusy || artifactZipBusy) return;
       catalogManualSourceSelectedRef.current = true;
-      try {
-        await saveCatalogSqliteForResume(file);
-        appendLog("Arquivo do catálogo preservado neste navegador para retomada após fechar a página.");
-      } catch (storageError) {
-        appendLog("Aviso: não foi possível preservar o arquivo do catálogo neste navegador: " +
-          (storageError instanceof Error ? storageError.message : "erro de armazenamento") +
-          ". A retomada após fechar o navegador exigirá selecionar o arquivo novamente.");
-      }
       setCatalogOnlyFile({
         status: "validating",
         fileName: file.name,
@@ -504,6 +496,23 @@ function AdminTursoImportPage() {
               fileSizeBytes: file.size,
               buffer: await file.arrayBuffer(),
             };
+
+        // Persist only the extracted SQLite, never the source ZIP. This keeps
+        // resume/upload aligned with the catalog-only filename contract.
+        try {
+          const resumableCatalog = new File(
+            [selectedSqlite.buffer],
+            "catalog.db",
+            { type: "application/vnd.sqlite3" },
+          );
+          await saveCatalogSqliteForResume(resumableCatalog);
+          appendLog("Somente o SQLite extraído do catálogo foi preservado para retomada.");
+        } catch (storageError) {
+          appendLog("Aviso: não foi possível preservar o SQLite do catálogo neste navegador: " +
+            (storageError instanceof Error ? storageError.message : "erro de armazenamento") +
+            ". A retomada após fechar o navegador exigirá selecionar o arquivo novamente.");
+        }
+
         setCatalogOnlyFile((current) => ({
           ...current,
           fileName: selectedSqlite.fileName,
@@ -525,8 +534,8 @@ function AdminTursoImportPage() {
         }
         setCatalogOnlyFile({
           status: "valid",
-          fileName: file.name,
-          fileSizeBytes: file.size,
+          fileName: selectedSqlite.fileName,
+          fileSizeBytes: selectedSqlite.fileSizeBytes,
           snapshot: response.snapshot,
           warnings: response.warnings,
           error: null,
