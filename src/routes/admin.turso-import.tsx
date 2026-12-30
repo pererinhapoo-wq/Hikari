@@ -158,6 +158,7 @@ function AdminTursoImportPage() {
   const [catalogOnlyBusy, setCatalogOnlyBusy] = useState(false);
   const [catalogOnlyProgress, setCatalogOnlyProgress] = useState<UploadPhaseProgress | null>(null);
   const [catalogOnlyFeedback, setCatalogOnlyFeedback] = useState<string | null>(null);
+  const [catalogOnlySchemaCheck, setCatalogOnlySchemaCheck] = useState<SchemaCheckResponse | null>(null);
   const [catalogOnlyPublishConfirmed, setCatalogOnlyPublishConfirmed] = useState(false);
   const [catalogOnlyPublishConfirmText, setCatalogOnlyPublishConfirmText] = useState("");
 
@@ -1078,6 +1079,7 @@ function AdminTursoImportPage() {
         getAuthToken: getBearerToken,
         onProgress: (next) => setCatalogOnlyProgress(next),
         onCheckpointUpdate: (checkpoint) => setCatalogOnlyCheckpoint(checkpoint),
+        onSchemaCheck: (result) => setCatalogOnlySchemaCheck(result),
       });
       if (result.ok) {
         const message = "Staging do catálogo validado em hikari-catalog-principal-2. A produção ainda não foi publicada.";
@@ -1531,6 +1533,34 @@ function AdminTursoImportPage() {
             </div>
           )}
           {catalogOnlyFeedback && <p role="status" aria-live="polite" className="text-xs text-sky-100/90">{catalogOnlyFeedback}</p>}
+          {catalogOnlySchemaCheck && !catalogOnlySchemaCheck.ok && (
+            <div className="space-y-2 rounded-lg border border-rose-500/30 bg-rose-500/[0.06] p-3">
+              <p className="text-xs font-semibold text-rose-200">Detalhes da divergência do schema — somente leitura</p>
+              {catalogOnlySchemaCheck.results.map((result) => (
+                <div key={result.db} className="space-y-2">
+                  {result.changedDetails?.map((detail) => (
+                    <details key={detail.object} open className="rounded border border-white/10 bg-black/25 p-2">
+                      <summary className="cursor-pointer text-xs font-medium text-amber-200">{detail.object} — SQL do SQLite e do Turso</summary>
+                      <textarea
+                        readOnly
+                        rows={12}
+                        spellCheck={false}
+                        value={detail.comparisonText || [
+                          "ESPERADO NO SQLITE",
+                          detail.expectedSql || "(SQL esperado não recebido)",
+                          "",
+                          "ENCONTRADO NO TURSO",
+                          detail.actualSql || "(SQL remoto não recebido)",
+                        ].join("\\n")}
+                        className="mt-2 w-full rounded-md border border-white/10 bg-black/40 p-2 font-mono text-[11px] leading-relaxed text-white/85 whitespace-pre overflow-auto"
+                      />
+                    </details>
+                  ))}
+                  {result.error && <p className="text-xs text-rose-200">{result.error}</p>}
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* Step 2: Artifact ZIP or Individual SQLite Files */}
