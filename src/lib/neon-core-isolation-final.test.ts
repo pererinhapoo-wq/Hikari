@@ -45,6 +45,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       "src/lib/profile-favorites.functions.ts",
       "src/lib/profile-lists.functions.ts",
       "src/lib/profile-tracking.functions.ts",
+      "src/lib/social-queries.ts",
       "src/lib/profile-playback.functions.ts",
       "src/lib/notifications.functions.ts",
       "src/lib/social-mutations.ts",
@@ -76,15 +77,32 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
           /JOIN "catalog_anime"/,
           "tracking must hydrate CATALOG metadata separately from PROFILE rows",
         );
-        assert.equal(
-          (content.match(/getLegacyCoreSql\(/g) ?? []).length,
-          1,
-          "tracking may only retain the isolated CORE user_block privacy check",
-        );
-        assert.match(
+        assert.doesNotMatch(
           content,
-          /function getTrackingPrivacySql[\s\S]*?getLegacyCoreSql\("Verificação de bloqueio do perfil"\)/,
-          "the remaining CORE call must be isolated to the legacy user_block privacy check",
+          /getLegacyCoreSql/,
+          "tracking privacy and user data must not fall back to legacy CORE",
+        );
+        assert.match(content, /getSocialSql/);
+      }
+      if (file === "src/lib/profile.functions.ts") {
+        assert.doesNotMatch(
+          content,
+          /from "user_block"/,
+          "profile privacy and block management must read SOCIAL block fences, never CORE user_block",
+        );
+      }
+      if (file === "src/lib/notifications.functions.ts") {
+        assert.doesNotMatch(
+          content,
+          /from "user_block"/,
+          "notification actor filtering must use SOCIAL block fences",
+        );
+      }
+      if (file === "src/lib/social-mutations.ts") {
+        assert.doesNotMatch(
+          content,
+          /readLiveCoreBlockStatesCombined|readLiveCoreBlockState\(|assertNoLiveCoreBlockAndSyncFenceInTx|from "user_block"/,
+          "social interaction authorization must use SOCIAL block fences",
         );
       }
       if (file === "src/lib/storage/blob-cleanup.server.ts") {
