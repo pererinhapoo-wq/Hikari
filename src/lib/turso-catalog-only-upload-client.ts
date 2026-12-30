@@ -45,6 +45,7 @@ export interface RunCatalogOnlyUploadOptions {
   getAuthToken?: () => string | null;
   onProgress: (progress: UploadPhaseProgress) => void;
   onCheckpointUpdate: (checkpoint: CatalogOnlyCheckpoint) => void;
+  onSchemaCheck?: (response: SchemaCheckResponse) => void;
 }
 
 export interface RunCatalogOnlyUploadResult {
@@ -255,6 +256,7 @@ export async function runCatalogOnlyUploadWorkflow(
       ),
       "Falha ao conferir o schema do novo catálogo.",
     );
+    options.onSchemaCheck?.(schema);
     if (!schema.ok) throw new Error(schema.blockers.join(" | ") || "Schema do novo catálogo incompatível.");
 
     if (canResume) {
