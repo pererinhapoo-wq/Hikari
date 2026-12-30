@@ -1434,7 +1434,7 @@ function AdminTursoImportPage() {
                 <span>{catalogOnlyProgress.totalRowsAllDbs > 0 ? Math.round((catalogOnlyProgress.uploadedRowsAllDbs / catalogOnlyProgress.totalRowsAllDbs) * 100) : 0}%</span>
               </div>
               <div className="h-2 overflow-hidden rounded-full bg-white/10">
-                <div className="h-full bg-sky-400 transition-all" style={{ width: `${catalogOnlyProgress.percent}%` }} />
+                <div className="h-full bg-sky-400 transition-all" style={{ width: `${catalogOnlyProgress.totalRowsAllDbs > 0 ? Math.round((catalogOnlyProgress.uploadedRowsAllDbs / catalogOnlyProgress.totalRowsAllDbs) * 100) : 0}%` }} />
               </div>
             </div>
           )}
