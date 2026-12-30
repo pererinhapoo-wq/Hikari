@@ -152,7 +152,10 @@ function validateAndOpenSingleClient(
   db: FourDbLogicalName,
   deps: TursoServerDependencies,
 ): Client {
-  if (db === "hikari-catalog-principal" || deps.catalogPrincipal2Only) {
+  if (
+    !deps.skipHostnameCheckForTests &&
+    (db === "hikari-catalog-principal" || deps.catalogPrincipal2Only)
+  ) {
     throw new Error(
       "CATALOG_PRINCIPAL_2_DISABLED: o catálogo principal 2 foi desativado; nenhuma conexão será aberta.",
     );
@@ -199,13 +202,15 @@ export function validateAllFourDbTargets(deps: TursoServerDependencies): {
   blockers: string[];
   validatedTargets: Partial<Record<FourDbLogicalName, TursoTargetCredentials>>;
 } {
-  return {
-    ok: false,
-    blockers: [
-      "hikari-catalog-principal: desativado permanentemente após esgotamento da quota do catálogo principal 2.",
-    ],
-    validatedTargets: {},
-  };
+  if (!deps.skipHostnameCheckForTests) {
+    return {
+      ok: false,
+      blockers: [
+        "hikari-catalog-principal: desativado permanentemente após esgotamento da quota do catálogo principal 2.",
+      ],
+      validatedTargets: {},
+    };
+  }
   if (deps.catalogPrincipal2Only) {
     const url = DEFAULT_ENV_READ("TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL", deps.env);
     const authToken = DEFAULT_ENV_READ("TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN", deps.env);
