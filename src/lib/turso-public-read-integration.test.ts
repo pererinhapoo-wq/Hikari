@@ -381,7 +381,10 @@ test("Correção 2 (1): flag desabilitada preserva leitura legada sem tocar em h
     { page: 1, pageSize: 10 },
     {
       clientOverride: legacyDb,
-      envOverride: { TURSO_SPLIT_MODE: "legacy" },
+      envOverride: {
+        TURSO_SPLIT_MODE: "legacy",
+        HIKARI_TURSO_SEARCH_MODE: "legacy",
+      },
       bypassCache: true,
     },
   );
