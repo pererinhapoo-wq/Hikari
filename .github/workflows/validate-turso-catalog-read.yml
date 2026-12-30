@@ -8,6 +8,7 @@ on:
       - "src/lib/catalog-episodes.server.ts"
       - "src/lib/turso-catalog-read.test.ts"
       - "src/lib/turso-catalog-read.server.ts"
+      - "src/lib/turso-public-read-integration.test.ts"
       - "src/lib/turso-catalog-config.ts"
       - "src/lib/turso-catalog-search-fts5.test.ts"
       - ".github/workflows/validate-turso-catalog-read.yml"
