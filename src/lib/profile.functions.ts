@@ -4389,14 +4389,19 @@ export async function executeSetUserBadge(
   // Validação canônica no servidor: somente administradores autorizados podem conceder/remover selos.
   // O selo ADMIN ("badgeAdmin") é exclusivamente visual e nunca concede privilégios administrativos.
   const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
-  const actorRows = await sql<{ email: string | null; role: string | null }>`
-    select u."email", p."role"
-    from "user" u
-    left join "profile" p on p."userId" = u."id"
-    where u."id" = ${actor.userId}
-    limit 1
-  `;
-  const actorRow = actorRows[0];
+  const profileSql = await resolveProfileSql(profileSqlOverride);
+  const [actorRows, actorProfileRows] = await Promise.all([
+    sql<{ email: string | null }>`
+      select "email" from "user" where "id" = ${actor.userId} limit 1
+    `,
+    profileSql<{ role: string | null }>`
+      select "role" from "profile" where "userId" = ${actor.userId} limit 1
+    `,
+  ]);
+  const actorRow = {
+    email: actorRows[0]?.email ?? null,
+    role: actorProfileRows[0]?.role ?? null,
+  };
   const authorized = await isAuthorizedAdminAccount({
     userId: actor.userId,
     email: actorRow?.email ?? actor.email ?? null,
@@ -4423,7 +4428,6 @@ export async function executeSetUserBadge(
     throw new Error("Usuário alvo não encontrado.");
   }
 
-  const profileSql = await resolveProfileSql(profileSqlOverride);
   await ensureUserProfile(profileSql, targetUser);
 
   let updatedRows: Array<{
