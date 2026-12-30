@@ -802,6 +802,10 @@ describe("Etapa B / Fase 3 — Integridade de Episódios, Histórico e Progresso
       animeId: aid,
       episodeId: "ep-new-24",
       episodeNumber: 1,
+    }, {
+      profileSqlOverride: sql,
+      catalogSqlOverride: sql,
+      episodesSqlOverride: sql,
     });
     assert.equal(sessionRes.currentTime, 500);
   });
