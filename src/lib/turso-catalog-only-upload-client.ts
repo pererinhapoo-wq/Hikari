@@ -483,7 +483,7 @@ export async function runCatalogOnlyUploadWorkflow(
           const batch = await reader.readNextBatch(CATALOG_DB, table, currentIndex);
           done = batch.done;
           batchIndex += 1;
-          if (batch.rows.length === 0) break;
+          if (batch.rows.length === 0) { done = true; break; }
           if (confirmedIndexes.has(currentIndex)) continue;
           pending.push({ batch, index: currentIndex });
         }
