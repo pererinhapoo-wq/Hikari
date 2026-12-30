@@ -3744,7 +3744,7 @@ export const getReceivedFollowRequests = createServerFn({
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
     const ownerId = context.userId;
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     const socialSql = await getSocialSql();
 
     const blockedIds = await getBlockedUserIds(socialSql, ownerId);
@@ -3785,7 +3785,7 @@ export const getSentFollowRequests = createServerFn({
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
     const viewerId = context.userId;
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     const socialSql = await getSocialSql();
 
     const blockedIds = await getBlockedUserIds(socialSql, viewerId);
@@ -3827,7 +3827,7 @@ export const getUserRelationship = createServerFn({
   .validator((d: { targetUserId: string }) => followTargetSchema.parse(d))
   .handler(async ({ context, data }): Promise<UserRelationship> => {
     const viewerId = context?.userId ?? null;
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeGetUserRelationship(sql, viewerId, data.targetUserId);
   });
 
@@ -4349,7 +4349,7 @@ export const searchUsers = createServerFn({
       }
     }
 
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     const viewerUserId = context?.userId ?? null;
     return executeSearchUsers(sql, viewerUserId, data);
   });
