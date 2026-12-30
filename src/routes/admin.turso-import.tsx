@@ -135,6 +135,7 @@ function AdminTursoImportPage() {
   const [remainingPublishBusy, setRemainingPublishBusy] = useState(false);
   const [remainingPublishConfirmed, setRemainingPublishConfirmed] = useState(false);
   const [remainingPublishConfirmText, setRemainingPublishConfirmText] = useState("");
+  const [remainingPublishFeedback, setRemainingPublishFeedback] = useState<string | null>(null);
   const [progress, setProgress] = useState<UploadPhaseProgress | null>(null);
   const [stagingVerifyResult, setStagingVerifyResult] = useState<VerifyStagingResponse | null>(null);
   const [verifyResult, setVerifyResult] = useState<VerifyResponse | null>(null);
@@ -789,14 +790,28 @@ function AdminTursoImportPage() {
   const handlePublishRemainingThree = useCallback(async () => {
     const snapshots = buildSnapshotsRecord();
     const runId = "turso_ecbdd3e57aa74b7cb319b09eec710dd8";
-    if (
-      !snapshots ||
-      !compositeFingerprint ||
-      remainingPublishBusy ||
-      !remainingPublishConfirmed ||
-      remainingPublishConfirmText.trim() !== THREE_DB_CONFIRMATION_TOKEN
-    ) return;
+    if (!snapshots) {
+      setRemainingPublishFeedback("Os quatro arquivos SQLite não estão carregados nesta sessão. Nenhuma solicitação foi enviada.");
+      return;
+    }
+    if (!compositeFingerprint) {
+      setRemainingPublishFeedback("Aguarde a conferência SHA-256 dos arquivos terminar. Nenhuma solicitação foi enviada.");
+      return;
+    }
+    if (remainingPublishBusy) {
+      setRemainingPublishFeedback("A solicitação já está em andamento.");
+      return;
+    }
+    if (!remainingPublishConfirmed) {
+      setRemainingPublishFeedback("Marque a confirmação para liberar a publicação parcial.");
+      return;
+    }
+    if (remainingPublishConfirmText.trim() !== THREE_DB_CONFIRMATION_TOKEN) {
+      setRemainingPublishFeedback("O código de confirmação não confere. Digite HIKARI_REMAINING_THREE_DBS exatamente.");
+      return;
+    }
 
+    setRemainingPublishFeedback("Solicitação enviada. Aguardando resposta do servidor; não feche esta página.");
     setRemainingPublishBusy(true);
     appendLog("Iniciando publicação isolada de hikari-entities, hikari-episodes e hikari-public-read. hikari-catalog-principal não será consultado.");
     try {
@@ -813,15 +828,21 @@ function AdminTursoImportPage() {
         getBearerToken,
       );
       if (result.ok && result.published) {
-        appendLog("Publicação concluída nos três bancos restantes. O catálogo principal permaneceu intocado; os backups foram preservados.");
+        const message = "Publicação concluída nos três bancos restantes. O catálogo principal permaneceu intocado; os backups foram preservados.";
+        setRemainingPublishFeedback(message);
+        appendLog(message);
       } else {
         const detail = result.blockers.join(" | ") || "Falha sem detalhes retornados.";
-        appendLog(result.rolledBack
-          ? `Publicação interrompida; os bancos alterados foram restaurados automaticamente. ${detail}`
-          : `Publicação dos três bancos não concluída. ${detail}`);
+        const message = result.rolledBack
+          ? "Publicação interrompida; os bancos alterados foram restaurados automaticamente. " + detail
+          : "Publicação dos três bancos não concluída. " + detail;
+        setRemainingPublishFeedback(message);
+        appendLog(message);
       }
     } catch (err) {
-      appendLog(`Falha na solicitação de publicação parcial: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+      const message = "Falha na solicitação de publicação parcial: " + (err instanceof Error ? err.message : "erro desconhecido");
+      setRemainingPublishFeedback(message);
+      appendLog(message);
     } finally {
       setRemainingPublishBusy(false);
     }
@@ -1627,6 +1648,16 @@ function AdminTursoImportPage() {
                 Publicar os três bancos restantes
               </button>
             </div>
+            <p role="status" aria-live="polite" className="text-xs text-amber-100/90">
+              {remainingPublishFeedback ??
+                (remainingPublishBusy
+                  ? "Publicação em andamento..."
+                  : !remainingPublishConfirmed
+                    ? "Marque a confirmação acima para habilitar o botão."
+                    : remainingPublishConfirmText.trim() !== THREE_DB_CONFIRMATION_TOKEN
+                      ? "Digite o código de confirmação exatamente como exibido."
+                      : "Confirmação pronta. Toque em Publicar os três bancos restantes.")}
+            </p>
           </section>
         )}
 
