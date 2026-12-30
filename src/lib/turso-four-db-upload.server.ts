@@ -914,7 +914,12 @@ export async function runFourDbStageBatch(
   let client: Client | null = null;
   try {
     client = validateAndOpenSingleClient(request.db, deps);
-    await ensureControlTables(client);
+    // Catalog-principal-2's prepare action creates both control tables before
+    // any batch is accepted. Do not repeat CREATE TABLE IF NOT EXISTS on every
+    // catalog batch; this avoids extra metadata round-trips on the single DB.
+    if (!deps.catalogPrincipal2Only) {
+      await ensureControlTables(client);
+    }
 
     // Ensure the generation exists and is still in a stageable state
     const runRes = await client.execute({
