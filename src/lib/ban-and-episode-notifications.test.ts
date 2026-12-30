@@ -440,7 +440,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       getActiveUserBan(sql, userCId, Date.now()),
       getActiveUserBan(sql, userCId, Date.now()),
       executeGetNotifications(sql, userCId, undefined, undefined, commentsSql, profileSql),
-      executeGetUnreadNotificationCount(sql, userCId, commentsSql),
+      executeGetUnreadNotificationCount(sql, userCId, commentsSql, socialSql),
     ]);
 
     assert.equal(b1, null);
@@ -737,6 +737,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
         sql,
         userCId,
         commentsSql,
+        socialSql,
       );
       assert.equal(countAfter.unreadCount, countBefore.unreadCount - 1);
     }
