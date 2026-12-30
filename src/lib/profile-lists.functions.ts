@@ -1,6 +1,6 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { getLegacyCoreSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { getProfileSql } from "@/lib/profile-db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import {
