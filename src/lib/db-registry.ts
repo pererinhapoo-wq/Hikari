@@ -144,7 +144,7 @@ export const OPERATIONS_DATABASE_SPEC: DatabaseSpec = {
   migrationsDir: "migrations/operations",
   migrationsTable: "_operations_migrations",
   advisoryLockId: "884192038476",
-  requiredTables: ["admin_settings"],
+  requiredTables: ["admin_settings", "notification"],
   poolMax: 2,
 };
 
@@ -165,8 +165,8 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   profile: "profile",
   // Bloqueios e relações sociais usam exclusivamente SOCIAL.
   blocks: "social",
-  // Notificações ainda dependem temporariamente da identidade CORE e da tabela legada.
-  notifications: "core",
+  // Conteúdo das notificações pertence a OPERATIONS; identidades são resolvidas separadamente em CORE2.
+  notifications: "operations",
   // Leituras públicas de catálogo operam via Turso; escrita/admin via HIKARI ADMIN (hikari-admin-db.server.ts).
   catalog: "catalog",
   episodes: "episodes",
