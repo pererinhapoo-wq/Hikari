@@ -41,3 +41,6 @@ jobs:
 
       - name: Test CORE-to-SOCIAL block fence planner
         run: npm run test:social-block-fences
+
+      - name: Test block, unblock and privacy integration across isolated databases
+        run: npx tsx --test src/lib/profile-block-follow-preservation.test.ts
