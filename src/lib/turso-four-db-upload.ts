@@ -100,8 +100,8 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
     db: "hikari-catalog-principal",
     expectedFileName: "catalog.db",
     acceptedFileNames: ["catalog.db", "staging-catalog.sqlite"],
-    label: "Catálogo Principal",
-    description: "Animes, aliases e índice FTS5 de busca.",
+    label: "Catálogo Principal 2",
+    description: "Animes, aliases e índice FTS5 de busca. Destino Turso: hikari-catalog-principal-2.",
     urlEnvVar: "TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL",
     tokenEnvVar: "TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN",
     requiredTables: [
