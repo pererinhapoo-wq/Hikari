@@ -1,6 +1,6 @@
 import handler, { createServerEntry } from "@tanstack/react-start/server-entry";
 
-import { enforceSsrResponseCacheControl } from "@/lib/ssr-cache-policy";
+import { enforceSsrResponseCacheControl } from "./lib/ssr-cache-policy";
 
 /**
  * Mantém o handler oficial do TanStack Start e aplica a política de cache
