@@ -772,8 +772,6 @@ async function getSafeUserCommentCount(
 ): Promise<number> {
   try {
     const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
-  const profileSql = profileSqlOverride ?? (await getProfileSql());
-  const catalogSql = catalogSqlOverride ?? (await getCatalogSql());
     const rows = await commentsSql<{ count: string }>`
       select count(*)::text as count from "comment" where "userId" = ${userId}
     `;
@@ -1918,6 +1916,8 @@ export async function executeGetComments(
   const safeLimit = Math.max(1, Math.min(50, limit));
   const offset = (safePage - 1) * safeLimit;
   const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
+  const profileSql = profileSqlOverride ?? (await getProfileSql());
+  const catalogSql = catalogSqlOverride ?? (await getCatalogSql());
 
   const selectCommentsQuery = `
     SELECT
