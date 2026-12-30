@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware, optionalAuthMiddleware } from "@/lib/auth/middleware";
-import { assertLegacyCoreEnabled, getLegacyCoreSql, withTransaction, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import {
@@ -232,7 +232,7 @@ export async function assertCatalogEntityExists(
   },
   sqlClient?: Sql,
 ): Promise<{ canonicalId: string }> {
-  const sql = sqlClient ?? (await getLegacyCoreSql("Favoritos do perfil"));
+  const sql = sqlClient ?? (await (await import("@/lib/catalog-db")).getCatalogSql());
   const cleanTargetId = targetId.trim();
 
   let canonicalId = cleanTargetId;
@@ -959,12 +959,10 @@ export async function executeAddProfileFavorite(
     personSnapshot,
   } = data;
 
-  assertLegacyCoreEnabled("Favoritos do perfil");
-  return withTransaction(async (tx) => {
-    const sql = tx;
-
-    // 1. Verifica se a entidade existe no catálogo (com resolução canônica e reativação segura dentro da transação)
-    const { canonicalId } = await assertCatalogEntityExists(
+  const catalogSql = await (await import("@/lib/catalog-db")).getCatalogSql();
+  const { canonicalId } = await (await import("@/lib/db-registry")).withDatabaseTransaction(
+    "catalog",
+    (catalogTx) => assertCatalogEntityExists(
       targetType,
       targetId,
       {
@@ -973,19 +971,23 @@ export async function executeAddProfileFavorite(
         studio: studioSnapshot,
         person: personSnapshot,
       },
-      tx,
-    );
-    const finalTargetId = canonicalId || targetId;
+      catalogTx,
+    ),
+  );
+  const finalTargetId = canonicalId || targetId;
+
+  return (await import("@/lib/profile-db")).withProfileTransaction(async (tx) => {
+    const sql = tx;
 
     let candidateAnimeIds: string[] = [];
     let animeSnapshotJson: string | null = null;
     if (targetType === "anime") {
-      const resFinal = await resolveAnimeCandidateIdsFromDb(sql, finalTargetId);
+      const resFinal = await resolveAnimeCandidateIdsFromDb(catalogSql, finalTargetId);
       const resOrig =
         targetId !== finalTargetId && !isVolatileCatalogId(targetId)
-          ? await resolveAnimeCandidateIdsFromDb(sql, targetId)
+          ? await resolveAnimeCandidateIdsFromDb(catalogSql, targetId)
           : { canonicalId: null, candidateIds: [] as string[] };
-      const activeCatalogRows = await sql<{
+      const activeCatalogRows = await catalogSql<{
         id: string;
         title: string;
         titleRomaji: string | null;
@@ -1028,50 +1030,18 @@ export async function executeAddProfileFavorite(
     }
 
     // 2. Pré-validação de duplicata rápida e segura (com separação estrita sub/dub e alias)
-    const duplicateCheck = await sql<{ id: string }>`
-      SELECT uf."id" FROM "user_favorite" uf
-      WHERE uf."userId" = ${cleanUserId}
-        AND (
-          (${targetType} = 'anime' AND uf."animeId" = ANY(${candidateAnimeIds})) OR
-          (${targetType} = 'character' AND (
-            uf."characterId" = ${finalTargetId} OR
-            uf."characterId" = ${targetId} OR
-            uf."characterId" IN (
-              SELECT cc."id" FROM "catalog_character" cc
-              WHERE cc."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cc."name")) = (SELECT LOWER(TRIM(cc2."name")) FROM "catalog_character" cc2 WHERE cc2."id" = ${finalTargetId}))
-            )
-          )) OR
-          (${targetType} = 'studio' AND (
-            uf."studioId" = ${finalTargetId} OR
-            uf."studioId" = ${targetId} OR
-            uf."studioId" IN (
-              SELECT cs."id" FROM "catalog_studio" cs
-              WHERE cs."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cs."name")) = (SELECT LOWER(TRIM(cs2."name")) FROM "catalog_studio" cs2 WHERE cs2."id" = ${finalTargetId}))
-            )
-          )) OR
-          (${targetType} = 'company' AND (
-            uf."companyId" = ${finalTargetId} OR
-            uf."companyId" = ${targetId} OR
-            uf."companyId" IN (
-              SELECT cco."id" FROM "catalog_company" cco
-              WHERE cco."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cco."name")) = (SELECT LOWER(TRIM(cco2."name")) FROM "catalog_company" cco2 WHERE cco2."id" = ${finalTargetId}))
-            )
-          )) OR
-          (${targetType} = 'person' AND (
-            uf."personId" = ${finalTargetId} OR
-            uf."personId" = ${targetId} OR
-            uf."personId" IN (
-              SELECT cp."id" FROM "catalog_person" cp
-              WHERE cp."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cp."name")) = (SELECT LOWER(TRIM(cp2."name")) FROM "catalog_person" cp2 WHERE cp2."id" = ${finalTargetId}))
-            )
-          ))
-        )
-      LIMIT 1
-    `;
+    const duplicateCheck = await sql.query<{ id: string }>(
+      `SELECT "id" FROM "user_favorite"
+       WHERE "userId" = $1 AND (
+         ($2 = 'anime' AND "animeId" = ANY($3::text[])) OR
+         ($2 = 'character' AND "characterId" = $4) OR
+         ($2 = 'studio' AND "studioId" = $4) OR
+         ($2 = 'company' AND "companyId" = $4) OR
+         ($2 = 'person' AND "personId" = $4)
+       )
+       LIMIT 1`,
+      [cleanUserId, targetType, candidateAnimeIds.length ? candidateAnimeIds : [finalTargetId], finalTargetId],
+    );
 
     if (duplicateCheck.length > 0) {
       throw new Error("Esse item já está nos seus favoritos.");
@@ -1111,7 +1081,7 @@ export async function executeAddProfileFavorite(
         Boolean(String(personSnapshot?.primaryOccupation ?? "").toLowerCase().includes("dublador")) ||
         Boolean(String(personSnapshot?.primaryOccupation ?? "").toLowerCase().includes("seiyuu"));
 
-      const dbPersonCheck = await sql<{ is_va: boolean }>`
+      const dbPersonCheck = await catalogSql<{ is_va: boolean }>`
         SELECT (
           EXISTS(SELECT 1 FROM "character_voice_actor" cva WHERE cva."personId" = ${finalTargetId}) OR
           EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = ${finalTargetId} AND (
@@ -1124,21 +1094,25 @@ export async function executeAddProfileFavorite(
 
       const isVoiceActor = isVoiceActorCandidate || Boolean(dbPersonCheck[0]?.is_va);
 
-      const existingPersonRows = await sql<{
-        personId: string;
-        is_va: boolean;
-      }>`
-        SELECT uf."personId", (
-          EXISTS(SELECT 1 FROM "character_voice_actor" cva WHERE cva."personId" = uf."personId") OR
-          EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = uf."personId" AND (
-            LOWER(COALESCE(cp."biography", '')) LIKE '%dublador%' OR
-            LOWER(COALESCE(cp."biography", '')) LIKE '%voice actor%' OR
-            LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%'
-          ))
-        ) AS is_va
-        FROM "user_favorite" uf
-        WHERE uf."userId" = ${cleanUserId} AND uf."targetType" = 'person'
-      `;
+      const existingPersonFavorites = await sql.query<{ personId: string }>(
+        `SELECT "personId" FROM "user_favorite"
+         WHERE "userId" = $1 AND "targetType" = 'person' AND "personId" IS NOT NULL`,
+        [cleanUserId],
+      );
+      const existingPersonRows = existingPersonFavorites.length
+        ? await catalogSql.query<{ personId: string; is_va: boolean }>(
+            `SELECT ids.id AS "personId", (
+               EXISTS(SELECT 1 FROM "character_voice_actor" cva WHERE cva."personId" = ids.id) OR
+               EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = ids.id AND (
+                 LOWER(COALESCE(cp."biography", '')) LIKE '%dublador%' OR
+                 LOWER(COALESCE(cp."biography", '')) LIKE '%voice actor%' OR
+                 LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%'
+               ))
+             ) AS is_va
+             FROM unnest($1::text[]) AS ids(id)`,
+            [existingPersonFavorites.map(row => row.personId)],
+          )
+        : [];
 
       let dubladoresCount = 0;
       let peopleCount = 0;
@@ -1170,7 +1144,7 @@ export async function executeAddProfileFavorite(
     // 4. Executa inserção com bloqueio da linha do usuário, cálculo atômico da próxima posição e verificação estrita de não-existência
     const insertQuery = `
       WITH user_lock AS (
-        SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+        SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
       ),
       next_pos AS (
         SELECT COALESCE(MAX("position"), -1) + 1 AS pos
@@ -1182,31 +1156,18 @@ export async function executeAddProfileFavorite(
         "animeId", "characterId", "studioId", "companyId", "personId",
         "animeSnapshot", "position"
       )
-      SELECT $3, ul."id", $2, $4, $5, $6, $7, $8, $9::jsonb, np.pos
+      SELECT $3, $1, $2, $4, $5, $6, $7, $8, $9::jsonb, np.pos
       FROM user_lock ul
       CROSS JOIN next_pos np
       WHERE NOT EXISTS (
         SELECT 1 FROM "user_favorite" uf
-        WHERE uf."userId" = $1
-          AND (
-            ($2 = 'anime' AND uf."animeId" = ANY($10::text[])) OR
-            ($2 = 'character' AND (uf."characterId" = $5 OR uf."characterId" IN (
-              SELECT cc."id" FROM "catalog_character" cc
-              WHERE cc."id" = $5 OR LOWER(TRIM(cc."name")) = (SELECT LOWER(TRIM(cc2."name")) FROM "catalog_character" cc2 WHERE cc2."id" = $5)
-            ))) OR
-            ($2 = 'studio' AND (uf."studioId" = $6 OR uf."studioId" IN (
-              SELECT cs."id" FROM "catalog_studio" cs
-              WHERE cs."id" = $6 OR LOWER(TRIM(cs."name")) = (SELECT LOWER(TRIM(cs2."name")) FROM "catalog_studio" cs2 WHERE cs2."id" = $6)
-            ))) OR
-            ($2 = 'company' AND (uf."companyId" = $7 OR uf."companyId" IN (
-              SELECT cco."id" FROM "catalog_company" cco
-              WHERE cco."id" = $7 OR LOWER(TRIM(cco."name")) = (SELECT LOWER(TRIM(cco2."name")) FROM "catalog_company" cco2 WHERE cco2."id" = $7)
-            ))) OR
-            ($2 = 'person' AND (uf."personId" = $8 OR uf."personId" IN (
-              SELECT cp."id" FROM "catalog_person" cp
-              WHERE cp."id" = $8 OR LOWER(TRIM(cp."name")) = (SELECT LOWER(TRIM(cp2."name")) FROM "catalog_person" cp2 WHERE cp2."id" = $8)
-            )))
-          )
+        WHERE uf."userId" = $1 AND (
+          ($2 = 'anime' AND uf."animeId" = ANY($10::text[])) OR
+          ($2 = 'character' AND uf."characterId" = $5) OR
+          ($2 = 'studio' AND uf."studioId" = $6) OR
+          ($2 = 'company' AND uf."companyId" = $7) OR
+          ($2 = 'person' AND uf."personId" = $8)
+        )
       )
       RETURNING "id", "userId", "targetType", "position", "createdAt";
     `;
@@ -1282,6 +1243,7 @@ export async function executeRemoveProfileFavorite(
     targetType?: FavoriteTargetType;
     targetId?: string;
   },
+  catalogSql: Sql = sql,
 ): Promise<{
   success: boolean;
   removedId: string;
@@ -1318,8 +1280,8 @@ export async function executeRemoveProfileFavorite(
       ]),
     );
     const [metaMap, candRes] = await Promise.all([
-      resolveCatalogMetadataMap(sql, allIds, favSnaps),
-      resolveAnimeCandidateIdsFromDb(sql, cleanTargetId),
+      resolveCatalogMetadataMap(catalogSql, allIds, favSnaps),
+      resolveAnimeCandidateIdsFromDb(catalogSql, cleanTargetId),
     ]);
 
     const targetMeta = metaMap.get(cleanTargetId);
@@ -1373,11 +1335,11 @@ export async function executeRemoveProfileFavorite(
       position: number;
     }>(
       `WITH user_lock AS (
-         SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+         SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
        )
        DELETE FROM "user_favorite" uf
-       USING user_lock ul
-       WHERE uf."userId" = ul."id"
+       USING user_lock
+       WHERE uf."userId" = $1
          AND uf."targetType" = 'anime'
          AND uf."id" = ANY($2::text[])
        RETURNING uf."id", uf."targetType", uf."position";`,
@@ -1397,16 +1359,16 @@ export async function executeRemoveProfileFavorite(
 
   const candidateAnimeIds =
     targetType === "anime" && cleanTargetId
-      ? (await resolveAnimeCandidateIdsFromDb(sql, cleanTargetId)).candidateIds
+      ? (await resolveAnimeCandidateIdsFromDb(catalogSql, cleanTargetId)).candidateIds
       : [];
 
   const deleteQuery = `
     WITH user_lock AS (
-      SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+      SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
     )
     DELETE FROM "user_favorite" uf
-    USING user_lock ul
-    WHERE uf."userId" = ul."id"
+    USING user_lock
+    WHERE uf."userId" = $1
       AND (
         ($2::text IS NOT NULL AND uf."id" = $2)
         OR (
@@ -1415,10 +1377,10 @@ export async function executeRemoveProfileFavorite(
               uf."animeId" = $4
               OR uf."animeId" = ANY($5::text[])
             )) OR
-            ($3 = 'character' AND (uf."characterId" = $4 OR uf."characterId" IN (SELECT cc."id" FROM "catalog_character" cc WHERE LOWER(TRIM(cc."name")) = LOWER(TRIM($4))))) OR
-            ($3 = 'studio' AND (uf."studioId" = $4 OR uf."studioId" IN (SELECT cs."id" FROM "catalog_studio" cs WHERE LOWER(TRIM(cs."name")) = LOWER(TRIM($4))))) OR
-            ($3 = 'company' AND (uf."companyId" = $4 OR uf."companyId" IN (SELECT cco."id" FROM "catalog_company" cco WHERE LOWER(TRIM(cco."name")) = LOWER(TRIM($4))))) OR
-            ($3 = 'person' AND (uf."personId" = $4 OR uf."personId" IN (SELECT cp."id" FROM "catalog_person" cp WHERE LOWER(TRIM(cp."name")) = LOWER(TRIM($4)))))
+            ($3 = 'character' AND uf."characterId" = $4) OR
+            ($3 = 'studio' AND uf."studioId" = $4) OR
+            ($3 = 'company' AND uf."companyId" = $4) OR
+            ($3 = 'person' AND uf."personId" = $4)
           )
         )
       )
@@ -1460,12 +1422,15 @@ export const removeProfileFavorite = createServerFn({
   .validator(removeFavoriteSchema)
   .handler(async ({ context, data }) => {
     const userId = assertAuthenticatedFavoriteUserId(context?.userId);
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
-    return executeRemoveProfileFavorite(sql, userId, {
+    const [profileSql, catalogSql] = await Promise.all([
+      (await import("@/lib/profile-db")).getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeRemoveProfileFavorite(profileSql, userId, {
       favoriteId: data.favoriteId,
       targetType: data.targetType,
       targetId: data.targetId,
-    });
+    }, catalogSql);
   });
 
 export function createEmptyFavoritesGrouped(): ProfileFavoritesGrouped {
@@ -1570,390 +1535,212 @@ function pickCanonicalTrackingScore(
 }
 
 async function resolveProfileFavoritesForUser(
-  sql: Sql,
+  profileSql: Sql,
   targetUserId: string,
   options?: {
     targetType?: FavoriteTargetType | null;
     targetId?: string | null;
+    catalogSql?: Sql;
   },
 ): Promise<ProfileFavoritesResponse> {
   const targetTypeFilter = options?.targetType ?? null;
   const targetIdFilter = options?.targetId ? options.targetId.trim() : null;
+  const catalogSql = options?.catalogSql ?? (await (await import("@/lib/catalog-db")).getCatalogSql());
 
-  const query = `
-    SELECT
-      uf."id",
-      uf."userId",
-      uf."targetType",
-      uf."position",
-      uf."createdAt",
-      uf."animeSnapshot",
-      COALESCE(uf."animeId", uf."characterId", uf."studioId", uf."companyId", uf."personId") AS "targetId",
-      COALESCE(ca."title", (uf."animeSnapshot"->>'title'), cc."name", cs."name", cco."name", cp."name", 'Sem título') AS "title",
-      COALESCE(ca."titleNative", (uf."animeSnapshot"->>'titleNative'), cc."nativeName", cp."nativeName") AS "nativeTitle",
-      COALESCE(ca."cover", (uf."animeSnapshot"->>'cover'), cc."imageUrl", cs."logoUrl", cco."logoUrl", cp."imageUrl") AS "image",
-      COALESCE(ca."banner", (uf."animeSnapshot"->>'banner')) AS "banner",
-      COALESCE(ca."synopsis", (uf."animeSnapshot"->>'synopsis'), cc."description", cs."description", cp."biography") AS "description",
-      CASE
-        WHEN uf."targetType" = 'anime' THEN NULL
-        WHEN uf."targetType" = 'character' THEN
-          COALESCE(
-            (SELECT CASE
-              WHEN ac."role" = 'main' THEN 'Protagonista'
-              WHEN ac."role" = 'supporting' THEN 'Secundário'
-              ELSE 'Personagem'
-             END
-             FROM "anime_character" ac
-             LEFT JOIN "catalog_anime" ca_rel ON ca_rel."id" = ac."animeId"
-             WHERE ac."characterId" = cc."id"
-             ORDER BY
-               CASE WHEN ca_rel."id" IS NOT NULL AND ca_rel."archived_at" IS NULL THEN 0 ELSE 1 END,
-               CASE ac."role"
-                 WHEN 'main' THEN 0
-                 WHEN 'supporting' THEN 1
-                 ELSE 2
-               END,
-               COALESCE(ca_rel."updatedAt", ac."createdAt") DESC,
-               ac."animeId" ASC
-             LIMIT 1
-            ),
-            'Personagem'
-          )
-        WHEN uf."targetType" = 'studio' THEN
-          CASE
-            WHEN cs."establishedYear" IS NOT NULL THEN 'Fundado em ' || cs."establishedYear"
-            ELSE 'Estúdio de animação'
-          END
-        WHEN uf."targetType" = 'company' THEN cco."website"
-        WHEN uf."targetType" = 'person' THEN
-          COALESCE(
-            (SELECT ans."role"
-             FROM "anime_staff" ans
-             LEFT JOIN "catalog_anime" ca_rel ON ca_rel."id" = ans."animeId"
-             WHERE ans."personId" = cp."id"
-             ORDER BY
-               CASE WHEN ca_rel."id" IS NOT NULL AND ca_rel."archived_at" IS NULL THEN 0 ELSE 1 END,
-               COALESCE(ca_rel."updatedAt", ans."createdAt") DESC,
-               ans."role" ASC,
-               ans."animeId" ASC
-             LIMIT 1),
-            (SELECT 'Dublador(a) (' || cva."language" || ')'
-             FROM "character_voice_actor" cva
-             LEFT JOIN "catalog_anime" ca_rel ON ca_rel."id" = cva."animeId"
-             WHERE cva."personId" = cp."id"
-             ORDER BY
-               CASE WHEN ca_rel."id" IS NOT NULL AND ca_rel."archived_at" IS NULL THEN 0 ELSE 1 END,
-               CASE
-                 WHEN LOWER(cva."language") LIKE '%portugu%' OR LOWER(cva."language") LIKE '%pt%' THEN 0
-                 WHEN LOWER(cva."language") LIKE '%japan%' THEN 1
-                 ELSE 2
-               END,
-               COALESCE(ca_rel."updatedAt", cva."createdAt") DESC,
-               cva."animeId" ASC
-             LIMIT 1),
-            NULLIF(cp."biography", ''),
-            'Produção & Elenco'
-          )
-        ELSE NULL
-      END AS "subtitle"
-    FROM "user_favorite" uf
-    LEFT JOIN "catalog_anime" ca ON ca."id" = uf."animeId" AND ca."archived_at" IS NULL
-    LEFT JOIN "catalog_character" cc ON cc."id" = uf."characterId"
-    LEFT JOIN "catalog_studio" cs ON cs."id" = uf."studioId"
-    LEFT JOIN "catalog_company" cco ON cco."id" = uf."companyId"
-    LEFT JOIN "catalog_person" cp ON cp."id" = uf."personId"
-    WHERE uf."userId" = $1
-      AND ($2::text IS NULL OR uf."targetType" = $2)
-    ORDER BY uf."targetType" ASC, uf."position" ASC, uf."createdAt" ASC;
-  `;
-
-  const rawRows = await sql.query<RawFavoriteSqlRow>(query, [
-    targetUserId,
-    targetTypeFilter,
-  ]);
-
-  const animeRawRows = rawRows.filter(
-    (r) => r.targetType === "anime" && r.targetId,
+  const favoriteRows = await profileSql.query<{
+    id: string; userId: string; targetType: FavoriteTargetType; position: number;
+    createdAt: string; animeSnapshot: unknown; targetId: string;
+  }>(
+    `SELECT "id", "userId", "targetType", "position", "createdAt", "animeSnapshot",
+      COALESCE("animeId", "characterId", "studioId", "companyId", "personId") AS "targetId"
+     FROM "user_favorite"
+     WHERE "userId" = $1 AND ($2::text IS NULL OR "targetType" = $2)
+     ORDER BY "targetType" ASC, "position" ASC, "createdAt" ASC`,
+    [targetUserId, targetTypeFilter],
   );
 
-  // Batch resolve anime identities & tracking scores across aliases without DB writes
-  const animeResolvedItems: ProfileFavoriteItem[] = [];
-  if (animeRawRows.length > 0) {
-    const trackingRows = await sql.query<RawFavoriteTrackingRow>(
-      `SELECT "animeId", "status", "score", "episodesWatched", "animeSnapshot", "updatedAt"
-       FROM "user_anime_tracking"
-       WHERE "userId" = $1
-       ORDER BY "updatedAt" DESC`,
-      [targetUserId],
-    );
+  const animeRows = favoriteRows.filter((row) => row.targetType === "anime");
+  const trackingRows = animeRows.length
+    ? await profileSql.query<RawFavoriteTrackingRow>(
+        `SELECT "animeId", "status", "score", "episodesWatched", "animeSnapshot", "updatedAt"
+         FROM "user_anime_tracking" WHERE "userId" = $1 ORDER BY "updatedAt" DESC`,
+        [targetUserId],
+      )
+    : [];
 
-    const favSnapMap = buildReadSnapshotMap(
-      animeRawRows,
-      (r) => r.targetId,
-      (r) => r.animeSnapshot,
-    );
-    const trackSnapMap = buildReadSnapshotMap(
-      trackingRows,
-      (r) => r.animeId,
-      (r) => r.animeSnapshot,
-    );
-    const combinedSnapshots = new Map<string, Record<string, unknown>>(
-      favSnapMap,
-    );
-    for (const [id, tSnap] of trackSnapMap.entries()) {
-      const existing = combinedSnapshots.get(id);
-      if (!existing) {
-        combinedSnapshots.set(id, tSnap);
-      } else {
-        const merged = mergeReadSnapshots([existing, tSnap]);
-        if (merged) combinedSnapshots.set(id, merged);
-      }
-    }
+  const allAnimeIds = Array.from(new Set([
+    ...animeRows.map((row) => row.targetId),
+    ...trackingRows.map((row) => row.animeId),
+    ...(targetIdFilter && targetTypeFilter === "anime" ? [targetIdFilter] : []),
+  ]));
+  const animeSnapshots = buildReadSnapshotMap(
+    [...animeRows, ...trackingRows],
+    (row) => "targetId" in row ? row.targetId : row.animeId,
+    (row) => row.animeSnapshot,
+  );
+  const resolvedMetaMap = allAnimeIds.length
+    ? await resolveCatalogMetadataMap(catalogSql, allAnimeIds, animeSnapshots)
+    : new Map();
 
-    const allAnimeIds = Array.from(
-      new Set([
-        ...animeRawRows.map((r) => r.targetId),
-        ...trackingRows.map((r) => r.animeId),
-        ...(targetIdFilter ? [targetIdFilter] : []),
-      ]),
-    );
-
-    const [resolvedMetaMap, filterCandidates] = await Promise.all([
-      resolveCatalogMetadataMap(sql, allAnimeIds, combinedSnapshots),
-      targetIdFilter
-        ? resolveAnimeCandidateIdsFromDb(sql, targetIdFilter)
-        : Promise.resolve(null),
-    ]);
-
-    type TaggedEntry =
-      | { kind: "fav"; animeId: string; snapshot: unknown; row: RawFavoriteSqlRow }
-      | {
-          kind: "track";
-          animeId: string;
-          snapshot: unknown;
-          row: RawFavoriteTrackingRow;
-        };
-
-    const combinedEntries: TaggedEntry[] = [
-      ...animeRawRows.map((row) => ({
-        kind: "fav" as const,
-        animeId: row.targetId,
-        snapshot: row.animeSnapshot,
-        row,
-      })),
-      ...trackingRows.map((row) => ({
-        kind: "track" as const,
-        animeId: row.animeId,
-        snapshot: row.animeSnapshot,
-        row,
-      })),
-    ];
-
-    const groups = groupConvergentEntriesByIdentity(combinedEntries, {
-      getAnimeId: (e) => e.animeId,
-      getSnapshot: (e) => e.snapshot,
-      metaMap: resolvedMetaMap,
-    });
-
-    const filterMeta = targetIdFilter
-      ? resolvedMetaMap.get(targetIdFilter)
-      : undefined;
-    const filterCandSet = filterCandidates
-      ? new Set([targetIdFilter!, ...filterCandidates.candidateIds])
-      : null;
-    const filterIsDubbed: boolean | null = filterMeta
-      ? filterMeta.isDubbed
-      : filterCandidates?.row
-        ? Boolean(inferIsDubbedFromTitles(filterCandidates.row))
-        : null;
-
-    for (const group of groups) {
-      const favEntries = group.entries.filter(
-        (e): e is Extract<TaggedEntry, { kind: "fav" }> => e.kind === "fav",
-      );
-      if (favEntries.length === 0) continue;
-
-      if (targetIdFilter && filterCandSet) {
-        if (
-          filterIsDubbed !== null &&
-          group.isDubbed !== filterIsDubbed &&
-          !favEntries.some((f) => f.row.targetId === targetIdFilter)
-        ) {
-          continue;
-        }
-        const matchesDirectOrCandidate = favEntries.some(
-          (f) =>
-            f.row.targetId === targetIdFilter ||
-            filterCandSet.has(f.row.targetId),
-        );
-        const matchesCanonical =
-          Boolean(filterMeta?.canonicalId) &&
-          Boolean(group.canonicalId) &&
-          filterMeta!.canonicalId === group.canonicalId &&
-          (filterMeta!.isActive === group.isActive ||
-            (filterMeta!.isActive && group.isActive));
-        if (!matchesDirectOrCandidate && !matchesCanonical) {
-          continue;
-        }
-      }
-
-      const trackEntries = group.entries
-        .filter(
-          (e): e is Extract<TaggedEntry, { kind: "track" }> =>
-            e.kind === "track",
-        )
-        .map((e) => e.row);
-
-      const firstFav = favEntries[0].row;
-      const canonicalFav =
-        (group.isActive && group.canonicalId
-          ? favEntries.find((f) => f.row.targetId === group.canonicalId)?.row
-          : undefined) ?? firstFav;
-
-      const meta = group.meta;
-      const isActive = group.isActive && Boolean(meta?.isActive);
-      const resolvedTargetId =
-        isActive && meta ? meta.canonicalId : canonicalFav.targetId;
-
-      const mergedSnap = mergeReadSnapshots([
-        parseReadSnapshot(canonicalFav.animeSnapshot),
-        ...favEntries.map((f) => parseReadSnapshot(f.row.animeSnapshot)),
-      ]);
-
-      const title =
-        pickCanonicalTextField({
-          isActive,
-          activeValue: meta?.title,
-          snapshotValue: mergedSnap?.title,
-          archivedValue: meta?.title,
-        }) ?? "Sem título";
-      const nativeTitle = pickCanonicalTextField({
-        isActive,
-        activeValue: meta?.titleNative,
-        snapshotValue: mergedSnap?.titleNative,
-        archivedValue: meta?.titleNative,
-      });
-      const image = pickCanonicalTextField({
-        isActive,
-        activeValue: meta?.cover,
-        snapshotValue: mergedSnap?.cover,
-        archivedValue: meta?.cover,
-      });
-      const banner = pickCanonicalTextField({
-        isActive,
-        activeValue: meta?.banner,
-        snapshotValue: mergedSnap?.banner,
-        archivedValue: meta?.banner,
-      });
-      const description = pickCanonicalTextField({
-        isActive,
-        activeValue: meta?.synopsis,
-        snapshotValue: mergedSnap?.synopsis,
-        archivedValue: meta?.synopsis,
-      });
-      const format = pickCanonicalTextField({
-        isActive,
-        activeValue: meta?.format,
-        snapshotValue: mergedSnap?.format,
-        archivedValue: meta?.format,
-      });
-      const year = pickCanonicalNumberField({
-        isActive,
-        activeValue: meta?.year,
-        snapshotValue: mergedSnap?.year,
-        archivedValue: meta?.year,
-      });
-      const subtitle =
-        year !== null && format
-          ? `${format} • ${year}`
-          : year !== null
-            ? String(year)
-            : format ?? null;
-
-      const userScore = pickCanonicalTrackingScore(
-        trackEntries,
-        isActive ? resolvedTargetId : null,
-      );
-
-      animeResolvedItems.push({
-        id: canonicalFav.id,
-        userId: firstFav.userId,
-        targetType: "anime",
-        targetId: resolvedTargetId,
-        position: Number(firstFav.position),
-        createdAt: String(firstFav.createdAt),
-        title,
-        nativeTitle,
-        image,
-        banner,
-        description,
-        subtitle,
-        userScore,
-      });
-    }
-  }
-
-  const seenNonAnime = new Set<string>();
-  const nonAnimeItems: ProfileFavoriteItem[] = [];
-
-  for (const row of rawRows) {
-    if (row.targetType === "anime") continue;
-    if (targetIdFilter && row.targetId !== targetIdFilter) continue;
-
-    const entityKey = `${row.targetType}:${row.targetId}`;
-    const titleKey = `${row.targetType}:${(row.title || "").toLowerCase().trim()}`;
-
-    if (
-      seenNonAnime.has(entityKey) ||
-      (row.title && row.title !== "Sem título" && seenNonAnime.has(titleKey))
-    ) {
-      continue;
-    }
-    seenNonAnime.add(entityKey);
-    if (row.title && row.title !== "Sem título") {
-      seenNonAnime.add(titleKey);
-    }
-
-    const title = row.title && row.title !== "Sem título" ? row.title : "Sem título";
-    const image =
-      row.targetType === "studio"
-        ? resolveStudioProfileImage({
-            id: row.targetId,
-            name: title,
-            dbLogoUrl: row.image,
-          }).src
-        : row.image;
-
-    nonAnimeItems.push({
-      id: row.id,
-      userId: row.userId,
-      targetType: row.targetType,
-      targetId: row.targetId,
-      position: Number(row.position),
-      createdAt: String(row.createdAt),
-      title,
-      nativeTitle: row.nativeTitle ?? null,
-      image,
-      banner: row.banner ?? null,
-      description: row.description ?? null,
-      subtitle: row.subtitle ?? null,
-      userScore: null,
-    });
-  }
-
-  const items: ProfileFavoriteItem[] = [...animeResolvedItems, ...nonAnimeItems];
-  const grouped = createEmptyFavoritesGrouped();
-
-  for (const item of items) {
-    if (grouped[item.targetType]) {
-      grouped[item.targetType].push(item);
-    }
-  }
-
-  return {
-    items,
-    grouped,
+  const entityIds = {
+    character: favoriteRows.filter(r => r.targetType === "character").map(r => r.targetId),
+    studio: favoriteRows.filter(r => r.targetType === "studio").map(r => r.targetId),
+    company: favoriteRows.filter(r => r.targetType === "company").map(r => r.targetId),
+    person: favoriteRows.filter(r => r.targetType === "person").map(r => r.targetId),
   };
+  const [characters, studios, companies, people] = await Promise.all([
+    entityIds.character.length ? catalogSql.query<any>(
+      `SELECT "id", "name", "nativeName", "imageUrl", "description" FROM "catalog_character" WHERE "id" = ANY($1::text[])`,
+      [entityIds.character],
+    ) : [],
+    entityIds.studio.length ? catalogSql.query<any>(
+      `SELECT "id", "name", "logoUrl", "establishedYear", "description" FROM "catalog_studio" WHERE "id" = ANY($1::text[])`,
+      [entityIds.studio],
+    ) : [],
+    entityIds.company.length ? catalogSql.query<any>(
+      `SELECT "id", "name", "logoUrl", "website" FROM "catalog_company" WHERE "id" = ANY($1::text[])`,
+      [entityIds.company],
+    ) : [],
+    entityIds.person.length ? catalogSql.query<any>(
+      `SELECT "id", "name", "nativeName", "imageUrl", "biography" FROM "catalog_person" WHERE "id" = ANY($1::text[])`,
+      [entityIds.person],
+    ) : [],
+  ]);
+  const byId = (rows: any[]) => new Map(rows.map(row => [row.id, row]));
+  const entityMaps = {
+    character: byId(characters), studio: byId(studios),
+    company: byId(companies), person: byId(people),
+  };
+  const [characterRoles, staffRoles, voiceActorRoles] = await Promise.all([
+    entityIds.character.length ? catalogSql.query<{ characterId: string; subtitle: string }>(
+      `SELECT DISTINCT ON (ac."characterId") ac."characterId",
+        CASE WHEN ac."role" = 'main' THEN 'Protagonista'
+             WHEN ac."role" = 'supporting' THEN 'Secundário'
+             ELSE 'Personagem' END AS subtitle
+       FROM "anime_character" ac
+       LEFT JOIN "catalog_anime" ca ON ca."id" = ac."animeId"
+       WHERE ac."characterId" = ANY($1::text[])
+       ORDER BY ac."characterId",
+         CASE WHEN ca."id" IS NOT NULL AND ca."archived_at" IS NULL THEN 0 ELSE 1 END,
+         CASE ac."role" WHEN 'main' THEN 0 WHEN 'supporting' THEN 1 ELSE 2 END,
+         COALESCE(ca."updatedAt", ac."createdAt") DESC, ac."animeId" ASC`,
+      [entityIds.character],
+    ) : [],
+    entityIds.person.length ? catalogSql.query<{ personId: string; subtitle: string }>(
+      `SELECT DISTINCT ON (ans."personId") ans."personId", ans."role" AS subtitle
+       FROM "anime_staff" ans
+       LEFT JOIN "catalog_anime" ca ON ca."id" = ans."animeId"
+       WHERE ans."personId" = ANY($1::text[])
+       ORDER BY ans."personId",
+         CASE WHEN ca."id" IS NOT NULL AND ca."archived_at" IS NULL THEN 0 ELSE 1 END,
+         COALESCE(ca."updatedAt", ans."createdAt") DESC, ans."role" ASC, ans."animeId" ASC`,
+      [entityIds.person],
+    ) : [],
+    entityIds.person.length ? catalogSql.query<{ personId: string; subtitle: string }>(
+      `SELECT DISTINCT ON (cva."personId") cva."personId",
+         'Dublador(a) (' || cva."language" || ')' AS subtitle
+       FROM "character_voice_actor" cva
+       LEFT JOIN "catalog_anime" ca ON ca."id" = cva."animeId"
+       WHERE cva."personId" = ANY($1::text[])
+       ORDER BY cva."personId",
+         CASE WHEN ca."id" IS NOT NULL AND ca."archived_at" IS NULL THEN 0 ELSE 1 END,
+         CASE WHEN LOWER(cva."language") LIKE '%portugu%' OR LOWER(cva."language") LIKE '%pt%' THEN 0
+              WHEN LOWER(cva."language") LIKE '%japan%' THEN 1 ELSE 2 END,
+         COALESCE(ca."updatedAt", cva."createdAt") DESC, cva."animeId" ASC`,
+      [entityIds.person],
+    ) : [],
+  ]);
+  const characterRoleMap = byId(characterRoles.map(row => ({id: row.characterId, subtitle: row.subtitle})));
+  const staffRoleMap = byId(staffRoles.map(row => ({id: row.personId, subtitle: row.subtitle})));
+  const voiceActorRoleMap = byId(voiceActorRoles.map(row => ({id: row.personId, subtitle: row.subtitle})));
+
+  const animeResolvedItems: ProfileFavoriteItem[] = [];
+  const filterMeta = targetIdFilter ? resolvedMetaMap.get(targetIdFilter) : undefined;
+  const animeFavRows = animeRows.filter((row) => {
+    if (!targetIdFilter || targetTypeFilter !== "anime") return true;
+    if (row.targetId === targetIdFilter) return true;
+    const rowCanonicalId = resolvedMetaMap.get(row.targetId)?.canonicalId;
+    return Boolean(filterMeta?.canonicalId && rowCanonicalId === filterMeta.canonicalId);
+  });
+  const groups = groupConvergentEntriesByIdentity([
+    ...animeFavRows.map(row => ({ kind: "fav" as const, animeId: row.targetId, snapshot: row.animeSnapshot, row })),
+    ...trackingRows.map(row => ({ kind: "track" as const, animeId: row.animeId, snapshot: row.animeSnapshot, row })),
+  ], {
+    getAnimeId: entry => entry.animeId,
+    getSnapshot: entry => entry.snapshot,
+    metaMap: resolvedMetaMap,
+  });
+  for (const group of groups) {
+    const favEntries = group.entries.filter((entry): entry is typeof group.entries[number] & {kind:"fav"} => entry.kind === "fav");
+    if (!favEntries.length) continue;
+    const trackEntries = group.entries.filter((entry): entry is typeof group.entries[number] & {kind:"track"} => entry.kind === "track").map(entry => entry.row as RawFavoriteTrackingRow);
+    const first = favEntries[0].row as (typeof animeRows)[number];
+    const canonical = group.isActive && group.canonicalId
+      ? (favEntries.find(entry => entry.row.targetId === group.canonicalId)?.row as typeof first | undefined) ?? first
+      : first;
+    const meta = group.meta;
+    const active = group.isActive && Boolean(meta?.isActive);
+    const targetId = active && meta ? meta.canonicalId : canonical.targetId;
+    const snapshot = mergeReadSnapshots([
+      parseReadSnapshot(canonical.animeSnapshot),
+      ...favEntries.map(entry => parseReadSnapshot(entry.row.animeSnapshot)),
+    ]);
+    const title = pickCanonicalTextField({isActive:active,activeValue:meta?.title,snapshotValue:snapshot?.title,archivedValue:meta?.title}) ?? "Sem título";
+    const year = pickCanonicalNumberField({isActive:active,activeValue:meta?.year,snapshotValue:snapshot?.year,archivedValue:meta?.year});
+    const format = pickCanonicalTextField({isActive:active,activeValue:meta?.format,snapshotValue:snapshot?.format,archivedValue:meta?.format});
+    animeResolvedItems.push({
+      id: canonical.id, userId: canonical.userId, targetType:"anime", targetId,
+      position:Number(canonical.position), createdAt:String(canonical.createdAt), title,
+      nativeTitle:pickCanonicalTextField({isActive:active,activeValue:meta?.titleNative,snapshotValue:snapshot?.titleNative,archivedValue:meta?.titleNative}),
+      image:pickCanonicalTextField({isActive:active,activeValue:meta?.cover,snapshotValue:snapshot?.cover,archivedValue:meta?.cover}),
+      banner:pickCanonicalTextField({isActive:active,activeValue:meta?.banner,snapshotValue:snapshot?.banner,archivedValue:meta?.banner}),
+      description:pickCanonicalTextField({isActive:active,activeValue:meta?.synopsis,snapshotValue:snapshot?.synopsis,archivedValue:meta?.synopsis}),
+      subtitle:year !== null && format ? `${format} • ${year}` : year !== null ? String(year) : format ?? null,
+      userScore:pickCanonicalTrackingScore(trackEntries, active ? targetId : null),
+    });
+  }
+
+  const nonAnimeItems: ProfileFavoriteItem[] = [];
+  const seenNonAnime = new Set<string>();
+  for (const row of favoriteRows) {
+    if (row.targetType === "anime") continue;
+    if (targetIdFilter && targetTypeFilter && row.targetType === targetTypeFilter && row.targetId !== targetIdFilter) continue;
+    const entity = entityMaps[row.targetType as keyof typeof entityMaps].get(row.targetId);
+    const snapshot = parseReadSnapshot(row.animeSnapshot) as Record<string, any> | null;
+    const title = entity?.name || snapshot?.name || "Sem título";
+    const entityKey = `${row.targetType}:${row.targetId}`;
+    const titleKey = `${row.targetType}:${title.toLowerCase().trim()}`;
+    if (seenNonAnime.has(entityKey) || (title !== "Sem título" && seenNonAnime.has(titleKey))) continue;
+    seenNonAnime.add(entityKey);
+    if (title !== "Sem título") seenNonAnime.add(titleKey);
+    const image = row.targetType === "studio"
+      ? resolveStudioProfileImage({id:row.targetId,name:title,dbLogoUrl:entity?.logoUrl ?? snapshot?.logoUrl ?? null}).src
+      : entity?.imageUrl ?? entity?.logoUrl ?? snapshot?.imageUrl ?? null;
+    nonAnimeItems.push({
+      id:row.id,userId:row.userId,targetType:row.targetType,targetId:row.targetId,
+      position:Number(row.position),createdAt:String(row.createdAt),title,
+      nativeTitle:entity?.nativeName ?? snapshot?.nativeName ?? null,
+      image,banner:null,
+      description:entity?.description ?? entity?.biography ?? snapshot?.description ?? snapshot?.biography ?? null,
+      subtitle:row.targetType === "character"
+        ? characterRoleMap.get(row.targetId)?.subtitle ?? "Personagem"
+        : row.targetType === "studio" && entity?.establishedYear
+          ? `Fundado em ${entity.establishedYear}`
+          : row.targetType === "company"
+            ? entity?.website ?? null
+            : row.targetType === "person"
+              ? staffRoleMap.get(row.targetId)?.subtitle ?? voiceActorRoleMap.get(row.targetId)?.subtitle ?? entity?.biography ?? "Produção & Elenco"
+              : null,
+      userScore:null,
+    });
+  }
+
+  const items = [...animeResolvedItems, ...nonAnimeItems];
+  const grouped = createEmptyFavoritesGrouped();
+  for (const item of items) {
+    if (grouped[item.targetType]) grouped[item.targetType].push(item);
+  }
+  return {items,grouped};
 }
 
 export async function executeGetMyProfileFavorites(
@@ -1962,6 +1749,7 @@ export async function executeGetMyProfileFavorites(
   options?: {
     targetType?: FavoriteTargetType | null;
     targetId?: string | null;
+    catalogSql?: Sql;
   },
 ): Promise<ProfileFavoritesResponse> {
   const cleanUserId = assertAuthenticatedFavoriteUserId(userId);
@@ -1979,10 +1767,14 @@ export const getMyProfileFavorites = createServerFn({
   .validator(getFavoritesSchema)
   .handler(async ({ context, data }): Promise<ProfileFavoritesResponse> => {
     const userId = assertAuthenticatedFavoriteUserId(context?.userId);
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
-    return executeGetMyProfileFavorites(sql, userId, {
+    const [profileSql, catalogSql] = await Promise.all([
+      (await import("@/lib/profile-db")).getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetMyProfileFavorites(profileSql, userId, {
       targetType: data?.targetType ?? null,
       targetId: data?.targetId ?? null,
+      catalogSql,
     });
   });
 
@@ -1994,6 +1786,7 @@ export async function executeGetPublicProfileFavorites(
     targetType?: FavoriteTargetType | null;
     privacy?: EvaluatedPrivacy;
     profileSql?: Sql;
+    catalogSql?: Sql;
   },
 ): Promise<ProfileFavoritesResponse> {
   const cleanTargetUserId = (targetUserId || "").trim();
@@ -2016,8 +1809,10 @@ export async function executeGetPublicProfileFavorites(
     throw new Error("Os favoritos deste perfil são privados.");
   }
 
-  return resolveProfileFavoritesForUser(sql, cleanTargetUserId, {
+  const profileSql = options?.profileSql ?? (await (await import("@/lib/profile-db")).getProfileSql());
+  return resolveProfileFavoritesForUser(profileSql, cleanTargetUserId, {
     targetType: options?.targetType ?? null,
+    catalogSql: options?.catalogSql,
   });
 }
 
@@ -2034,16 +1829,21 @@ export const getPublicProfileFavorites = createServerFn({
     const targetUserId = (data?.userId || "").trim();
     if (!targetUserId) throw new Error("Usuário não informado.");
 
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
-    return executeGetPublicProfileFavorites(sql, targetUserId, viewerId, {
+    const [profileSql, catalogSql] = await Promise.all([
+      (await import("@/lib/profile-db")).getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetPublicProfileFavorites(profileSql, targetUserId, viewerId, {
       targetType: data?.targetType ?? null,
+      profileSql,
+      catalogSql,
     });
   });
 
 /**
  * 4. Reordenar favoritos dentro de uma categoria.
  * Valida que todos os IDs pertencem ao usuário e à categoria sem omissões ou duplicatas,
- * e atualiza de forma atômica utilizando CTE com bloqueio do usuário ("user FOR UPDATE").
+ * e atualiza de forma atômica utilizando advisory lock no banco PROFILE.
  */
 export const reorderProfileFavorites = createServerFn({
   method: "POST",
@@ -2060,13 +1860,13 @@ export const reorderProfileFavorites = createServerFn({
       throw new Error("A lista de reordenação contém IDs duplicados.");
     }
 
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
+    const sql = await (await import("@/lib/profile-db")).getProfileSql();
 
-    // 2. Executa bloqueio da linha do usuário (SELECT ... FOR UPDATE), validação da lista
+    // 2. Serializa a operação no PROFILE, valida a lista
     // e atualização sequencial das posições (de zero em diante) em uma única instrução SQL atômica.
     const atomicReorderQuery = `
       WITH user_lock AS (
-        SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+        SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
       ),
       incoming AS (
         SELECT elem AS id, (ord - 1)::int AS new_pos
@@ -2075,8 +1875,9 @@ export const reorderProfileFavorites = createServerFn({
       current_favs AS (
         SELECT uf."id"
         FROM "user_favorite" uf
-        JOIN user_lock ul ON uf."userId" = ul."id"
-        WHERE uf."targetType" = $3
+        CROSS JOIN user_lock ul
+        WHERE uf."userId" = $1
+          AND uf."targetType" = $3
       ),
       validation AS (
         SELECT
@@ -2106,7 +1907,7 @@ export const reorderProfileFavorites = createServerFn({
           AND v.incoming_count = v.current_count
           AND v.matched_count = v.current_count
           AND uf."id" = inc.id
-          AND uf."userId" = ul."id"
+          AND uf."userId" = $1
           AND uf."targetType" = $3
         RETURNING uf."id", uf."position"
       )

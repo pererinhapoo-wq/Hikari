@@ -1,6 +1,7 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { getLegacyCoreSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getProfileSql } from "@/lib/profile-db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import {
   extractIdentityFromSnapshot,
@@ -208,7 +209,7 @@ export const createProfileList = createServerFn({
   .middleware([authMiddleware])
   .validator(createProfileListSchema)
   .handler(async ({ context, data }): Promise<ProfileListRecord> => {
-    const sql = await getLegacyCoreSql("Listas do perfil");
+    const sql = await getProfileSql();
     return executeCreateProfileList(sql, context.userId, data);
   });
 
@@ -225,7 +226,7 @@ export const updateProfileList = createServerFn({
     const userId = context.userId;
     const { listId, title, description, isPublic } = data;
 
-    const sql = await getLegacyCoreSql("Listas do perfil");
+    const sql = await getProfileSql();
 
     // 1. Atualização atômica apenas se a lista pertencer ao context.userId
     const updateQuery = `
@@ -304,7 +305,7 @@ export const deleteProfileList = createServerFn({
       const userId = context.userId;
       const { listId } = data;
 
-      const sql = await getLegacyCoreSql("Listas do perfil");
+      const sql = await getProfileSql();
 
       const deleteQuery = `
       DELETE FROM "user_custom_list"
@@ -357,6 +358,7 @@ type RawListSummaryItemRow = {
 async function buildListSummariesWithCanonicalResolution(
   sql: Sql,
   lists: RawListHeaderRow[],
+  catalogSql: Sql = sql,
 ): Promise<ProfileListSummary[]> {
   if (lists.length === 0) return [];
 
@@ -379,7 +381,7 @@ async function buildListSummariesWithCanonicalResolution(
   );
   const resolvedMetaMap =
     uniqueAnimeIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, uniqueAnimeIds, snapshotsById)
+      ? await resolveCatalogMetadataMap(catalogSql, uniqueAnimeIds, snapshotsById)
       : new Map();
 
   const itemsByListId = new Map<string, RawListSummaryItemRow[]>();
@@ -431,6 +433,7 @@ async function buildListSummariesWithCanonicalResolution(
 export async function executeGetMyProfileLists(
   sql: Sql,
   userId: string,
+  catalogSql: Sql = sql,
 ): Promise<ProfileListSummary[]> {
   const rows = await sql.query<RawListHeaderRow>(
     `SELECT "id", "userId", "title", "description", "isPublic", "createdAt", "updatedAt"
@@ -440,7 +443,7 @@ export async function executeGetMyProfileLists(
     [userId],
   );
 
-  return buildListSummariesWithCanonicalResolution(sql, rows);
+  return buildListSummariesWithCanonicalResolution(sql, rows, catalogSql);
 }
 
 /**
@@ -453,15 +456,18 @@ export const getMyProfileLists = createServerFn({
   .middleware([authMiddleware])
   .validator(getMyProfileListsSchema)
   .handler(async ({ context }): Promise<ProfileListSummary[]> => {
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeGetMyProfileLists(sql, context.userId);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetMyProfileLists(profileSql, context.userId, catalogSql);
   });
 
 export async function executeGetPublicProfileLists(
   sql: Sql,
   targetUserId: string,
   viewerId: string | null,
-  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql },
+  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql; catalogSql?: Sql },
 ): Promise<ProfileListSummary[]> {
   const cleanTargetUserId = (targetUserId || "").trim();
   if (!cleanTargetUserId) throw new Error("Usuário não informado.");
@@ -483,7 +489,8 @@ export async function executeGetPublicProfileLists(
   }
 
   const isOwner = Boolean(viewerId && viewerId === cleanTargetUserId);
-  const rows = await sql.query<RawListHeaderRow>(
+  const profileSql = options?.profileSql ?? await getProfileSql();
+  const rows = await profileSql.query<RawListHeaderRow>(
     `SELECT "id", "userId", "title", "description", "isPublic", "createdAt", "updatedAt"
      FROM "user_custom_list"
      WHERE "userId" = $1
@@ -492,7 +499,8 @@ export async function executeGetPublicProfileLists(
     [cleanTargetUserId, isOwner],
   );
 
-  return buildListSummariesWithCanonicalResolution(sql, rows);
+  const catalogSql = options?.catalogSql ?? (await import("@/lib/catalog-db")).getCatalogSql();
+  return buildListSummariesWithCanonicalResolution(profileSql, rows, await catalogSql);
 }
 
 /**
@@ -508,31 +516,27 @@ export const getPublicProfileLists = createServerFn({
     const targetUserId = (data?.userId || "").trim();
     if (!targetUserId) throw new Error("Usuário não informado.");
 
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeGetPublicProfileLists(sql, targetUserId, viewerId);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetPublicProfileLists(profileSql, targetUserId, viewerId, {
+      profileSql,
+      catalogSql,
+    });
   });
 
 export async function executeGetProfileListDetails(
   sql: Sql,
   listId: string,
   viewerId: string | null,
-  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql },
+  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql; catalogSql?: Sql },
 ): Promise<ProfileListDetails> {
-  // 1. Consulta metadados da lista e usuário base no CORE
+  // 1. Lista e itens pertencem ao PROFILE; identidade visual vem do perfil.
   const listQuery = `
-    SELECT
-      ucl."id",
-      ucl."userId",
-      ucl."title",
-      ucl."description",
-      ucl."isPublic",
-      ucl."createdAt",
-      ucl."updatedAt",
-      u."name" AS "ownerName",
-      u."image" AS "ownerImage"
-    FROM "user_custom_list" ucl
-    LEFT JOIN "user" u ON u."id" = ucl."userId"
-    WHERE ucl."id" = $1
+    SELECT "id", "userId", "title", "description", "isPublic", "createdAt", "updatedAt"
+    FROM "user_custom_list"
+    WHERE "id" = $1
     LIMIT 1;
   `;
 
@@ -544,8 +548,6 @@ export async function executeGetProfileListDetails(
     isPublic: boolean;
     createdAt: string;
     updatedAt: string;
-    ownerName: string | null;
-    ownerImage: string | null;
   }>(listQuery, [listId]);
 
   const listRow = listRows[0];
@@ -582,28 +584,12 @@ export async function executeGetProfileListDetails(
     throw new Error("As listas deste perfil são privadas.");
   }
 
-  // 2. Consulta itens ordenados com dados canônicos do catálogo ativo (archived_at IS NULL)
+  // 2. Itens são lidos no PROFILE; os metadados são resolvidos separadamente no CATALOG.
   const itemsQuery = `
-    SELECT
-      ucli."listId",
-      ucli."animeId",
-      ucli."position",
-      ucli."animeSnapshot",
-      ucli."addedAt",
-      ca."title" AS "catalogTitle",
-      ca."titleRomaji" AS "catalogTitleRomaji",
-      ca."titleEnglish" AS "catalogTitleEnglish",
-      ca."titleNative" AS "catalogTitleNative",
-      ca."cover" AS "catalogCover",
-      ca."banner" AS "catalogBanner",
-      ca."format" AS "catalogFormat",
-      ca."year" AS "catalogYear",
-      ca."episodesCount" AS "catalogEpisodesCount",
-      ca."status" AS "catalogStatus"
-    FROM "user_custom_list_item" ucli
-    LEFT JOIN "catalog_anime" ca ON ca."id" = ucli."animeId" AND ca."archived_at" IS NULL
-    WHERE ucli."listId" = $1
-    ORDER BY ucli."position" ASC, ucli."addedAt" ASC;
+    SELECT "listId", "animeId", "position", "animeSnapshot", "addedAt"
+    FROM "user_custom_list_item"
+    WHERE "listId" = $1
+    ORDER BY "position" ASC, "addedAt" ASC;
   `;
 
   type RawDetailItemRow = {
@@ -612,16 +598,16 @@ export async function executeGetProfileListDetails(
     position: number;
     animeSnapshot: unknown;
     addedAt: string;
-    catalogTitle: string | null;
-    catalogTitleRomaji: string | null;
-    catalogTitleEnglish: string | null;
-    catalogTitleNative: string | null;
-    catalogCover: string | null;
-    catalogBanner: string | null;
-    catalogFormat: string | null;
-    catalogYear: number | null;
-    catalogEpisodesCount: number | null;
-    catalogStatus: string | null;
+    catalogTitle?: string | null;
+    catalogTitleRomaji?: string | null;
+    catalogTitleEnglish?: string | null;
+    catalogTitleNative?: string | null;
+    catalogCover?: string | null;
+    catalogBanner?: string | null;
+    catalogFormat?: string | null;
+    catalogYear?: number | null;
+    catalogEpisodesCount?: number | null;
+    catalogStatus?: string | null;
   };
 
   const itemRows = await sql.query<RawDetailItemRow>(itemsQuery, [listId]);
@@ -632,9 +618,11 @@ export async function executeGetProfileListDetails(
     (r) => r.animeId,
     (r) => r.animeSnapshot,
   );
+  const catalogSql =
+    options?.catalogSql ?? (await (await import("@/lib/catalog-db")).getCatalogSql());
   const resolvedMetaMap =
     allItemIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, allItemIds, snapshotsById)
+      ? await resolveCatalogMetadataMap(catalogSql, allItemIds, snapshotsById)
       : new Map();
 
   const groups = groupConvergentEntriesByIdentity(itemRows, {
@@ -783,8 +771,8 @@ export async function executeGetProfileListDetails(
       itemCount: items.length,
       isOwner,
       ownerNick: ownerProfile?.nick ?? null,
-      ownerName: ownerProfile?.displayName || listRow.ownerName || "Usuário",
-      ownerImage: ownerProfile?.avatarUrl || listRow.ownerImage || null,
+      ownerName: ownerProfile?.displayName || ownerProfile?.nick || "Usuário",
+      ownerImage: ownerProfile?.avatarUrl || null,
     },
     items,
   };
@@ -801,14 +789,21 @@ export const getProfileListDetails = createServerFn({
   .validator(getProfileListDetailsSchema)
   .handler(async ({ context, data }): Promise<ProfileListDetails> => {
     const viewerId = context?.userId ?? null;
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeGetProfileListDetails(sql, data.listId, viewerId);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetProfileListDetails(profileSql, data.listId, viewerId, {
+      profileSql,
+      catalogSql,
+    });
   });
 
 export async function executeAddAnimeToProfileList(
   sql: Sql,
   userId: string,
   data: AddAnimeToProfileListInput,
+  catalogSql: Sql = sql,
 ): Promise<ProfileListItem> {
   const { listId, animeId, animeSnapshot } = data;
 
@@ -827,7 +822,7 @@ export async function executeAddAnimeToProfileList(
 
   // 2. Resolve ID canônico ativo via alias/identificadores externos/título inequívoco
   const snapIdentity = extractIdentityFromSnapshot(animeSnapshot, animeId);
-  const canonicalLookup = await findCanonicalCatalogAnime(sql, {
+  const canonicalLookup = await findCanonicalCatalogAnime(catalogSql, {
     id: animeId,
     serverCatalogId: snapIdentity.serverCatalogId,
     anilistId: snapIdentity.anilistId,
@@ -843,7 +838,7 @@ export async function executeAddAnimeToProfileList(
   });
   const canonicalAnimeId = canonicalLookup.canonicalId || animeId;
   const candidateRes = await resolveAnimeCandidateIdsFromDb(
-    sql,
+    catalogSql,
     canonicalAnimeId,
   );
   const duplicateCandidateIds = Array.from(
@@ -861,7 +856,7 @@ export async function executeAddAnimeToProfileList(
   }
 
   // 4. Consulta catálogo oficial ativo para complementar snapshot
-  const catalogRows = await sql.query<{
+  const catalogRows = await catalogSql.query<{
     id: string;
     title: string;
     titleRomaji: string | null;
@@ -993,21 +988,25 @@ export const addAnimeToProfileList = createServerFn({
   .middleware([authMiddleware])
   .validator(addAnimeToProfileListSchema)
   .handler(async ({ context, data }): Promise<ProfileListItem> => {
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeAddAnimeToProfileList(sql, context.userId, data);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeAddAnimeToProfileList(profileSql, context.userId, data, catalogSql);
   });
 
 export async function executeRemoveAnimeFromProfileList(
   sql: Sql,
   userId: string,
   data: RemoveAnimeFromProfileListInput,
+  catalogSql: Sql = sql,
 ): Promise<{
   success: boolean;
   listId: string;
   removedAnimeId: string;
 }> {
   const { listId, animeId } = data;
-  const resolvedCandidates = await resolveAnimeCandidateIdsFromDb(sql, animeId);
+  const resolvedCandidates = await resolveAnimeCandidateIdsFromDb(catalogSql, animeId);
   const candidateAnimeIds = Array.from(
     new Set([animeId, ...resolvedCandidates.candidateIds]),
   );
@@ -1076,8 +1075,11 @@ export const removeAnimeFromProfileList = createServerFn({
       listId: string;
       removedAnimeId: string;
     }> => {
-      const sql = await getLegacyCoreSql("Listas do perfil");
-      return executeRemoveAnimeFromProfileList(sql, context.userId, data);
+      const [profileSql, catalogSql] = await Promise.all([
+        getProfileSql(),
+        (await import("@/lib/catalog-db")).getCatalogSql(),
+      ]);
+      return executeRemoveAnimeFromProfileList(profileSql, context.userId, data, catalogSql);
     },
   );
 
@@ -1085,6 +1087,7 @@ export async function executeReorderProfileListItems(
   sql: Sql,
   userId: string,
   data: ReorderProfileListItemsInput,
+  catalogSql: Sql = sql,
 ): Promise<{
   success: boolean;
   listId: string;
@@ -1154,7 +1157,7 @@ export async function executeReorderProfileListItems(
           mapped.push(incomingId);
           continue;
         }
-        const candRes = await resolveAnimeCandidateIdsFromDb(sql, incomingId);
+        const candRes = await resolveAnimeCandidateIdsFromDb(catalogSql, incomingId);
         const matches = candRes.candidateIds.filter(
           (cid) => dbIdSet.has(cid) && !usedDbIds.has(cid),
         );
@@ -1311,7 +1314,10 @@ export const reorderProfileListItems = createServerFn({
       listId: string;
       updatedCount: number;
     }> => {
-      const sql = await getLegacyCoreSql("Listas do perfil");
-      return executeReorderProfileListItems(sql, context.userId, data);
+      const [profileSql, catalogSql] = await Promise.all([
+        getProfileSql(),
+        (await import("@/lib/catalog-db")).getCatalogSql(),
+      ]);
+      return executeReorderProfileListItems(profileSql, context.userId, data, catalogSql);
     },
   );
