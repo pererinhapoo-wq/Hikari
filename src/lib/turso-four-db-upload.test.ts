@@ -620,6 +620,95 @@ test("verify-staging blocks publication on cross-DB orphans and orphaned live ep
   }
 });
 
+test("remaining-three publish never opens hikari-catalog-principal", async () => {
+  const h = await createTestHarness();
+  try {
+    await h.seedInitialLiveData();
+    const runId = "run_partial_publish_01";
+    const snapshots = await h.buildSnapshots({
+      "hikari-catalog-principal": { catalog_anime: 1 },
+      "hikari-entities": { catalog_character: 1, anime_character: 1 },
+      "hikari-episodes": { catalog_season: 1, catalog_episode: 1 },
+      "hikari-public-read": { public_anime_projection: 1, public_episode_projection: 1 },
+    });
+    const fp = await h.fingerprint(snapshots);
+    assert.equal((await prepareAllFourDbs({
+      confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
+      runId,
+      sourceFingerprintSha256: fp,
+      snapshots,
+    }, h.deps)).ok, true);
+
+    const staged = [
+      { db: "hikari-catalog-principal", table: "catalog_anime", columns: ["id", "title", "title_norm", "search_blob"], rows: [["live-1", "New Anime", "new anime", "new"]] },
+      { db: "hikari-entities", table: "catalog_character", columns: ["id", "name"], rows: [["c-new", "New Character"]] },
+      { db: "hikari-entities", table: "anime_character", columns: ["animeId", "characterId"], rows: [["live-1", "c-new"]] },
+      { db: "hikari-episodes", table: "catalog_season", columns: ["animeId", "number", "title"], rows: [["live-1", 1, "S1"]] },
+      { db: "hikari-episodes", table: "catalog_episode", columns: ["id", "animeId", "seasonNumber", "number", "title"], rows: [["ep-new", "live-1", 1, 1, "Episode 1"]] },
+      { db: "hikari-public-read", table: "public_anime_projection", columns: ["anime_id", "title"], rows: [["live-1", "New Anime"]] },
+      { db: "hikari-public-read", table: "public_episode_projection", columns: ["episode_id", "anime_id"], rows: [["ep-new", "live-1"]] },
+    ] as const;
+    for (const item of staged) {
+      await runFourDbStageBatch({
+        runId,
+        db: item.db,
+        table: item.table,
+        batchIndex: 0,
+        columns: [...item.columns],
+        rows: item.rows.map((row) => [...row]),
+      }, h.deps);
+    }
+
+    const expectedCounts = {
+      "hikari-catalog-principal": snapshots["hikari-catalog-principal"].rowCounts,
+      "hikari-entities": snapshots["hikari-entities"].rowCounts,
+      "hikari-episodes": snapshots["hikari-episodes"].rowCounts,
+      "hikari-public-read": snapshots["hikari-public-read"].rowCounts,
+    };
+    const verified = await runFourDbVerifyStaging({
+      runId,
+      sourceFingerprintSha256: fp,
+      expectedCounts,
+    }, h.deps);
+    assert.equal(verified.ok, true, verified.blockers.join(" | "));
+
+    const baseFactory = h.deps.clientFactory!;
+    let catalogOpened = false;
+    const scopedDeps: TursoServerDependencies = {
+      ...h.deps,
+      clientFactory: (db, creds) => {
+        if (db === "hikari-catalog-principal") {
+          catalogOpened = true;
+          throw new Error("catalog principal must not be opened in remaining-three mode");
+        }
+        return baseFactory(db, creds);
+      },
+    };
+    const published = await runFourDbPublishGeneration({
+      confirmationToken: "HIKARI_REMAINING_THREE_DBS",
+      runId,
+      sourceFingerprintSha256: fp,
+      publishOnlyRemaining: true,
+      expectedCounts,
+    }, scopedDeps);
+
+    assert.equal(published.ok, true, published.blockers.join(" | "));
+    assert.equal(published.published, true);
+    assert.deepEqual(published.publishedDbs, [
+      "hikari-entities",
+      "hikari-episodes",
+      "hikari-public-read",
+    ]);
+    assert.equal(catalogOpened, false);
+    assert.equal(await h.countRows("hikari-catalog-principal", "catalog_anime"), 1);
+    assert.equal(await h.countRows("hikari-entities", "catalog_character"), 1);
+    assert.equal(await h.countRows("hikari-episodes", "catalog_episode"), 1);
+    assert.equal(await h.countRows("hikari-public-read", "public_episode_projection"), 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("full generation publish preserves episode_sources, rebuilds FTS5, supports rollback and cleanup", async () => {
   const h = await createTestHarness();
   try {
