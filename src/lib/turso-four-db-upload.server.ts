@@ -1945,7 +1945,7 @@ export async function runFourDbPublishGeneration(
   }
 
   // Phase B: atomic per-DB cutover in strict visibility-safe order (public-read LAST)
-  for (const db of PUBLISH_ORDER) {
+  for (const db of publishDbs) {
     const slot = FOUR_DB_SLOT_BY_NAME[db];
     let client: Client | null = null;
     let fts5IndexedRows: number | undefined;
