@@ -51,6 +51,17 @@ import {
 async function getTrackingDatabases(): Promise<{
   profileSql: Sql;
   catalogSql: Sql;
+}> {
+  const [profileSql, catalogSql] = await Promise.all([
+    getProfileSql(),
+    getCatalogSql(),
+  ]);
+  return { profileSql, catalogSql };
+}
+
+async function getTrackingEpisodeDatabases(): Promise<{
+  profileSql: Sql;
+  catalogSql: Sql;
   episodesSql: Sql;
 }> {
   const [profileSql, catalogSql, episodesSql] = await Promise.all([
@@ -87,7 +98,7 @@ export const upsertAnimeTracking = createServerFn({
     const userId = context.userId;
     const { animeId, status = "planning", score, episodesWatched, animeSnapshot, startedAt, completedAt } = data;
 
-    const { profileSql, catalogSql, episodesSql } = await getTrackingDatabases();
+    const { profileSql, catalogSql, episodesSql } = await getTrackingEpisodeDatabases();
 
     const resolved = await resolveAndConsolidateTrackingTarget(
       profileSql,
@@ -1459,7 +1470,7 @@ export const markEpisodeWatched = createServerFn({
       const userId = context.userId;
       const { animeId, episodeId, episodeNumber, animeSnapshot } = data;
 
-      const { profileSql, catalogSql, episodesSql } = await getTrackingDatabases();
+      const { profileSql, catalogSql, episodesSql } = await getTrackingEpisodeDatabases();
       const resolved = await resolveAndConsolidateTrackingTarget(
         profileSql,
         userId,
@@ -1607,7 +1618,7 @@ export const unmarkEpisodeWatched = createServerFn({
       const userId = context.userId;
       const { animeId, episodeId } = data;
 
-      const { profileSql, catalogSql, episodesSql } = await getTrackingDatabases();
+      const { profileSql, catalogSql, episodesSql } = await getTrackingEpisodeDatabases();
       const resolved = await resolveAndConsolidateTrackingTarget(
         profileSql, userId, animeId, undefined, catalogSql,
       );
