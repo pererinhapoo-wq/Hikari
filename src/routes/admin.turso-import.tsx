@@ -1636,12 +1636,7 @@ function AdminTursoImportPage() {
               <button
                 type="button"
                 onClick={() => void handlePublishRemainingThree()}
-                disabled={
-                  remainingPublishBusy ||
-                  isUploading ||
-                  !remainingPublishConfirmed ||
-                  remainingPublishConfirmText.trim() !== THREE_DB_CONFIRMATION_TOKEN
-                }
+                disabled={remainingPublishBusy || isUploading}
                 className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-45 disabled:cursor-not-allowed transition"
               >
                 {remainingPublishBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
