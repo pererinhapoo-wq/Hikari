@@ -90,3 +90,52 @@ export async function clearArtifactZipForResume(): Promise<void> {
     db.close();
   }
 }
+
+
+const CATALOG_RECORD_KEY = "catalog-only";
+
+export async function saveCatalogSqliteForResume(file: File): Promise<void> {
+  if (typeof indexedDB === "undefined") {
+    throw new Error("Este navegador não oferece IndexedDB para preservar o SQLite do catálogo.");
+  }
+  try {
+    if (navigator.storage?.persist) await navigator.storage.persist();
+  } catch {
+    // Best effort; IndexedDB remains the durable local source when available.
+  }
+  const db = await openSourceDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).put(
+        {
+          blob: file,
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          savedAt: new Date().toISOString(),
+        } satisfies SavedArtifactZip,
+        CATALOG_RECORD_KEY,
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("Falha ao preservar o SQLite do catálogo."));
+      tx.onabort = () => reject(tx.error ?? new Error("Salvamento do SQLite do catálogo cancelado."));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadCatalogSqliteForResume(): Promise<SavedArtifactZip | null> {
+  if (typeof indexedDB === "undefined") return null;
+  const db = await openSourceDb();
+  try {
+    return await new Promise<SavedArtifactZip | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const request = tx.objectStore(STORE_NAME).get(CATALOG_RECORD_KEY);
+      request.onsuccess = () => resolve((request.result as SavedArtifactZip | undefined) ?? null);
+      request.onerror = () => reject(request.error ?? new Error("Falha ao recuperar o SQLite do catálogo."));
+    });
+  } finally {
+    db.close();
+  }
+}
