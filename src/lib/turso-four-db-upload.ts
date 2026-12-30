@@ -2,6 +2,7 @@ import { z } from "zod";
 
 export const FOUR_DB_CONFIRMATION_TOKEN = "HIKARI_PRINCIPAL_FOUR_DBS" as const;
 export const THREE_DB_CONFIRMATION_TOKEN = "HIKARI_REMAINING_THREE_DBS" as const;
+export const CATALOG_ONLY_CONFIRMATION_TOKEN = "HIKARI_CATALOG_PRINCIPAL_2_ONLY" as const;
 
 export const FOUR_DB_TARGET_NAMES = [
   "hikari-catalog-principal",

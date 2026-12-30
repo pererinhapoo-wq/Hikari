@@ -895,3 +895,79 @@ export async function extractAndVerifyArtifactZip(
     await reader.close();
   }
 }
+
+
+/**
+ * Extracts exactly one catalog SQLite from a standalone catalog ZIP. This is
+ * intentionally separate from the complete four-database artifact parser.
+ */
+export async function extractSingleCatalogSqlite(file: File): Promise<{
+  fileName: string;
+  fileSizeBytes: number;
+  buffer: ArrayBuffer;
+}> {
+  if (!file.size) throw new Error("O arquivo ZIP do catálogo está vazio.");
+  const reader = new ZipReader(new BlobReader(file));
+  try {
+    const entries = await reader.getEntries();
+    if (!entries.length) throw new Error("O arquivo ZIP do catálogo não contém arquivos.");
+    if (entries.length > ARTIFACT_MAX_ENTRIES) {
+      throw new Error("O ZIP do catálogo contém entradas demais para validação segura.");
+    }
+
+    const candidates: Array<{ path: string; entry: FileEntry }> = [];
+    for (const entry of entries) {
+      const normalized = normalizeZipEntryPath(entry.filename);
+      if (isSymlinkEntry(entry)) {
+        throw new Error("Link simbólico não permitido no ZIP: " + normalized);
+      }
+      if (entry.encrypted) {
+        throw new Error("Entrada criptografada não suportada no ZIP: " + normalized);
+      }
+      if (entry.directory || !isFileEntry(entry)) continue;
+      const basename = normalized.split("/").pop()?.toLowerCase() ?? "";
+      if (!/\.(?:db|sqlite|sqlite3)$/.test(basename)) continue;
+      if (entry.uncompressedSize <= 0 || entry.uncompressedSize > ARTIFACT_MAX_SQLITE_BYTES) {
+        throw new Error("Tamanho inválido para o SQLite do catálogo: " + normalized);
+      }
+      candidates.push({ path: normalized, entry });
+    }
+
+    const catalogCandidates = candidates.filter(({ path: entryPath }) => {
+      const basename = entryPath.split("/").pop()?.toLowerCase() ?? "";
+      return basename === "catalog.db" ||
+        basename === "staging-catalog.sqlite" ||
+        basename.includes("catalog");
+    });
+    const selected = catalogCandidates.length === 1
+      ? catalogCandidates[0]
+      : catalogCandidates.length === 0 && candidates.length === 1
+        ? candidates[0]
+        : null;
+
+    if (!selected) {
+      throw new Error(
+        catalogCandidates.length > 1
+          ? "O ZIP contém mais de um SQLite com nome de catálogo; selecione um arquivo SQLite individual."
+          : "Não foi encontrado um único SQLite de catálogo no ZIP.",
+      );
+    }
+
+    const bytes = await selected.entry.getData(new Uint8ArrayWriter());
+    const sqliteMagic = new TextEncoder().encode("SQLite format 3\0");
+    if (
+      bytes.byteLength < sqliteMagic.byteLength ||
+      sqliteMagic.some((value, index) => bytes[index] !== value)
+    ) {
+      throw new Error("O arquivo identificado como catálogo não possui cabeçalho SQLite 3 válido.");
+    }
+
+    return {
+      fileName: selected.path.split("/").pop() ?? "catalog.db",
+      fileSizeBytes: bytes.byteLength,
+      buffer: toExactArrayBuffer(bytes),
+    };
+  } finally {
+    await reader.close();
+  }
+}

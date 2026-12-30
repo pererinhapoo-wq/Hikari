@@ -28,6 +28,7 @@ import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import {
   FOUR_DB_CONFIRMATION_TOKEN,
   THREE_DB_CONFIRMATION_TOKEN,
+  CATALOG_ONLY_CONFIRMATION_TOKEN,
   FOUR_DB_SLOTS,
   FOUR_DB_TARGET_NAMES,
   computeCombinedFingerprint,
@@ -56,9 +57,18 @@ import {
 } from "@/lib/turso-four-db-upload-client";
 import {
   extractAndVerifyArtifactZip,
+  extractSingleCatalogSqlite,
   verifySnapshotCountsAgainstManifest,
   type ArtifactZipInspectionResult,
 } from "@/lib/turso-artifact-zip-client";
+import {
+  loadCatalogOnlyCheckpoint,
+  saveCatalogOnlyCheckpoint,
+  runCatalogOnlyUploadWorkflow,
+  requestCatalogOnlyPublish,
+  requestCatalogOnlyVerify,
+  type CatalogOnlyCheckpoint,
+} from "@/lib/turso-catalog-only-upload-client";
 import type {
   WorkerInboundMessage,
   WorkerOutboundMessage,
@@ -140,6 +150,14 @@ function AdminTursoImportPage() {
   const [stagingVerifyResult, setStagingVerifyResult] = useState<VerifyStagingResponse | null>(null);
   const [verifyResult, setVerifyResult] = useState<VerifyResponse | null>(null);
   const [eventLog, setEventLog] = useState<string[]>([]);
+
+  const [catalogOnlyFile, setCatalogOnlyFile] = useState<SlotFileState>({ ...INITIAL_SLOT_STATE });
+  const [catalogOnlyCheckpoint, setCatalogOnlyCheckpoint] = useState<CatalogOnlyCheckpoint | null>(null);
+  const [catalogOnlyBusy, setCatalogOnlyBusy] = useState(false);
+  const [catalogOnlyProgress, setCatalogOnlyProgress] = useState<UploadPhaseProgress | null>(null);
+  const [catalogOnlyFeedback, setCatalogOnlyFeedback] = useState<string | null>(null);
+  const [catalogOnlyPublishConfirmed, setCatalogOnlyPublishConfirmed] = useState(false);
+  const [catalogOnlyPublishConfirmText, setCatalogOnlyPublishConfirmText] = useState("");
 
   const [artifactZipBusy, setArtifactZipBusy] = useState(false);
   const [artifactStatusMessage, setArtifactStatusMessage] = useState<string | null>(null);
@@ -229,6 +247,7 @@ function AdminTursoImportPage() {
 
   useEffect(() => {
     setSavedCheckpoint(loadUploadCheckpoint());
+    setCatalogOnlyCheckpoint(loadCatalogOnlyCheckpoint());
     return () => {
       abortControllerRef.current?.abort();
       if (workerRef.current) {
@@ -450,6 +469,77 @@ function AdminTursoImportPage() {
       }
     },
     [isUploading, artifactZipBusy, sendWorkerRequest, appendLog],
+  );
+
+  const handleCatalogOnlyFileSelected = useCallback(
+    async (file: File | null) => {
+      if (!file || isUploading || catalogOnlyBusy || artifactZipBusy) return;
+      setCatalogOnlyFile({
+        status: "validating",
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        snapshot: null,
+        warnings: [],
+        error: null,
+      });
+      setCatalogOnlyFeedback("Validando o SQLite localmente; nenhuma consulta ao Turso será feita nesta etapa.");
+      setCatalogOnlyProgress(null);
+      appendLog("Validando o arquivo de catálogo isolado: " + file.name);
+      try {
+        const selectedSqlite = file.name.toLowerCase().endsWith(".zip")
+          ? await extractSingleCatalogSqlite(file)
+          : {
+              fileName: file.name,
+              fileSizeBytes: file.size,
+              buffer: await file.arrayBuffer(),
+            };
+        setCatalogOnlyFile((current) => ({
+          ...current,
+          fileName: selectedSqlite.fileName,
+          fileSizeBytes: selectedSqlite.fileSizeBytes,
+        }));
+        const response = await sendWorkerRequest(
+          {
+            type: "VALIDATE_AND_LOAD",
+            db: "hikari-catalog-principal",
+            catalogOnly: true,
+            fileName: selectedSqlite.fileName,
+            fileSizeBytes: selectedSqlite.fileSizeBytes,
+            buffer: selectedSqlite.buffer,
+          },
+          [selectedSqlite.buffer],
+        );
+        if (response.type !== "VALIDATED" || response.db !== "hikari-catalog-principal") {
+          throw new Error("Resposta inesperada na validação do SQLite de catálogo.");
+        }
+        setCatalogOnlyFile({
+          status: "valid",
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          snapshot: response.snapshot,
+          warnings: response.warnings,
+          error: null,
+        });
+        const rowCount = response.snapshot.rowCounts.catalog_anime ?? 0;
+        const message = "SQLite válido: " + formatCount(rowCount) +
+          " animes. Destino configurado: hikari-catalog-principal-2.";
+        setCatalogOnlyFeedback(message);
+        appendLog(message);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Arquivo SQLite de catálogo inválido.";
+        setCatalogOnlyFile({
+          status: "invalid",
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          snapshot: null,
+          warnings: [],
+          error: message,
+        });
+        setCatalogOnlyFeedback(message);
+        appendLog("Falha na validação do catálogo isolado: " + message);
+      }
+    },
+    [isUploading, catalogOnlyBusy, artifactZipBusy, sendWorkerRequest, appendLog],
   );
 
   const handleArtifactZipSelected = useCallback(
@@ -855,6 +945,164 @@ function AdminTursoImportPage() {
     appendLog,
   ]);
 
+  const handleStartCatalogOnlyUpload = useCallback(async () => {
+    const snapshot = catalogOnlyFile.snapshot;
+    if (!snapshot || catalogOnlyBusy || isUploading) return;
+    const sameFingerprint =
+      catalogOnlyCheckpoint?.sourceFingerprintSha256 === snapshot.sha256.toLowerCase();
+    if (
+      sameFingerprint &&
+      (catalogOnlyCheckpoint?.state === "staged_verified" || catalogOnlyCheckpoint?.state === "published")
+    ) {
+      setCatalogOnlyFeedback("Este SQLite já está validado ou publicado. Não é necessário reenviar.");
+      return;
+    }
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setCatalogOnlyBusy(true);
+    setIsUploading(true);
+    setCatalogOnlyFeedback("Iniciando envio em staging somente para hikari-catalog-principal-2...");
+    appendLog("Iniciando fluxo isolado de catálogo. Os outros três bancos não serão consultados.");
+
+    const reader: BatchReaderAdapter = {
+      prepareTable: async (db, table) => {
+        const response = await sendWorkerRequest({ type: "PREPARE_TABLE_ITERATION", db, table });
+        if (response.type !== "TABLE_READY") throw new Error("Falha ao preparar leitura de " + table + ".");
+        return { columns: response.columns, totalRows: response.totalRows };
+      },
+      readNextBatch: async (db, table, batchIndex) => {
+        const response = await sendWorkerRequest({
+          type: "READ_NEXT_BATCH",
+          db,
+          table,
+          batchIndex,
+        });
+        if (response.type !== "BATCH_READY") throw new Error("Falha ao ler lote de " + table + ".");
+        return {
+          columns: response.columns,
+          rows: response.rows,
+          done: response.done,
+          processedRows: response.processedRows,
+          totalRows: response.totalRows,
+        };
+      },
+    };
+
+    try {
+      const resumeCheckpoint =
+        sameFingerprint &&
+        catalogOnlyCheckpoint?.state !== "staged_verified" &&
+        catalogOnlyCheckpoint?.state !== "published"
+          ? catalogOnlyCheckpoint
+          : null;
+      const result = await runCatalogOnlyUploadWorkflow({
+        snapshot,
+        reader,
+        resumeCheckpoint,
+        signal: controller.signal,
+        getAuthToken: getBearerToken,
+        onProgress: (next) => setCatalogOnlyProgress(next),
+        onCheckpointUpdate: (checkpoint) => setCatalogOnlyCheckpoint(checkpoint),
+      });
+      if (result.ok) {
+        const message = "Staging do catálogo validado em hikari-catalog-principal-2. A produção ainda não foi publicada.";
+        setCatalogOnlyFeedback(message);
+        appendLog(message);
+      } else {
+        setCatalogOnlyFeedback(result.error ?? "Envio pausado; o checkpoint foi preservado para retomada.");
+        appendLog(result.error ?? "Envio de catálogo pausado com segurança.");
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setCatalogOnlyBusy(false);
+      setIsUploading(false);
+    }
+  }, [
+    catalogOnlyFile.snapshot,
+    catalogOnlyBusy,
+    isUploading,
+    catalogOnlyCheckpoint,
+    sendWorkerRequest,
+    appendLog,
+  ]);
+
+  const handlePublishCatalogOnly = useCallback(async () => {
+    const snapshot = catalogOnlyFile.snapshot;
+    const checkpoint = catalogOnlyCheckpoint;
+    if (!snapshot || !checkpoint || catalogOnlyBusy || isUploading) return;
+    if (
+      checkpoint.state !== "staged_verified" ||
+      checkpoint.sourceFingerprintSha256 !== snapshot.sha256.toLowerCase()
+    ) {
+      setCatalogOnlyFeedback("O staging precisa estar validado com este mesmo SQLite antes da publicação.");
+      return;
+    }
+    if (!catalogOnlyPublishConfirmed) {
+      setCatalogOnlyFeedback("Marque a confirmação antes de publicar o catálogo.");
+      return;
+    }
+    if (catalogOnlyPublishConfirmText.trim() !== CATALOG_ONLY_CONFIRMATION_TOKEN) {
+      setCatalogOnlyFeedback("O código de confirmação do catálogo não confere.");
+      return;
+    }
+
+    setCatalogOnlyBusy(true);
+    setIsUploading(true);
+    setCatalogOnlyFeedback("Publicando somente o catálogo no hikari-catalog-principal-2...");
+    appendLog("Publicação isolada solicitada: somente hikari-catalog-principal-2.");
+    try {
+      const publication = await requestCatalogOnlyPublish(
+        checkpoint.runId,
+        checkpoint.sourceFingerprintSha256,
+        snapshot.rowCounts,
+        getBearerToken,
+      );
+      if (!publication.ok || !publication.published) {
+        throw new Error(publication.blockers.join(" | ") || "Publicação do catálogo não concluída.");
+      }
+      const expectedFts5Count = snapshot.fts5RowCount ?? snapshot.rowCounts.catalog_anime ?? 0;
+      const verification = await requestCatalogOnlyVerify(
+        checkpoint.runId,
+        snapshot.rowCounts,
+        expectedFts5Count,
+        getBearerToken,
+      );
+      if (!verification.verified) {
+        throw new Error(
+          verification.blockers.join(" | ") ||
+          "A publicação foi executada, mas a verificação final encontrou pendências.",
+        );
+      }
+      const publishedCheckpoint: CatalogOnlyCheckpoint = {
+        ...checkpoint,
+        state: "published",
+        lastError: null,
+        updatedAt: new Date().toISOString(),
+      };
+      saveCatalogOnlyCheckpoint(publishedCheckpoint);
+      setCatalogOnlyCheckpoint(publishedCheckpoint);
+      const message = "Catálogo publicado e verificado no hikari-catalog-principal-2. Os outros três bancos permaneceram intocados.";
+      setCatalogOnlyFeedback(message);
+      appendLog(message);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Falha na publicação do catálogo.";
+      setCatalogOnlyFeedback(message);
+      appendLog("Publicação isolada do catálogo: " + message);
+    } finally {
+      setCatalogOnlyBusy(false);
+      setIsUploading(false);
+    }
+  }, [
+    catalogOnlyFile.snapshot,
+    catalogOnlyCheckpoint,
+    catalogOnlyBusy,
+    isUploading,
+    catalogOnlyPublishConfirmed,
+    catalogOnlyPublishConfirmText,
+    appendLog,
+  ]);
+
   const handlePauseUpload = useCallback(() => {
     abortControllerRef.current?.abort();
   }, []);
@@ -1127,6 +1375,170 @@ function AdminTursoImportPage() {
                 </div>
               )}
             </>
+          )}
+        </section>
+
+        {/* Isolated catalog upload: uses only TURSO_CATALOG_PRINCIPAL_2_* credentials. */}
+        <section className="rounded-2xl border border-sky-500/30 bg-[#0e0c15] p-5 sm:p-6 space-y-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-sm font-semibold text-sky-200">
+              <Database className="size-4" />
+              Catálogo isolado — hikari-catalog-principal-2
+            </div>
+            <p className="text-xs leading-relaxed text-white/65">
+              Este caminho aceita um único arquivo SQLite de catálogo. Ele usa exclusivamente
+              <code className="mx-1 text-white/85">TURSO_CATALOG_PRINCIPAL_2_*</code>;
+              não consulta o catálogo antigo, entidades, episódios nem leitura pública.
+              O fluxo de quatro bancos abaixo continua separado.
+            </p>
+          </div>
+          <label className="block space-y-2">
+            <span className="text-xs font-medium text-white/80">Arquivo SQLite do catálogo ou ZIP com um único SQLite de catálogo</span>
+            <input
+              type="file"
+              accept=".db,.sqlite,.sqlite3,.zip,application/x-sqlite3,application/zip"
+              disabled={catalogOnlyBusy || isUploading || artifactZipBusy}
+              onChange={(event) => {
+                const file = event.target.files?.[0] ?? null;
+                void handleCatalogOnlyFileSelected(file);
+                event.target.value = "";
+              }}
+              className="block w-full text-xs text-white/75 file:mr-3 file:rounded-lg file:border-0 file:bg-sky-600 file:px-3.5 file:py-2 file:text-xs file:font-semibold file:text-white hover:file:bg-sky-500 file:cursor-pointer disabled:opacity-50"
+            />
+          </label>
+          {catalogOnlyFile.status !== "empty" && (
+            <div className="rounded-lg border border-white/10 bg-black/25 p-3 space-y-1.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-white">{catalogOnlyFile.fileName}</span>
+                <span className={
+                  catalogOnlyFile.status === "valid" ? "text-emerald-400" :
+                  catalogOnlyFile.status === "invalid" ? "text-rose-400" :
+                  "text-sky-300"
+                }>
+                  {catalogOnlyFile.status === "validating" ? "Validando" :
+                   catalogOnlyFile.status === "valid" ? "SQLite válido" : "Arquivo inválido"}
+                </span>
+              </div>
+              <div className="text-white/50">{formatBytes(catalogOnlyFile.fileSizeBytes)}</div>
+              {catalogOnlyFile.snapshot && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                  <div className="rounded bg-white/[0.04] p-2">
+                    <div className="text-white/45">Animes</div>
+                    <div className="font-semibold text-white">{formatCount(catalogOnlyFile.snapshot.rowCounts.catalog_anime ?? 0)}</div>
+                  </div>
+                  <div className="rounded bg-white/[0.04] p-2">
+                    <div className="text-white/45">Aliases</div>
+                    <div className="font-semibold text-white">{formatCount(catalogOnlyFile.snapshot.rowCounts.anime_alias ?? 0)}</div>
+                  </div>
+                  <div className="rounded bg-white/[0.04] p-2">
+                    <div className="text-white/45">ID aliases</div>
+                    <div className="font-semibold text-white">{formatCount(catalogOnlyFile.snapshot.rowCounts.catalog_anime_id_alias ?? 0)}</div>
+                  </div>
+                  <div className="rounded bg-white/[0.04] p-2">
+                    <div className="text-white/45">SHA-256</div>
+                    <div className="font-mono text-[10px] text-white/75">{catalogOnlyFile.snapshot.sha256.slice(0, 12)}…</div>
+                  </div>
+                </div>
+              )}
+              {catalogOnlyFile.error && <p className="text-rose-300">{catalogOnlyFile.error}</p>}
+              {catalogOnlyFile.warnings.map((warning, index) => (
+                <p key={index} className="text-amber-200/80">{warning}</p>
+              ))}
+            </div>
+          )}
+          {catalogOnlyFile.snapshot && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleStartCatalogOnlyUpload()}
+                disabled={
+                  catalogOnlyBusy ||
+                  isUploading ||
+                  (catalogOnlyCheckpoint?.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() &&
+                    (catalogOnlyCheckpoint.state === "staged_verified" || catalogOnlyCheckpoint.state === "published"))
+                }
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-45 transition"
+              >
+                {catalogOnlyBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+                {catalogOnlyCheckpoint?.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() &&
+                  (catalogOnlyCheckpoint.state === "staging" || catalogOnlyCheckpoint.state === "paused_error")
+                  ? "Retomar envio do catálogo"
+                  : "Enviar somente para staging"}
+              </button>
+            </div>
+          )}
+          {catalogOnlyProgress && (
+            <div className="space-y-2 text-xs">
+              <div className="flex flex-wrap justify-between gap-2 text-white/75">
+                <span>{catalogOnlyProgress.message}</span>
+                <span className="font-mono">
+                  {formatCount(catalogOnlyProgress.uploadedRowsAllDbs)} / {formatCount(catalogOnlyProgress.totalRowsAllDbs)}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-sky-500 transition-all"
+                  style={{
+                    width: (catalogOnlyProgress.totalRowsAllDbs > 0
+                      ? Math.min(100, Math.round(catalogOnlyProgress.uploadedRowsAllDbs / catalogOnlyProgress.totalRowsAllDbs * 100))
+                      : catalogOnlyProgress.phase === "verified" ? 100 : 0) + "%",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+          {catalogOnlyCheckpoint?.state === "staged_verified" &&
+            catalogOnlyFile.snapshot &&
+            catalogOnlyCheckpoint.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() && (
+              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] p-3 space-y-3">
+                <p className="text-xs text-emerald-200">
+                  Staging aprovado. O conteúdo ainda não foi publicado no catálogo ativo.
+                </p>
+                <label className="flex items-start gap-2 text-xs text-white/80">
+                  <input
+                    type="checkbox"
+                    checked={catalogOnlyPublishConfirmed}
+                    disabled={catalogOnlyBusy || isUploading}
+                    onChange={(event) => setCatalogOnlyPublishConfirmed(event.target.checked)}
+                    className="mt-0.5 rounded border-white/25 bg-black/40"
+                  />
+                  <span>Confirmo publicar somente o catálogo no hikari-catalog-principal-2.</span>
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={catalogOnlyPublishConfirmText}
+                    disabled={catalogOnlyBusy || isUploading}
+                    onChange={(event) => setCatalogOnlyPublishConfirmText(event.target.value)}
+                    placeholder={CATALOG_ONLY_CONFIRMATION_TOKEN}
+                    className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/40 px-3 py-2 text-xs font-mono text-white placeholder:text-white/30"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePublishCatalogOnly()}
+                    disabled={
+                      catalogOnlyBusy ||
+                      isUploading ||
+                      !catalogOnlyPublishConfirmed ||
+                      catalogOnlyPublishConfirmText.trim() !== CATALOG_ONLY_CONFIRMATION_TOKEN
+                    }
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45 transition"
+                  >
+                    {catalogOnlyBusy ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5" />}
+                    Publicar apenas catálogo
+                  </button>
+                </div>
+              </div>
+            )}
+          {catalogOnlyCheckpoint?.state === "published" &&
+            catalogOnlyFile.snapshot &&
+            catalogOnlyCheckpoint.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() && (
+              <p className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] p-3 text-xs text-emerald-200">
+                Catálogo publicado e verificado no hikari-catalog-principal-2.
+              </p>
+            )}
+          {catalogOnlyFeedback && (
+            <p role="status" aria-live="polite" className="text-xs text-white/75">{catalogOnlyFeedback}</p>
           )}
         </section>
 

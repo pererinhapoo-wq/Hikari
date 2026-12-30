@@ -78,6 +78,8 @@ export interface TursoServerDependencies {
   clientFactory?: FourDbClientFactory;
   /** When true, skips Turso hostname validation (ONLY for local file: tests). */
   skipHostnameCheckForTests?: boolean;
+  /** Explicitly routes catalog-only Admin actions to hikari-catalog-principal-2. */
+  catalogPrincipal2Only?: boolean;
 }
 
 const DEFAULT_ENV_READ = (
@@ -148,6 +150,25 @@ function validateAndOpenSingleClient(
   db: FourDbLogicalName,
   deps: TursoServerDependencies,
 ): Client {
+  const factory = deps.clientFactory ?? defaultWebClientFactory;
+
+  // Catalog-only requests never resolve the legacy catalog or the other three
+  // production databases. Their only possible destination is catalog-principal-2.
+  if (deps.catalogPrincipal2Only) {
+    if (db !== "hikari-catalog-principal") {
+      throw new Error("O modo catálogo isolado só aceita hikari-catalog-principal.");
+    }
+    const url = DEFAULT_ENV_READ("TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL", deps.env);
+    const authToken = DEFAULT_ENV_READ("TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN", deps.env);
+    if (!url || !authToken) {
+      throw new Error("Credenciais do hikari-catalog-principal-2 ausentes no Worker.");
+    }
+    if (!deps.skipHostnameCheckForTests) {
+      assertTursoUrlMatchesDatabase(url, "hikari-catalog-principal-2");
+    }
+    return factory(db, { url, authToken });
+  }
+
   const { targets, missing } = resolveFourDbCredentials(deps.env);
   const slot = FOUR_DB_SLOT_BY_NAME[db];
   const creds = targets[db];
@@ -159,7 +180,6 @@ function validateAndOpenSingleClient(
   if (!deps.skipHostnameCheckForTests) {
     assertTursoUrlMatchesDatabase(creds.url, slot.db);
   }
-  const factory = deps.clientFactory ?? defaultWebClientFactory;
   return factory(db, creds);
 }
 
@@ -172,6 +192,29 @@ export function validateAllFourDbTargets(deps: TursoServerDependencies): {
   blockers: string[];
   validatedTargets: Partial<Record<FourDbLogicalName, TursoTargetCredentials>>;
 } {
+  if (deps.catalogPrincipal2Only) {
+    const url = DEFAULT_ENV_READ("TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL", deps.env);
+    const authToken = DEFAULT_ENV_READ("TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN", deps.env);
+    const blockers: string[] = [];
+    if (!url || !authToken) {
+      blockers.push("hikari-catalog-principal-2: credenciais não configuradas.");
+      return { ok: false, blockers, validatedTargets: {} };
+    }
+    try {
+      if (!deps.skipHostnameCheckForTests) {
+        assertTursoUrlMatchesDatabase(url, "hikari-catalog-principal-2");
+      }
+      return {
+        ok: true,
+        blockers,
+        validatedTargets: { "hikari-catalog-principal": { url, authToken } },
+      };
+    } catch (err) {
+      blockers.push("hikari-catalog-principal-2: " + (err instanceof Error ? err.message : "URL inválida."));
+      return { ok: false, blockers, validatedTargets: {} };
+    }
+  }
+
   const { targets, missing } = resolveFourDbCredentials(deps.env);
   const blockers: string[] = [];
   const seenUrls = new Map<string, FourDbLogicalName>();
@@ -1110,7 +1153,10 @@ export async function runFourDbGenerationStatus(
   const factory = deps.clientFactory ?? defaultWebClientFactory;
   const databases: GenerationDbStatus[] = [];
 
-  for (const slot of FOUR_DB_SLOTS) {
+  const statusSlots = deps.catalogPrincipal2Only
+    ? [FOUR_DB_SLOT_BY_NAME["hikari-catalog-principal"]]
+    : FOUR_DB_SLOTS;
+  for (const slot of statusSlots) {
     const creds = targetValidation.validatedTargets[slot.db];
     if (!creds) {
       databases.push({
@@ -1878,9 +1924,11 @@ export async function runFourDbPublishGeneration(
   deps: TursoServerDependencies = {},
 ): Promise<PublishGenerationResponse> {
   const genSuffix = await deriveGenerationSuffix(request.runId);
-  const publishDbs: readonly FourDbLogicalName[] = request.publishOnlyRemaining
-    ? ["hikari-entities", "hikari-episodes", "hikari-public-read"]
-    : PUBLISH_ORDER;
+  const publishDbs: readonly FourDbLogicalName[] = deps.catalogPrincipal2Only
+    ? ["hikari-catalog-principal"]
+    : request.publishOnlyRemaining
+      ? ["hikari-entities", "hikari-episodes", "hikari-public-read"]
+      : PUBLISH_ORDER;
   // Reuse the durable per-database verification receipts. The scoped mode
   // must not fall back to the four-database verifier because that would read
   // hikari-catalog-principal after its read quota has been exhausted.
@@ -1888,9 +1936,9 @@ export async function runFourDbPublishGeneration(
     request,
     deps,
     publishDbs,
-    request.publishOnlyRemaining === true,
+    request.publishOnlyRemaining === true && !deps.catalogPrincipal2Only,
   );
-  const stagingCheck = request.publishOnlyRemaining
+  const stagingCheck = request.publishOnlyRemaining || deps.catalogPrincipal2Only
     ? verifiedReceipt
     : verifiedReceipt.ok
       ? { ok: true, blockers: [] as string[] }
@@ -2165,7 +2213,10 @@ export async function runFourDbRollbackGeneration(
   const results: RollbackDbResult[] = [];
   const blockers: string[] = [];
 
-  for (const db of ROLLBACK_ORDER) {
+  const rollbackDbs: readonly FourDbLogicalName[] = deps.catalogPrincipal2Only
+    ? ["hikari-catalog-principal"]
+    : ROLLBACK_ORDER;
+  for (const db of rollbackDbs) {
     const rbRes = await restoreSingleDbFromBackup(db, genSuffix, request.runId, deps);
     results.push(rbRes);
     if (!rbRes.ok) {
@@ -2200,7 +2251,10 @@ export async function runFourDbCleanupGeneration(
   };
   const errors: string[] = [...targetValidation.blockers];
 
-  for (const slot of FOUR_DB_SLOTS) {
+  const cleanupSlots = deps.catalogPrincipal2Only
+    ? [FOUR_DB_SLOT_BY_NAME["hikari-catalog-principal"]]
+    : FOUR_DB_SLOTS;
+  for (const slot of cleanupSlots) {
     const creds = targetValidation.validatedTargets[slot.db];
     if (!creds) continue;
     let client: Client | null = null;
@@ -2248,6 +2302,296 @@ export async function runFourDbCleanupGeneration(
  *     runs FTS5 integrity-check, checks count == catalog_anime, and verifies all
  *     search triggers are intact.
  */
+/**
+ * Read-only schema gate for the isolated hikari-catalog-principal-2 target.
+ * It deliberately opens exactly one endpoint and never reads legacy DB secrets.
+ */
+export async function runCatalogPrincipal2SchemaCheck(
+  snapshot: import("./turso-four-db-upload").LocalDbSnapshot,
+  deps: TursoServerDependencies = {},
+): Promise<SchemaCheckResponse> {
+  const checkedAt = new Date().toISOString();
+  const sourceFingerprintSha256 = snapshot.sha256.toLowerCase();
+  const db = "hikari-catalog-principal" as const;
+  const blockers: string[] = [];
+  let client: Client | null = null;
+  try {
+    if (snapshot.db !== db) throw new Error("O SQLite selecionado não é um snapshot de catálogo.");
+    client = validateAndOpenSingleClient(db, { ...deps, catalogPrincipal2Only: true });
+    const remoteObjects = await readRemoteSchemaObjects(client);
+    const diff = compareSchemaObjects(db, snapshot.schemaObjects, remoteObjects);
+    const remoteTables = new Set(remoteObjects.filter((item) => item.type === "table").map((item) => item.name));
+    for (const requiredTable of FOUR_DB_SLOT_BY_NAME[db].requiredTables) {
+      if (!remoteTables.has(requiredTable) && !diff.missing.includes("table " + requiredTable)) {
+        diff.missing.push("table " + requiredTable);
+        diff.compatible = false;
+      }
+    }
+    if (!diff.compatible) {
+      blockers.push("hikari-catalog-principal-2: schema incompatível com o SQLite (" +
+        [...diff.missing.map((x) => "ausente: " + x), ...diff.unexpected.map((x) => "inesperado: " + x), ...diff.changed.map((x) => "divergente: " + x)].join("; ") + ").");
+    }
+    return { ok: blockers.length === 0, checkedAt, sourceFingerprintSha256, results: [diff], blockers };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Falha ao validar o novo banco de catálogo.";
+    return {
+      ok: false,
+      checkedAt,
+      sourceFingerprintSha256,
+      results: [{
+        db,
+        compatible: false,
+        missing: [],
+        unexpected: [],
+        changed: [],
+        controlTablesPreserved: [],
+        remoteTriggerCount: 0,
+        remoteIndexCount: 0,
+        error: message,
+      }],
+      blockers: [message],
+    };
+  } finally {
+    safeClose(client);
+  }
+}
+
+/**
+ * Creates catalog staging tables on catalog-principal-2 only. Live catalog rows
+ * remain unchanged; the fingerprint is bound to the one selected SQLite file.
+ */
+export async function runCatalogPrincipal2PrepareGeneration(
+  request: {
+    runId: string;
+    sourceFingerprintSha256: string;
+    snapshot: import("./turso-four-db-upload").LocalDbSnapshot;
+  },
+  deps: TursoServerDependencies = {},
+): Promise<PrepareGenerationResponse> {
+  const db = "hikari-catalog-principal" as const;
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const fingerprint = request.snapshot.sha256.toLowerCase();
+  const blockers: string[] = [];
+  const results: PrepareGenerationDbResult[] = [];
+  if (request.snapshot.db !== db || request.sourceFingerprintSha256.toLowerCase() !== fingerprint) {
+    return {
+      ok: false,
+      runId: request.runId,
+      genSuffix,
+      sourceFingerprintSha256: fingerprint,
+      liveDataTouched: false,
+      results: [],
+      blockers: ["Snapshot ou fingerprint do catálogo não confere."],
+    };
+  }
+
+  let client: Client | null = null;
+  try {
+    client = validateAndOpenSingleClient(db, { ...deps, catalogPrincipal2Only: true });
+    const slot = FOUR_DB_SLOT_BY_NAME[db];
+    const remoteObjects = await readRemoteSchemaObjects(client);
+    const diff = compareSchemaObjects(db, request.snapshot.schemaObjects, remoteObjects);
+    const remoteTables = new Set(remoteObjects.filter((item) => item.type === "table").map((item) => item.name));
+    const missingRequired = slot.requiredTables.filter((table) => !remoteTables.has(table));
+    if (!diff.compatible || missingRequired.length > 0) {
+      throw new Error("Schema do hikari-catalog-principal-2 diverge do SQLite. " +
+        [...diff.missing, ...diff.unexpected, ...diff.changed, ...missingRequired].join("; "));
+    }
+
+    await ensureControlTables(client);
+    const existingRun = await client.execute({
+      sql: 'SELECT "source_fingerprint", "state" FROM "_hikari_import_runs" WHERE "run_id" = ?',
+      args: [request.runId],
+    });
+    let resumed = false;
+    let state: ImportRunState = "staging";
+    if (existingRun.rows.length > 0) {
+      const storedFingerprint = String(existingRun.rows[0]?.source_fingerprint ?? "");
+      if (storedFingerprint.toLowerCase() !== fingerprint) {
+        throw new Error("runId já existe em catalog-principal-2 com outro fingerprint.");
+      }
+      resumed = true;
+      state = String(existingRun.rows[0]?.state ?? "staging") as ImportRunState;
+    }
+
+    const tableSqlByName = new Map(remoteObjects.filter((item) => item.type === "table").map((item) => [item.name, item.sql]));
+    const stagingTables: string[] = [];
+    for (const table of slot.insertOrder) {
+      const liveSql = tableSqlByName.get(table);
+      if (!liveSql) throw new Error("Tabela obrigatória ausente no destino: " + table);
+      await client.execute(buildStagingTableSql(liveSql, table, genSuffix, slot.insertOrder));
+      stagingTables.push(stagingTableName(genSuffix, table));
+    }
+
+    if (!resumed) {
+      const now = new Date().toISOString();
+      await client.execute({
+        sql: 'INSERT INTO "_hikari_import_runs" ("run_id", "db_name", "gen_suffix", "source_fingerprint", "file_sha256", "state", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, \'staging\', ?, ?)',
+        args: [request.runId, db, genSuffix, fingerprint, fingerprint, now, now],
+      });
+    }
+    const batchCount = await client.execute({
+      sql: 'SELECT COUNT(*) AS cnt FROM "_hikari_import_batches" WHERE "run_id" = ?',
+      args: [request.runId],
+    });
+    results.push({
+      db,
+      ok: true,
+      resumed,
+      state,
+      genSuffix,
+      stagingTables,
+      committedBatchCount: Number(batchCount.rows[0]?.cnt ?? 0),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Falha ao preparar staging do catálogo.";
+    blockers.push(message);
+    results.push({
+      db,
+      ok: false,
+      resumed: false,
+      state: "failed",
+      genSuffix,
+      stagingTables: [],
+      committedBatchCount: 0,
+      error: message,
+    });
+  } finally {
+    safeClose(client);
+  }
+
+  return {
+    ok: blockers.length === 0,
+    runId: request.runId,
+    genSuffix,
+    sourceFingerprintSha256: fingerprint,
+    liveDataTouched: false,
+    results,
+    blockers,
+  };
+}
+
+/** Catalog-only staging verification. No entities, episodes or public-read connection is opened. */
+export async function runCatalogPrincipal2VerifyStaging(
+  request: {
+    runId: string;
+    sourceFingerprintSha256: string;
+    expectedCounts: Record<string, number>;
+  },
+  deps: TursoServerDependencies = {},
+): Promise<VerifyStagingResponse> {
+  const db = "hikari-catalog-principal" as const;
+  const checkedAt = new Date().toISOString();
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const slot = FOUR_DB_SLOT_BY_NAME[db];
+  const countsByDb = {
+    "hikari-catalog-principal": {} as Record<string, { expected: number; actual: number; match: boolean }>,
+    "hikari-entities": {},
+    "hikari-episodes": {},
+    "hikari-public-read": {},
+  } as VerifyStagingResponse["countsByDb"];
+  const crossDbIntegrity: CrossDbIntegritySummary = {
+    ok: true,
+    orphanAnimeAliasIds: 0,
+    orphanIdAliasCurrentIds: 0,
+    orphanEntityAnimeIds: 0,
+    orphanAnimeCharacterIds: 0,
+    orphanVoiceActorRefs: 0,
+    orphanAnimeStudioIds: 0,
+    orphanAnimeCompanyIds: 0,
+    orphanAnimeStaffPersonIds: 0,
+    orphanSeasonAnimeIds: 0,
+    orphanEpisodeAnimeIds: 0,
+    orphanEpisodeSeasonKeys: 0,
+    orphanLiveEpisodeSources: 0,
+    orphanPublicAnimeIds: 0,
+    orphanPublicEpisodeIds: 0,
+    orphanPublicAliasIds: 0,
+    issues: [],
+  };
+  const blockers: string[] = [];
+  let client: Client | null = null;
+  try {
+    client = validateAndOpenSingleClient(db, { ...deps, catalogPrincipal2Only: true });
+    const run = await client.execute({
+      sql: 'SELECT "state", "source_fingerprint" FROM "_hikari_import_runs" WHERE "run_id" = ?',
+      args: [request.runId],
+    });
+    const runRow = run.rows[0];
+    if (!runRow) throw new Error("Geração de catálogo não encontrada em catalog-principal-2.");
+    if (String(runRow.source_fingerprint ?? "").toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
+      throw new Error("Fingerprint remoto diverge do SQLite selecionado.");
+    }
+    if (!["staging", "staged_verified"].includes(String(runRow.state ?? ""))) {
+      throw new Error("Geração não está em estado de staging.");
+    }
+
+    const st = (table: string) => quoteIdent(stagingTableName(genSuffix, table));
+    const branches = slot.insertOrder.map((table) =>
+      "SELECT 'count' AS kind, '" + table + "' AS item, CAST(COUNT(*) AS TEXT) AS value FROM " + st(table),
+    );
+    branches.push(
+      "SELECT 'orphan-alias' AS kind, '' AS item, CAST(COUNT(*) AS TEXT) AS value FROM " +
+      st("anime_alias") + " aa LEFT JOIN " + st("catalog_anime") +
+      ' a ON a."id" = aa."anime_id" WHERE a."id" IS NULL',
+      "SELECT 'orphan-id-alias' AS kind, '' AS item, CAST(COUNT(*) AS TEXT) AS value FROM " +
+      st("catalog_anime_id_alias") + " ia LEFT JOIN " + st("catalog_anime") +
+      ' a ON a."id" = ia."current_id" WHERE a."id" IS NULL',
+    );
+    const audit = await client.execute({ sql: branches.join(" UNION ALL ") });
+    let orphanAlias = 0;
+    let orphanIdAlias = 0;
+    const actualCounts: Record<string, number> = {};
+    for (const row of audit.rows) {
+      const kind = String(row.kind ?? "");
+      const key = String(row.item ?? "");
+      const value = Number(row.value ?? 0);
+      if (kind === "count") actualCounts[key] = value;
+      if (kind === "orphan-alias") orphanAlias = value;
+      if (kind === "orphan-id-alias") orphanIdAlias = value;
+    }
+
+    for (const table of slot.insertOrder) {
+      const expected = request.expectedCounts[table] ?? 0;
+      const actual = actualCounts[table] ?? -1;
+      const match = actual === expected;
+      countsByDb[db][table] = { expected, actual, match };
+      if (!match) blockers.push(db + "." + table + ": staging=" + actual + ", esperado=" + expected + ".");
+    }
+    crossDbIntegrity.orphanAnimeAliasIds = orphanAlias;
+    crossDbIntegrity.orphanIdAliasCurrentIds = orphanIdAlias;
+    if (orphanAlias || orphanIdAlias) {
+      crossDbIntegrity.ok = false;
+      blockers.push("Staging do catálogo contém referências órfãs (aliases=" + orphanAlias + ", ID aliases=" + orphanIdAlias + ").");
+    }
+
+    const objects = await readRemoteSchemaObjects(client);
+    const presentTriggers = new Set(objects.filter((item) => item.type === "trigger").map((item) => item.name));
+    const missingTriggers = CATALOG_SEARCH_TRIGGER_NAMES.filter((name) => !presentTriggers.has(name));
+    if (missingTriggers.length) blockers.push("Triggers FTS5 ausentes em catalog-principal-2: " + missingTriggers.join(", ") + ".");
+
+    if (blockers.length === 0) {
+      await client.execute({
+        sql: 'UPDATE "_hikari_import_runs" SET "state" = \'staged_verified\', "staged_counts_json" = ?, "updated_at" = ? WHERE "run_id" = ?',
+        args: [JSON.stringify(actualCounts), checkedAt, request.runId],
+      });
+    }
+  } catch (err) {
+    blockers.push(err instanceof Error ? err.message : "Falha ao verificar staging do catálogo.");
+  } finally {
+    safeClose(client);
+  }
+
+  return {
+    ok: blockers.length === 0,
+    runId: request.runId,
+    checkedAt,
+    countsByDb,
+    crossDbIntegrity,
+    blockers,
+  };
+}
+
 export async function runCatalogFts5Rebuild(
   request: Fts5RebuildRequest,
   deps: TursoServerDependencies = {},
@@ -2349,7 +2693,10 @@ export async function runFourDbVerification(
   const results: VerifyDbResult[] = [];
   const factory = deps.clientFactory ?? defaultWebClientFactory;
 
-  for (const slot of FOUR_DB_SLOTS) {
+  const verificationSlots = deps.catalogPrincipal2Only
+    ? [FOUR_DB_SLOT_BY_NAME["hikari-catalog-principal"]]
+    : FOUR_DB_SLOTS;
+  for (const slot of verificationSlots) {
     const creds = targetValidation.validatedTargets[slot.db];
     if (!creds) {
       results.push({

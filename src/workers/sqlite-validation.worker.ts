@@ -23,6 +23,7 @@ export type WorkerInboundMessage =
       type: "VALIDATE_AND_LOAD";
       requestId: string;
       db: FourDbLogicalName;
+      catalogOnly?: boolean;
       fileName: string;
       fileSizeBytes: number;
       buffer: ArrayBuffer;
@@ -163,7 +164,11 @@ async function handleValidateAndLoad(
   const slot = FOUR_DB_SLOT_BY_NAME[msg.db];
   const warnings: string[] = [];
 
-  if (!isAcceptedFileNameForDb(msg.db, msg.fileName)) {
+  if (msg.catalogOnly) {
+    if (msg.db !== "hikari-catalog-principal") {
+      throw new Error("O modo catálogo isolado só aceita arquivo do catálogo.");
+    }
+  } else if (!isAcceptedFileNameForDb(msg.db, msg.fileName)) {
     throw new Error(
       `Arquivo incorreto para ${msg.db}: enviado "${msg.fileName}", esperado ${slot.acceptedFileNames.map((n) => `"${n}"`).join(" ou ")}.`,
     );
@@ -301,7 +306,14 @@ async function handleValidateAndLoad(
           `Triggers FTS5 ausentes em ${msg.fileName}: ${missingTriggers.join(", ")}.`,
         );
       }
-      if (msg.fts5ManifestVerified === true) {
+      if (msg.catalogOnly) {
+        // The isolated raw-SQLite flow has no ZIP manifest. sql.js may not
+        // include FTS5, so defer index validation/rebuild to the Turso publish
+        // transaction, which recreates the index and runs integrity-check.
+        fts5IntegrityCheck = "not_applicable";
+        fts5RowCount = rowCounts.catalog_anime ?? 0;
+        warnings.push("FTS5 será reconstruído e conferido no hikari-catalog-principal-2 após o staging.");
+      } else if (msg.fts5ManifestVerified === true) {
         // sql.js is built without FTS5. The ZIP extractor only sets this flag
         // after the manifest's FTS5 result and the catalog file hash are verified.
         fts5IntegrityCheck = "ok";
