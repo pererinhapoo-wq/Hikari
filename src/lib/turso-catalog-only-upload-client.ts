@@ -2,6 +2,7 @@ import {
   CATALOG_ONLY_CONFIRMATION_TOKEN,
   FOUR_DB_SLOT_BY_NAME,
   computeBatchPayloadSha256,
+  classifyBatchError,
   type BatchUploadResponse,
   type GenerationStatusResponse,
   type LocalDbSnapshot,
@@ -21,6 +22,24 @@ import type {
 const CATALOG_DB = "hikari-catalog-principal" as const;
 const CATALOG_CHECKPOINT_KEY = "hikari.catalog-principal-2.upload.checkpoint.v1";
 const CATALOG_ACTION_URL = "/api/admin/turso-import/catalog-only";
+const MAX_TRANSIENT_RETRIES = 3;
+const RETRY_BASE_DELAY_MS = 1200;
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(new DOMException("Operação cancelada pelo administrador.", "AbortError"));
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export interface CatalogOnlyCheckpoint {
   version: 1;
@@ -374,27 +393,51 @@ export async function runCatalogOnlyUploadWorkflow(
             { action: "batch", batch: batchPayload },
             getAuthToken,
             signal,
-            90_000,
+            60_000,
           );
-          if (upload.data?.ok) {
+
+          if (upload.status >= 200 && upload.status < 300 && upload.data?.ok) {
             committed = true;
-          } else {
-            emit("reconciling", table, batchIndex, `Conferindo recibo remoto do lote #${batchIndex + 1} antes de qualquer reenvio...`);
-            const reconcile = await postCatalogAction<ReconcileBatchResponse>(
-              { action: "reconcile", batch: batchPayload },
-              getAuthToken,
-              signal,
-            );
-            if (reconcile.data?.status === "committed") {
-              committed = true;
-            } else if (reconcile.data?.status === "not_committed" && attempt < 3) {
-              attempt += 1;
-              await new Promise((resolve) => setTimeout(resolve, 1200 * attempt));
-            } else {
-              const reason = reconcile.data?.reason ?? upload.error ?? reconcile.error ?? "Estado do lote desconhecido.";
-              throw new Error(`Lote ${table} #${batchIndex + 1} pausado com segurança: ${reason}`);
-            }
+            break;
           }
+
+          const errorMessage = upload.data?.error ?? upload.error ?? `Falha HTTP ${upload.status || "desconhecida"} no lote.`;
+          const classification = upload.data?.classification ?? classifyBatchError(errorMessage, upload.status);
+
+          if (classification === "transient") {
+            if (attempt >= MAX_TRANSIENT_RETRIES) {
+              throw new Error(`Lote ${table} #${batchIndex + 1} pausado após ${MAX_TRANSIENT_RETRIES} tentativas temporárias: ${errorMessage}`);
+            }
+            attempt += 1;
+            emit("staging-upload", table, batchIndex, `Falha temporária no lote #${batchIndex + 1}; tentativa ${attempt}/${MAX_TRANSIENT_RETRIES}...`);
+            await sleep(RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1), signal);
+            continue;
+          }
+
+          if (classification === "permanent") {
+            throw new Error(`Lote ${table} #${batchIndex + 1} interrompido: ${errorMessage}`);
+          }
+
+          emit("reconciling", table, batchIndex, `Resultado incerto no lote #${batchIndex + 1}; conferindo recibo antes de reenviar...`);
+          const reconcile = await postCatalogAction<ReconcileBatchResponse>(
+            { action: "reconcile", batch: batchPayload },
+            getAuthToken,
+            signal,
+          );
+
+          if (reconcile.data?.status === "committed") {
+            committed = true;
+            break;
+          }
+
+          if (reconcile.data?.status === "not_committed" && attempt < MAX_TRANSIENT_RETRIES) {
+            attempt += 1;
+            await sleep(RETRY_BASE_DELAY_MS * attempt, signal);
+            continue;
+          }
+
+          const reason = reconcile.data?.reason ?? reconcile.error ?? errorMessage ?? "Estado do lote desconhecido.";
+          throw new Error(`Lote ${table} #${batchIndex + 1} pausado com segurança: ${reason}`);
         }
 
         checkpoint.lastConfirmedBatchByTable[table] = batchIndex;
