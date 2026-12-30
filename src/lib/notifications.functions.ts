@@ -503,6 +503,8 @@ export async function executeGetNotifications(
   const limit = Math.min(50, Math.max(1, Number(params?.limit ?? 20)));
   const offset = Math.max(0, Number(params?.offset ?? 0));
   const filter = params?.filter === "unread" ? "unread" : "all";
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const blockedIds = await getBlockedUserIds(socialSql, userId);
 
   // 1. Busca metadados leves das notificações no CORE (sem tocar em "comment" ou "comment_like")
   const [candidateRows, unreadCandidateRows] = await Promise.all([
@@ -511,48 +513,40 @@ export async function executeGetNotifications(
       type: string;
       read: boolean;
       commentId: string | null;
+      actorId: string | null;
     }>`
-      select n."id", n."type", n."read", n."commentId"
+      select n."id", n."type", n."read", n."commentId", n."actorId"
       from "notification" n
       where n."userId" = ${userId}
         and (${filter} = 'all' or n."read" = false)
-        and (
-          n."actorId" is null
-          or not exists (
-            select 1 from "user_block" ub
-            where (ub."blockerId" = ${userId} and ub."blockedId" = n."actorId")
-               or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
-          )
-        )
       order by n."createdAt" desc, n."id" desc
     `,
     filter === "unread"
       ? Promise.resolve<
-          Array<{ id: string; type: string; read: boolean; commentId: string | null }>
+          Array<{ id: string; type: string; read: boolean; commentId: string | null; actorId: string | null }>
         >([])
       : sql<{
           id: string;
           type: string;
           read: boolean;
           commentId: string | null;
+          actorId: string | null;
         }>`
-          select n."id", n."type", n."read", n."commentId"
+          select n."id", n."type", n."read", n."commentId", n."actorId"
           from "notification" n
           where n."userId" = ${userId}
             and n."read" = false
-            and (
-              n."actorId" is null
-              or not exists (
-                select 1 from "user_block" ub
-                where (ub."blockerId" = ${userId} and ub."blockedId" = n."actorId")
-                   or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
-              )
-            )
           order by n."createdAt" desc, n."id" desc
         `,
   ]);
 
-  const allCheckedPool = filter === "unread" ? candidateRows : [...candidateRows, ...unreadCandidateRows];
+  const isUnblockedNotificationActor = (row: { actorId: string | null }) =>
+    !row.actorId || !blockedIds.has(row.actorId);
+  const visibleCandidateRows = candidateRows.filter(isUnblockedNotificationActor);
+  const visibleUnreadCandidateRows = unreadCandidateRows.filter(isUnblockedNotificationActor);
+  const allCheckedPool = filter === "unread"
+    ? visibleCandidateRows
+    : [...visibleCandidateRows, ...visibleUnreadCandidateRows];
   const allReferencedCommentIds = Array.from(
     new Set(
       allCheckedPool
@@ -618,11 +612,11 @@ export async function executeGetNotifications(
     return true;
   };
 
-  const validCandidates = candidateRows.filter(isNotificationCandidateValid);
+  const validCandidates = visibleCandidateRows.filter(isNotificationCandidateValid);
   const validUnreadCandidates =
     filter === "unread"
       ? validCandidates
-      : unreadCandidateRows.filter(isNotificationCandidateValid);
+      : visibleUnreadCandidateRows.filter(isNotificationCandidateValid);
 
   const totalCount = validCandidates.length;
   const unreadCount = validUnreadCandidates.length;
@@ -858,11 +852,9 @@ export async function executeGetNotifications(
   let followingActorIdSet = new Set<string>();
   let pendingFollowRequestActorIdSet = new Set<string>();
   if (actorIds.length > 0) {
-    const blockedSet = await getBlockedUserIds(sql, userId);
-    const unblockedActorIds = actorIds.filter((id) => !blockedSet.has(id));
+    const unblockedActorIds = actorIds.filter((id) => !blockedIds.has(id));
     if (unblockedActorIds.length > 0) {
       try {
-        const socialSql = socialSqlOverride ?? (await getSocialSql());
         const [followSet, reqSet] = await Promise.all([
           socialFilterFollowingSet(socialSql, userId, unblockedActorIds),
           socialFilterPendingRequestsSet(socialSql, userId, unblockedActorIds),
@@ -1033,27 +1025,26 @@ export async function executeGetUnreadNotificationCount(
   sql: Sql,
   userId: string,
   commentsSqlOverride?: Sql,
+  socialSqlOverride?: Sql,
 ): Promise<{ unreadCount: number }> {
   await reconcileUserBanOnNotificationRead(sql, userId);
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const blockedIds = await getBlockedUserIds(socialSql, userId);
 
-  const unreadCandidates = await sql<{
+  const rawUnreadCandidates = await sql<{
     id: string;
     type: string;
     commentId: string | null;
+    actorId: string | null;
   }>`
-    select n."id", n."type", n."commentId"
+    select n."id", n."type", n."commentId", n."actorId"
     from "notification" n
     where n."userId" = ${userId}
       and n."read" = false
-      and (
-        n."actorId" is null
-        or not exists (
-          select 1 from "user_block" ub
-          where (ub."blockerId" = ${userId} and ub."blockedId" = n."actorId")
-             or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
-        )
-      )
   `;
+  const unreadCandidates = rawUnreadCandidates.filter(
+    (row) => !row.actorId || !blockedIds.has(row.actorId),
+  );
 
   if (unreadCandidates.length === 0) {
     return { unreadCount: 0 };
