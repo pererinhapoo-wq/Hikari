@@ -42,6 +42,7 @@ import {
   type TursoUploadCheckpoint,
   type VerifyResponse,
   type VerifyStagingResponse,
+  type GenerationStatusResponse,
 } from "@/lib/turso-four-db-upload";
 import {
   clearUploadCheckpoint,
@@ -68,6 +69,7 @@ import {
   saveCatalogOnlyCheckpoint,
   runCatalogOnlyUploadWorkflow,
   requestCatalogOnlyPublish,
+  requestCatalogOnlyStatus,
   requestCatalogOnlyVerify,
   type CatalogOnlyCheckpoint,
 } from "@/lib/turso-catalog-only-upload-client";
@@ -161,6 +163,8 @@ function AdminTursoImportPage() {
   const [catalogOnlySchemaCheck, setCatalogOnlySchemaCheck] = useState<SchemaCheckResponse | null>(null);
   const [catalogOnlyPublishConfirmed, setCatalogOnlyPublishConfirmed] = useState(false);
   const [catalogOnlyPublishConfirmText, setCatalogOnlyPublishConfirmText] = useState("");
+  const [catalogOnlyStatusLoading, setCatalogOnlyStatusLoading] = useState(false);
+  const [catalogOnlyRemoteStatus, setCatalogOnlyRemoteStatus] = useState<GenerationStatusResponse | null>(null);
 
   const [artifactZipBusy, setArtifactZipBusy] = useState(false);
   const [artifactStatusMessage, setArtifactStatusMessage] = useState<string | null>(null);
@@ -1103,6 +1107,44 @@ function AdminTursoImportPage() {
     appendLog,
   ]);
 
+  const handleCheckCatalogOnlyStatus = useCallback(async () => {
+    const checkpoint = catalogOnlyCheckpoint;
+    if (!checkpoint || catalogOnlyStatusLoading || catalogOnlyBusy || isUploading) return;
+    setCatalogOnlyStatusLoading(true);
+    setCatalogOnlyFeedback("Consultando somente os recibos remotos de hikari-catalog-principal-2. Nenhuma gravação será feita...");
+    try {
+      const remote = await requestCatalogOnlyStatus(checkpoint.runId, getBearerToken);
+      setCatalogOnlyRemoteStatus(remote);
+      const catalog = remote.databases.find((item) => item.db === "hikari-catalog-principal");
+      if (!catalog) throw new Error("A consulta não retornou o banco hikari-catalog-principal-2.");
+      if (catalog.error) throw new Error(catalog.error);
+      if (!catalog.exists) {
+        setCatalogOnlyFeedback("A geração desta tentativa não foi encontrada no banco remoto. Nenhum envio foi iniciado.");
+        return;
+      }
+      if (catalog.state === "published") {
+        const publishedCheckpoint: CatalogOnlyCheckpoint = {
+          ...checkpoint,
+          state: "published",
+          lastError: null,
+          updatedAt: new Date().toISOString(),
+        };
+        saveCatalogOnlyCheckpoint(publishedCheckpoint);
+        setCatalogOnlyCheckpoint(publishedCheckpoint);
+        setCatalogOnlyFeedback("O banco remoto confirma: catálogo publicado. A consulta foi somente leitura.");
+      } else {
+        setCatalogOnlyFeedback("Estado remoto: " + String(catalog.state ?? "desconhecido") + ". Os recibos foram consultados sem reenviar lotes ou publicar novamente.");
+      }
+      appendLog("Consulta somente leitura concluída para hikari-catalog-principal-2: " + String(catalog.state ?? "sem estado") + ".");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Falha ao consultar o estado remoto do catálogo.";
+      setCatalogOnlyFeedback("Consulta de status não concluída: " + message);
+      appendLog("Consulta remota do catálogo: " + message);
+    } finally {
+      setCatalogOnlyStatusLoading(false);
+    }
+  }, [catalogOnlyCheckpoint, catalogOnlyStatusLoading, catalogOnlyBusy, isUploading, appendLog]);
+
   const handlePublishCatalogOnly = useCallback(async () => {
     const snapshot = catalogOnlyFile.snapshot;
     const checkpoint = catalogOnlyCheckpoint;
@@ -1520,6 +1562,27 @@ function AdminTursoImportPage() {
           {catalogOnlyCheckpoint?.state === "staged_verified" && catalogOnlyFile.snapshot && (
             <div className="space-y-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] p-3">
               <p className="text-xs text-amber-100">Staging validado. A produção ainda não foi alterada. A publicação afeta somente hikari-catalog-principal-2.</p>
+              <div className="flex flex-col gap-2 rounded-lg border border-sky-400/20 bg-sky-400/[0.05] p-3">
+                <p className="text-xs text-sky-100">Após um erro 524, consulte primeiro o estado remoto. Esta consulta lê apenas a geração e os recibos do catálogo 2; não envia lotes nem altera tabelas.</p>
+                <button type="button" onClick={() => void handleCheckCatalogOnlyStatus()} disabled={catalogOnlyStatusLoading || catalogOnlyBusy || isUploading} className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-300/30 bg-sky-400/10 px-4 py-2 text-xs font-semibold text-sky-100 disabled:opacity-40">
+                  {catalogOnlyStatusLoading ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+                  Consultar publicação (somente leitura)
+                </button>
+                {catalogOnlyRemoteStatus && (
+                  <div className="space-y-1 text-[11px] text-white/75">
+                    <p>Geração: <code>{catalogOnlyRemoteStatus.runId}</code></p>
+                    {catalogOnlyRemoteStatus.databases.filter((item) => item.db === "hikari-catalog-principal").map((item) => (
+                      <div key={item.db}>
+                        <p>Destino: hikari-catalog-principal-2 • Encontrada: {item.exists ? "sim" : "não"} • Estado: {item.state ?? "indisponível"}</p>
+                        {Object.entries(item.committedBatchesByTable).map(([table, receipt]) => (
+                          <p key={table}>{table}: {formatCount(receipt.confirmedRows)} linhas confirmadas em {formatCount(receipt.batchCount)} lotes</p>
+                        ))}
+                        {item.error && <p className="text-rose-200">{item.error}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               <label className="flex items-start gap-2 text-xs text-white/80">
                 <input type="checkbox" checked={catalogOnlyPublishConfirmed} disabled={catalogOnlyBusy || isUploading} onChange={(event) => setCatalogOnlyPublishConfirmed(event.target.checked)} className="mt-0.5" />
                 Confirmo publicar somente o catálogo principal 2.
