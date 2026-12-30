@@ -24,6 +24,10 @@ on:
       - "src/lib/kitsu-catalog-primary-import.test.ts"
       - "src/lib/turso-catalog-config.ts"
       - "src/lib/turso-catalog-primary.test.ts"
+      - "src/lib/turso-four-db-upload.server.ts"
+      - "src/lib/turso-four-db-upload-client.ts"
+      - "src/lib/turso-four-db-upload.ts"
+      - "src/lib/turso-four-db-upload.test.ts"
       - "src/lib/turso-schema.server.ts"
       - "scripts/provision-turso-catalog-primary-fts5.ts"
       - "scripts/check-turso-split.ts"
@@ -89,6 +93,9 @@ jobs:
 
       - name: Run offline four-database importer tests (local SQLite only)
         run: npm run test:kitsu:offline
+
+      - name: Test Turso four-database staging verification (local SQLite only)
+        run: npx tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/turso-four-db-upload.test.ts
 
       - name: Typecheck Kitsu episode export and resume scripts
         run: npm run typecheck:kitsu:episodes
