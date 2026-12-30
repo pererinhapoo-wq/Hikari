@@ -3859,8 +3859,13 @@ export const blockTargetSchema = z.object({
  * Ativa o bloqueio no SOCIAL antes de limpar follows e solicitações.
  * SOCIAL é a fonte autoritativa do estado e da geração.
  */
+/**
+ * Ativa o bloqueio no SOCIAL antes de limpar follows e solicitações.
+ * CORE é mantido temporariamente apenas para validar a identidade do alvo e
+ * para a ponte de notificações legadas; a fonte de verdade do bloqueio é SOCIAL.
+ */
 export async function executeBlockUser(
-  _sql: Sql,
+  coreSql: Sql,
   blockerId: string,
   targetId: string,
   socialSqlOverride?: Sql,
@@ -3874,8 +3879,10 @@ export async function executeBlockUser(
     throw new Error("Você não pode bloquear este usuário.");
   }
 
-  const targetProfile = await fetchProfileByUserId(cleanTarget);
-  if (!targetProfile) throw new Error("Usuário alvo não encontrado.");
+  const targetRows = await coreSql<{ id: string }>`
+    SELECT "id" FROM "user" WHERE "id" = ${cleanTarget} LIMIT 1
+  `;
+  if (!targetRows[0]) throw new Error("Usuário alvo não encontrado.");
 
   const socialSql = socialSqlOverride ?? (await getSocialSql());
   const preExistingFollows = await capturePreBlockFollowWatermark(
@@ -3933,6 +3940,7 @@ export async function executeBlockUser(
       blockGeneration: fenceState.generation,
       allowReconcileSameGeneration: false,
       preExistingFollows,
+      coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
     });
   }
@@ -3947,7 +3955,7 @@ export async function executeBlockUser(
  * Desativa o bloqueio no SOCIAL sem reiniciar a geração monotônica.
  */
 export async function executeUnblockUser(
-  _sql: Sql,
+  _coreSql: Sql,
   blockerId: string,
   targetId: string,
   socialSqlOverride?: Sql,
@@ -4079,9 +4087,12 @@ export const blockUser = createServerFn({
     blockTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const socialSql = await getSocialSql();
+    const [coreSql, socialSql] = await Promise.all([
+      getLegacyCoreSql("Identidade do usuário para bloqueio"),
+      getSocialSql(),
+    ]);
     return executeBlockUser(
-      socialSql,
+      coreSql,
       context.userId,
       data.targetUserId,
       socialSql,
