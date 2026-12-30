@@ -77,6 +77,17 @@ describe("Backfill CORE user_block -> SOCIAL social_block_fences", () => {
     assert.equal(plan.alreadyInactive, 1);
   });
 
+  it("reports active SOCIAL fences with no source pair instead of guessing their state", () => {
+    const plan = buildBackfillPlan(
+      [{ blockerId: "a", blockedId: "b", active: true, generation: "1" }],
+      [
+        { blockerId: "a", blockedId: "b", lastProcessedGeneration: "1", active: true },
+        { blockerId: "orphan", blockedId: "pair", lastProcessedGeneration: "7", active: true },
+      ],
+    );
+    assert.equal(plan.orphanedActiveFences, 1);
+  });
+
   it("fails closed on invalid or duplicate source pairs", () => {
     assert.throws(
       () => buildBackfillPlan([{ blockerId: "a", blockedId: "a" }], []),
