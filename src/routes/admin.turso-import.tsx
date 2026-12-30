@@ -1472,7 +1472,7 @@ function AdminTursoImportPage() {
               <span className="inline-flex size-6 items-center justify-center rounded-lg bg-white/10 text-xs font-bold">
                 2
               </span>
-              Carregar artefato ZIP completo ou arquivos SQLite individuais
+              Carregar ZIP somente do Catálogo principal 2
             </h2>
             <span className="text-xs text-white/55">
               Mapeamento fixo automático • Validação local no navegador
@@ -1493,17 +1493,15 @@ function AdminTursoImportPage() {
               <div className="space-y-1">
                 <div className="flex items-center gap-2 text-sm font-semibold text-white">
                   <FileArchive className="size-4 text-[#c084fc] shrink-0" />
-                  <span>Artefato ZIP completo do GitHub Actions</span>
+                  <span>ZIP do Catálogo principal 2</span>
                 </div>
                 <p className="text-xs text-white/60 leading-relaxed max-w-2xl">
                   Envie diretamente o ZIP <code className="text-white/85">kitsu-offline-four-db-plan-*.zip</code>.
-                  O navegador extrai <code className="text-white/80">staging-catalog.sqlite</code>,{" "}
-                  <code className="text-white/80">staging-entities.sqlite</code>,{" "}
-                  <code className="text-white/80">staging-episodes.sqlite</code> e{" "}
-                  <code className="text-white/80">staging-public-read.sqlite</code>, confere{" "}
-                  <code className="text-white/80">staging-manifest.json</code> (SHA-256, tamanhos,
-                  contagens e checkpoint) e executa a mesma validação local no worker{" "}
-                  <code className="text-white/80">sql.js</code>, sem exigir renomear arquivos.
+                  Este campo processa <strong className="text-sky-200">somente</strong> o banco
+                  <code className="text-white/80"> staging-catalog.sqlite</code> para o destino
+                  <code className="text-white/80"> hikari-catalog-principal-2</code>. Os arquivos
+                  de entidades, episódios e leitura pública são ignorados: não são extraídos,
+                  validados nem enviados. Não é necessário renomear o ZIP ou os arquivos internos.
                 </p>
               </div>
               {artifactZipBusy && (
@@ -1518,24 +1516,24 @@ function AdminTursoImportPage() {
             </div>
 
             <label className="block">
-              <span className="sr-only">Selecionar artefato ZIP completo</span>
+              <span className="sr-only">Selecionar ZIP somente do Catálogo principal 2</span>
               <input
                 type="file"
                 accept=".zip,application/zip"
-                disabled={isUploading || artifactZipBusy}
+                disabled={isUploading || catalogOnlyBusy}
                 onChange={(e) => {
                   const file = e.target.files?.[0] ?? null;
-                  void handleArtifactZipSelected(file);
+                  void handleCatalogOnlyFileSelected(file);
                   e.target.value = "";
                 }}
                 className="block w-full text-xs text-white/75 file:mr-3 file:rounded-lg file:border-0 file:bg-[#7c3aed] file:px-3.5 file:py-2 file:text-xs file:font-semibold file:text-white hover:file:bg-[#6d28d9] file:cursor-pointer disabled:opacity-50"
               />
             </label>
 
-            {artifactStatusMessage && (
+            {catalogOnlyFeedback && (
               <div className="text-xs text-white/75 flex items-center gap-2">
-                {artifactZipBusy && <Loader2 className="size-3.5 animate-spin text-[#c084fc]" />}
-                <span>{artifactStatusMessage}</span>
+                {catalogOnlyFile.status === "validating" && <Loader2 className="size-3.5 animate-spin text-sky-300" />}
+                <span>{catalogOnlyFeedback}</span>
               </div>
             )}
 
