@@ -122,8 +122,10 @@ export function resolveFourDbCredentials(
   };
 
   for (const slot of FOUR_DB_SLOTS) {
-    const url = DEFAULT_ENV_READ(slot.urlEnvVar, envOverride);
-    const authToken = DEFAULT_ENV_READ(slot.tokenEnvVar, envOverride);
+    const urlEnvVar = slot.db === "hikari-catalog-principal" ? "TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL" : slot.urlEnvVar;
+    const tokenEnvVar = slot.db === "hikari-catalog-principal" ? "TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN" : slot.tokenEnvVar;
+    const url = DEFAULT_ENV_READ(urlEnvVar, envOverride);
+    const authToken = DEFAULT_ENV_READ(tokenEnvVar, envOverride);
     if (!url) missing[slot.db].push(slot.urlEnvVar);
     if (!authToken) missing[slot.db].push(slot.tokenEnvVar);
     if (url && authToken) {
@@ -178,7 +180,7 @@ function validateAndOpenSingleClient(
     );
   }
   if (!deps.skipHostnameCheckForTests) {
-    assertTursoUrlMatchesDatabase(creds.url, slot.db);
+    assertTursoUrlMatchesDatabase(creds.url, slot.db === "hikari-catalog-principal" ? "hikari-catalog-principal-2" : slot.db);
   }
   return factory(db, creds);
 }
@@ -231,7 +233,7 @@ export function validateAllFourDbTargets(deps: TursoServerDependencies): {
 
     if (!deps.skipHostnameCheckForTests) {
       try {
-        assertTursoUrlMatchesDatabase(creds.url, slot.db);
+        assertTursoUrlMatchesDatabase(creds.url, slot.db === "hikari-catalog-principal" ? "hikari-catalog-principal-2" : slot.db);
       } catch (err) {
         blockers.push(
           `${slot.db}: ${err instanceof Error ? err.message : "URL inválida."}`,
