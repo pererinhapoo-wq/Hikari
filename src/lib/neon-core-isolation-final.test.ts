@@ -87,21 +87,21 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       if (file === "src/lib/profile.functions.ts") {
         assert.doesNotMatch(
           content,
-          /from "user_block"/,
+          /\bfrom\s+"user_block"/i,
           "profile privacy and block management must read SOCIAL block fences, never CORE user_block",
         );
       }
       if (file === "src/lib/notifications.functions.ts") {
         assert.doesNotMatch(
           content,
-          /from "user_block"/,
+          /\bfrom\s+"user_block"/i,
           "notification actor filtering must use SOCIAL block fences",
         );
       }
       if (file === "src/lib/social-mutations.ts") {
         assert.doesNotMatch(
           content,
-          /readLiveCoreBlockStatesCombined|readLiveCoreBlockState\(|assertNoLiveCoreBlockAndSyncFenceInTx|from "user_block"/,
+          /readLiveCoreBlockStatesCombined|readLiveCoreBlockState\(|assertNoLiveCoreBlockAndSyncFenceInTx|\bfrom\s+"user_block"/i,
           "social interaction authorization must use SOCIAL block fences",
         );
       }
@@ -146,7 +146,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
     const socialMutations = readFileSync("src/lib/social-mutations.ts", "utf8");
     assert.doesNotMatch(
       socialMutations,
-      /\bfrom\s+"user_block"|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/,
+      /\bfrom\s+"user_block"|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/i,
       "mutations sociais devem autorizar interações usando as cercas do SOCIAL",
     );
 
