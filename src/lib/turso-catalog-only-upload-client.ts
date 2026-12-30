@@ -377,14 +377,8 @@ export async function runCatalogOnlyUploadWorkflow(
       const uploadOneBatch = async (
         batch: Awaited<ReturnType<BatchReaderAdapter["readNextBatch"]>>,
         currentBatchIndex: number,
+        payloadSha256: string,
       ): Promise<void> => {
-        const payloadSha256 = await computeBatchPayloadSha256({
-          db: CATALOG_DB,
-          table,
-          batchIndex: currentBatchIndex,
-          columns: batch.columns,
-          rows: batch.rows,
-        });
         const batchPayload = {
           runId: checkpoint.runId,
           db: CATALOG_DB,
@@ -395,13 +389,6 @@ export async function runCatalogOnlyUploadWorkflow(
           rows: batch.rows,
         };
 
-        checkpoint.pendingBatches ??= [];
-        checkpoint.pendingBatches = [
-          ...checkpoint.pendingBatches.filter((item) => !(item.table === table && item.batchIndex === currentBatchIndex)),
-          { table, batchIndex: currentBatchIndex, payloadSha256 },
-        ];
-        checkpoint.pendingBatch = checkpoint.pendingBatches[checkpoint.pendingBatches.length - 1] ?? null;
-        persist();
         emit("staging-upload", table, currentBatchIndex, `Enviando ${table}, lote #${currentBatchIndex + 1}, somente para o catálogo novo...`);
 
         let committed = false;
@@ -474,12 +461,11 @@ export async function runCatalogOnlyUploadWorkflow(
           (item) => !(item.table === table && item.batchIndex === currentBatchIndex),
         );
         checkpoint.pendingBatch = checkpoint.pendingBatches[checkpoint.pendingBatches.length - 1] ?? null;
-        persist();
       };
 
       while (!done) {
         if (signal?.aborted) throw new DOMException("Envio pausado pelo administrador.", "AbortError");
-        const pending: Array<{ batch: Awaited<ReturnType<BatchReaderAdapter["readNextBatch"]>>; index: number }> = [];
+        const pending: Array<{ batch: Awaited<ReturnType<BatchReaderAdapter["readNextBatch"]>>; index: number; payloadSha256: string }> = [];
 
         while (pending.length < concurrency && !done) {
           const currentIndex = batchIndex;
@@ -488,14 +474,36 @@ export async function runCatalogOnlyUploadWorkflow(
           batchIndex += 1;
           if (batch.rows.length === 0) { done = true; break; }
           if (confirmedIndexes.has(currentIndex)) continue;
-          pending.push({ batch, index: currentIndex });
+          const payloadSha256 = await computeBatchPayloadSha256({
+            db: CATALOG_DB,
+            table,
+            batchIndex: currentIndex,
+            columns: batch.columns,
+            rows: batch.rows,
+          });
+          pending.push({ batch, index: currentIndex, payloadSha256 });
         }
 
         if (pending.length > 0) {
+          // Persist both in-flight receipts together before network I/O. This keeps
+          // crash recovery durable without serializing an ever-growing checkpoint
+          // once per batch.
+          checkpoint.pendingBatches ??= [];
+          for (const { batch, index, payloadSha256 } of pending) {
+            checkpoint.pendingBatches = [
+              ...checkpoint.pendingBatches.filter((item) => !(item.table === table && item.batchIndex === index)),
+              { table, batchIndex: index, payloadSha256 },
+            ];
+          }
+          checkpoint.pendingBatch = checkpoint.pendingBatches[checkpoint.pendingBatches.length - 1] ?? null;
+          persist();
+
           const results = await Promise.allSettled(
-            pending.map(({ batch, index }) => uploadOneBatch(batch, index)),
+            pending.map(({ batch, index, payloadSha256 }) => uploadOneBatch(batch, index, payloadSha256)),
           );
           const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+          // Persist all confirmations from this window in one local checkpoint write.
+          persist();
           if (failed) throw failed.reason;
         }
       }
