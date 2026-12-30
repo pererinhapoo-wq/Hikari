@@ -623,6 +623,9 @@ export function isTursoEpisodesSplitEnabled(
 export function isTursoPublicReadSplitEnabled(
   envOverride?: CatalogFeatureFlagEnv,
 ): boolean {
+  // Public Read Turso fica desativado no runtime de produção.
+  // envOverride é reservado aos testes isolados.
+  if (!envOverride) return false;
   return getTursoSplitActivationState(envOverride).publicReadEnabled;
 }
 
