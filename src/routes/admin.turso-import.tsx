@@ -27,6 +27,7 @@ import {
 import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import {
   FOUR_DB_CONFIRMATION_TOKEN,
+  THREE_DB_CONFIRMATION_TOKEN,
   FOUR_DB_SLOTS,
   FOUR_DB_TARGET_NAMES,
   computeCombinedFingerprint,
@@ -45,6 +46,7 @@ import {
   saveUploadCheckpoint,
   requestTursoCleanup,
   requestTursoPreflight,
+  requestTursoPublishRemainingThree,
   requestTursoGenerationStatus,
   requestTursoRollback,
   requestTursoSchemaCheck,
@@ -130,6 +132,9 @@ function AdminTursoImportPage() {
   const [isUploading, setIsUploading] = useState(false);
   const [maintenanceBusy, setMaintenanceBusy] = useState(false);
   const [remoteRecoveryBusy, setRemoteRecoveryBusy] = useState(false);
+  const [remainingPublishBusy, setRemainingPublishBusy] = useState(false);
+  const [remainingPublishConfirmed, setRemainingPublishConfirmed] = useState(false);
+  const [remainingPublishConfirmText, setRemainingPublishConfirmText] = useState("");
   const [progress, setProgress] = useState<UploadPhaseProgress | null>(null);
   const [stagingVerifyResult, setStagingVerifyResult] = useState<VerifyStagingResponse | null>(null);
   const [verifyResult, setVerifyResult] = useState<VerifyResponse | null>(null);
@@ -780,6 +785,54 @@ function AdminTursoImportPage() {
     },
     [buildSnapshotsRecord, isUploading, matchingCheckpoint, sendWorkerRequest, appendLog],
   );
+
+  const handlePublishRemainingThree = useCallback(async () => {
+    const snapshots = buildSnapshotsRecord();
+    const runId = "turso_ecbdd3e57aa74b7cb319b09eec710dd8";
+    if (
+      !snapshots ||
+      !compositeFingerprint ||
+      remainingPublishBusy ||
+      !remainingPublishConfirmed ||
+      remainingPublishConfirmText.trim() !== THREE_DB_CONFIRMATION_TOKEN
+    ) return;
+
+    setRemainingPublishBusy(true);
+    appendLog("Iniciando publicação isolada de hikari-entities, hikari-episodes e hikari-public-read. hikari-catalog-principal não será consultado.");
+    try {
+      const expectedCounts = {
+        "hikari-catalog-principal": snapshots["hikari-catalog-principal"].rowCounts,
+        "hikari-entities": snapshots["hikari-entities"].rowCounts,
+        "hikari-episodes": snapshots["hikari-episodes"].rowCounts,
+        "hikari-public-read": snapshots["hikari-public-read"].rowCounts,
+      };
+      const result = await requestTursoPublishRemainingThree(
+        runId,
+        compositeFingerprint,
+        expectedCounts,
+        getBearerToken,
+      );
+      if (result.ok && result.published) {
+        appendLog("Publicação concluída nos três bancos restantes. O catálogo principal permaneceu intocado; os backups foram preservados.");
+      } else {
+        const detail = result.blockers.join(" | ") || "Falha sem detalhes retornados.";
+        appendLog(result.rolledBack
+          ? `Publicação interrompida; os bancos alterados foram restaurados automaticamente. ${detail}`
+          : `Publicação dos três bancos não concluída. ${detail}`);
+      }
+    } catch (err) {
+      appendLog(`Falha na solicitação de publicação parcial: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+    } finally {
+      setRemainingPublishBusy(false);
+    }
+  }, [
+    buildSnapshotsRecord,
+    compositeFingerprint,
+    remainingPublishBusy,
+    remainingPublishConfirmed,
+    remainingPublishConfirmText,
+    appendLog,
+  ]);
 
   const handlePauseUpload = useCallback(() => {
     abortControllerRef.current?.abort();
@@ -1525,6 +1578,55 @@ function AdminTursoImportPage() {
               {remoteRecoveryBusy ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
               Recuperar geração existente (somente leitura)
             </button>
+          </section>
+        )}
+
+        {allFilesValid && compositeFingerprint && !artifactIntegrityBlocked && (
+          <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-5 space-y-3">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-amber-200">Publicação parcial — três bancos restantes</h3>
+              <p className="text-xs text-white/75 leading-relaxed">
+                Reutiliza a geração existente <code>turso_ecbdd3e57aa74b7cb319b09eec710dd8</code>.
+                Publica somente <code>hikari-entities</code>, <code>hikari-episodes</code> e
+                <code>hikari-public-read</code> (por último). Não consulta, valida, grava nem faz backup
+                de <code>hikari-catalog-principal</code>. Não reenvia arquivos nem recria staging.
+                O catálogo permanecerá na geração anterior até a correção separada.
+              </p>
+            </div>
+            <label className="flex items-start gap-2.5 text-xs text-white/80 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={remainingPublishConfirmed}
+                disabled={remainingPublishBusy || isUploading}
+                onChange={(e) => setRemainingPublishConfirmed(e.target.checked)}
+                className="mt-0.5 rounded border-white/25 bg-black/40"
+              />
+              <span>Confirmo publicar somente os três bancos restantes, preservando staging e backups existentes.</span>
+            </label>
+            <div className="flex flex-col sm:flex-row gap-3 sm:items-center">
+              <input
+                type="text"
+                value={remainingPublishConfirmText}
+                disabled={remainingPublishBusy || isUploading}
+                onChange={(e) => setRemainingPublishConfirmText(e.target.value)}
+                placeholder={THREE_DB_CONFIRMATION_TOKEN}
+                className="flex-1 rounded-xl border border-white/15 bg-black/40 px-3.5 py-2.5 text-xs sm:text-sm font-mono text-white placeholder:text-white/30 focus:outline-none focus:border-amber-400/60"
+              />
+              <button
+                type="button"
+                onClick={() => void handlePublishRemainingThree()}
+                disabled={
+                  remainingPublishBusy ||
+                  isUploading ||
+                  !remainingPublishConfirmed ||
+                  remainingPublishConfirmText.trim() !== THREE_DB_CONFIRMATION_TOKEN
+                }
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-45 disabled:cursor-not-allowed transition"
+              >
+                {remainingPublishBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+                Publicar os três bancos restantes
+              </button>
+            </div>
           </section>
         )}
 
