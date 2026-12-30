@@ -516,7 +516,7 @@ function AdminTursoImportPage() {
             type: "VALIDATE_AND_LOAD",
             db: "hikari-catalog-principal",
             catalogOnly: true,
-            fileName: selectedSqlite.fileName,
+            fileName: "catalog.db",
             fileSizeBytes: selectedSqlite.fileSizeBytes,
             buffer: selectedSqlite.buffer,
           },
@@ -1344,7 +1344,7 @@ function AdminTursoImportPage() {
                       <div className="flex items-start justify-between gap-3">
                         <div>
                           <div className="font-mono text-sm font-semibold text-white">
-                            {slot.db}
+                            {slot.db === "hikari-catalog-principal" ? "hikari-catalog-principal-2" : slot.db}
                           </div>
                           <div className="text-xs text-white/55">
                             Recebe{" "}
@@ -1414,13 +1414,13 @@ function AdminTursoImportPage() {
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-sm font-semibold text-sky-200">
               <Database className="size-4" />
-              Catálogo isolado — hikari-catalog-principal-2
+              Arquivo individual — hikari-catalog-principal-2
             </div>
             <p className="text-xs leading-relaxed text-white/65">
               Este caminho aceita um único arquivo SQLite de catálogo. Ele usa exclusivamente
               <code className="mx-1 text-white/85">TURSO_CATALOG_PRINCIPAL_2_*</code>;
               não consulta o catálogo antigo, entidades, episódios nem leitura pública.
-              O fluxo de quatro bancos abaixo continua separado.
+              Este arquivo usa o mesmo destino de catálogo do primeiro campo do fluxo de quatro bancos.
             </p>
           </div>
           <label className="block space-y-2">
@@ -1664,7 +1664,7 @@ function AdminTursoImportPage() {
                       className="rounded-lg bg-black/30 border border-white/10 p-2.5 space-y-1.5"
                     >
                       <div className="flex items-center justify-between gap-2 font-mono">
-                        <span className="text-white/85 truncate">{slot.db}</span>
+                        <span className="text-white/85 truncate">{slot.db === "hikari-catalog-principal" ? "hikari-catalog-principal-2" : slot.db}</span>
                         <span
                           className={
                             failed
@@ -1813,7 +1813,7 @@ function AdminTursoImportPage() {
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="font-mono text-sm font-semibold text-white">
-                        {slot.expectedFileName} → {slot.db}
+                        {slot.expectedFileName} → {slot.db === "hikari-catalog-principal" ? "hikari-catalog-principal-2" : slot.db}
                       </div>
                       <p className="text-[11px] font-mono text-white/45 mt-0.5">
                         Aceita: {slot.acceptedFileNames.join(" • ")}
@@ -2217,7 +2217,7 @@ function AdminTursoImportPage() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="font-mono text-[11px] text-white/85 truncate">
-                          {slot.db}
+                          {slot.db === "hikari-catalog-principal" ? "hikari-catalog-principal-2" : slot.db}
                         </div>
                         {published && (
                           <span className="text-[10px] font-medium text-emerald-400 shrink-0">
