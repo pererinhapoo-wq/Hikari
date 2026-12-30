@@ -556,6 +556,17 @@ export async function runCatalogOnlyUploadWorkflow(
   }
 }
 
+export async function requestCatalogOnlyStatus(
+  runId: string,
+  getAuthToken?: () => string | null,
+): Promise<import("./turso-four-db-upload").GenerationStatusResponse> {
+  const response = await postCatalogAction<import("./turso-four-db-upload").GenerationStatusResponse>({
+    action: "status",
+    runId,
+  }, getAuthToken, undefined, 30_000);
+  return requireData(response, "Falha ao consultar o estado remoto do catálogo.");
+}
+
 export async function requestCatalogOnlyPublish(
   runId: string,
   sourceFingerprintSha256: string,
