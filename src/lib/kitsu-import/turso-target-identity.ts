@@ -54,10 +54,10 @@ export function assertTursoUrlMatchesDatabase(
     hostnameLabels[2] === "io";
 
   const isRegionalTursoDomain =
-    hostnameLabels.length === 4 &&
-    /^aws-[a-z0-9-]+-\d+$/.test(hostnameLabels[1] ?? "") &&
-    hostnameLabels[2] === "turso" &&
-    hostnameLabels[3] === "io";
+    hostnameLabels.length >= 4 &&
+    hostnameLabels[hostnameLabels.length - 2] === "turso" &&
+    hostnameLabels[hostnameLabels.length - 1] === "io" &&
+    hostnameLabels.slice(1, -2).every((label) => /^[a-z0-9-]+$/.test(label));
 
   const isTursoDomain = isLegacyTursoDomain || isRegionalTursoDomain;
 
