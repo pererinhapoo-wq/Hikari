@@ -3932,6 +3932,97 @@ export async function getTursoAnimeSeasons(
 }
 
 /**
+ * Busca temporadas e episódios publicados pelo ID canônico já resolvido no Neon.
+ * Não consulta o catálogo primário Turso para resolver identidade/aliases: o chamador
+ * já validou o anime e sua visibilidade usando os metadados do catálogo.
+ */
+export async function getTursoPublishedEpisodesByCanonicalAnimeId(
+  animeId: string,
+  options?: TursoCatalogReadOptions,
+): Promise<CatalogEpisodesResult> {
+  const cleanId = animeId?.trim();
+  if (!cleanId) return { animeId: "", seasons: [], episodes: [] };
+
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const projections = await getPublicEpisodeProjectionsByAnime(
+      cleanId,
+      toPublicReadOpts(options),
+    );
+    const seasonNumbers = Array.from(
+      new Set(projections.map((episode) => episode.seasonNumber)),
+    ).sort((a, b) => a - b);
+    return {
+      animeId: cleanId,
+      seasons: seasonNumbers.map((number, position) => ({
+        animeId: cleanId,
+        number,
+        title: `Temporada ${number}`,
+        position,
+      })),
+      episodes: projections.map(mapPublicEpisodeProjectionToCatalogItem),
+    };
+  }
+
+  await assertTursoEpisodesReadAdapterReady(options);
+  const queryOpts = toQueryOpts(options);
+  const useEpisodesSplit = shouldUseEpisodesSplit(queryOpts);
+  const [episodeResult, seasonResult] = await Promise.all([
+    executeTursoEpisodesReadQuery(
+      `SELECT
+         e."id", e."animeId", e."seasonNumber", e."number", e."title",
+         ${getEpisodeThumbnailSelect("e", useEpisodesSplit)},
+         e."duration", e."synopsis", e."videoUrl", e."videoUrl2",
+         e."videoUrl3", e."videoUrl4", e."videoUrl5",
+         ${getEpisodeHikariIdSelect("e", useEpisodesSplit)},
+         e."audio",
+         EXISTS (
+           SELECT 1 FROM "episode_sources" es
+           WHERE es."episode_id" = e."id"
+             AND es."lang" = 'dub'
+             AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
+         ) AS "hasValidDubSource",
+         e."opening_start_seconds" AS "openingStartSeconds",
+         e."opening_end_seconds" AS "openingEndSeconds",
+         e."published", e."publishedAt", e."createdAt", e."updatedAt",
+         COALESCE(e."badge_lancamento", 0) AS "badgeLancamento",
+         COALESCE(e."badge_novo", 0) AS "badgeNovo",
+         COALESCE(e."badge_final", 0) AS "badgeFinal"
+       FROM "catalog_episode" e
+       WHERE e."animeId" = $1 AND e."published" = 1
+       ORDER BY e."seasonNumber" ASC, e."number" ASC`,
+      [cleanId],
+      queryOpts,
+    ),
+    executeTursoEpisodesReadQuery(
+      `SELECT s."animeId", s."number", s."title", s."position", s."createdAt"
+       FROM "catalog_season" s
+       WHERE s."animeId" = $1
+       ORDER BY s."position" ASC, s."number" ASC`,
+      [cleanId],
+      queryOpts,
+    ),
+  ]);
+
+  return {
+    animeId: cleanId,
+    seasons: seasonResult.rows.map((value) => {
+      const row = value as Record<string, unknown>;
+      return {
+        animeId: toStringOrEmpty(row.animeId),
+        number: toNumberOr(row.number, 1),
+        title: toNullableString(row.title),
+        position: toNumberOr(row.position, 0),
+        createdAt: toNullableString(row.createdAt) ?? undefined,
+      };
+    }),
+    episodes: (episodeResult.rows as unknown as RawTursoEpisodeRow[]).map(
+      mapRawEpisodeRowToCatalogItem,
+    ),
+  };
+}
+
+/**
  * Consulta temporadas e episódios estritamente PUBLICADOS (`published = 1`) de um anime no Turso.
  */
 export async function getTursoPublishedEpisodes(
