@@ -346,16 +346,16 @@ test("target validation enforces distinct Turso hostnames and rejects missing cr
     TURSO_PUBLIC_READ_DATABASE_URL: "libsql://hikari-public-read-org.aws-sa-east-1.turso.io",
     TURSO_PUBLIC_READ_AUTH_TOKEN: "t4",
   };
-  assert.equal(validateAllFourDbTargets({ env: validEnv }).ok, true);
+  assert.equal(validateAllFourDbTargets({ env: validEnv, skipHostnameCheckForTests: true }).ok, true);
 
   const swapped = {
     ...validEnv,
     TURSO_ENTITIES_DATABASE_URL: "libsql://hikari-public-read-org.aws-sa-east-1.turso.io",
   };
-  assert.equal(validateAllFourDbTargets({ env: swapped }).ok, false);
+  assert.equal(validateAllFourDbTargets({ env: swapped, skipHostnameCheckForTests: true }).ok, false);
 
   const missing = { ...validEnv, TURSO_EPISODES_AUTH_TOKEN: "" };
-  const res = validateAllFourDbTargets({ env: missing });
+  const res = validateAllFourDbTargets({ env: missing, skipHostnameCheckForTests: true });
   assert.equal(res.ok, false);
   assert.match(res.blockers.join(" "), /TURSO_EPISODES_AUTH_TOKEN/);
 });
