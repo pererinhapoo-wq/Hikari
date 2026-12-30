@@ -1375,9 +1375,85 @@ function AdminTursoImportPage() {
           )}
         </section>
 
-        {/* The catalog-principal-2 destination is integrated into the four-database ZIP flow below. */}
-        <section className="rounded-xl border border-sky-500/25 bg-sky-500/[0.06] p-4 text-xs text-sky-100/90">
-          O catálogo deste envio é direcionado ao <strong>hikari-catalog-principal-2</strong> pelo primeiro campo do ZIP completo. Use o ZIP de quatro bancos; o arquivo isolado de catálogo não participa deste fluxo.
+        {/* Catálogo isolado: aceita ZIP com catalog.db e nunca carrega os outros três bancos. */}
+        <section className="rounded-2xl border border-sky-500/30 bg-sky-500/[0.06] p-5 space-y-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-sky-100">Catálogo principal isolado — hikari-catalog-principal-2</h2>
+            <p className="text-xs leading-relaxed text-white/70">
+              Selecione <strong>hikari-catalog-admin-ready.zip</strong> ou um SQLite de catálogo.
+              O Admin extrai automaticamente o <code>catalog.db</code> de dentro do ZIP e valida tudo localmente.
+              Este fluxo não carrega, consulta nem publica os outros três bancos.
+            </p>
+          </div>
+          <label className="block space-y-2">
+            <span className="text-xs font-medium text-white/80">Arquivo ZIP ou SQLite do catálogo</span>
+            <input
+              type="file"
+              accept=".zip,.db,.sqlite,.sqlite3"
+              disabled={catalogOnlyBusy || isUploading || catalogOnlyFile.status === "validating"}
+              onChange={(event) => {
+                const file = event.target.files?.[0] ?? null;
+                void handleCatalogOnlyFileSelected(file);
+                event.currentTarget.value = "";
+              }}
+              className="block w-full text-xs text-white/75 file:mr-3 file:rounded-lg file:border-0 file:bg-sky-500/20 file:px-3 file:py-2 file:text-xs file:font-medium file:text-sky-100 hover:file:bg-sky-500/30 disabled:opacity-50"
+            />
+          </label>
+          {catalogOnlyFile.status !== "empty" && (
+            <div className="rounded-lg border border-white/10 bg-black/20 p-3 space-y-1 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-white">{catalogOnlyFile.fileName}</span>
+                <span className={catalogOnlyFile.status === "valid" ? "text-emerald-300" : catalogOnlyFile.status === "invalid" ? "text-rose-300" : "text-sky-200"}>
+                  {catalogOnlyFile.status === "valid" ? "SQLite validado" : catalogOnlyFile.status === "invalid" ? "Falha na validação" : "Validando localmente..."}
+                </span>
+              </div>
+              {catalogOnlyFile.status === "valid" && catalogOnlyFile.snapshot && (
+                <p className="text-white/65">
+                  {formatCount(catalogOnlyFile.snapshot.rowCounts.catalog_anime ?? 0)} animes • {formatBytes(catalogOnlyFile.fileSizeBytes)}
+                </p>
+              )}
+              {catalogOnlyFile.error && <p className="text-rose-300">{catalogOnlyFile.error}</p>}
+              {catalogOnlyFile.warnings.map((warning, index) => <p key={index} className="text-amber-200/80">{warning}</p>)}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void handleStartCatalogOnlyUpload()}
+              disabled={!catalogOnlyFile.snapshot || catalogOnlyBusy || isUploading || catalogOnlyCheckpoint?.state === "staged_verified" || catalogOnlyCheckpoint?.state === "published"}
+              className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+            >
+              {catalogOnlyBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+              Enviar somente o catálogo para staging
+            </button>
+          </div>
+          {catalogOnlyProgress && (
+            <div className="space-y-1">
+              <div className="flex justify-between gap-2 text-xs text-white/70">
+                <span>{catalogOnlyProgress.message}</span>
+                <span>{catalogOnlyProgress.percent}%</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                <div className="h-full bg-sky-400 transition-all" style={{ width: `${catalogOnlyProgress.percent}%` }} />
+              </div>
+            </div>
+          )}
+          {catalogOnlyCheckpoint?.state === "staged_verified" && catalogOnlyFile.snapshot && (
+            <div className="space-y-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] p-3">
+              <p className="text-xs text-amber-100">Staging validado. A produção ainda não foi alterada. A publicação afeta somente hikari-catalog-principal-2.</p>
+              <label className="flex items-start gap-2 text-xs text-white/80">
+                <input type="checkbox" checked={catalogOnlyPublishConfirmed} disabled={catalogOnlyBusy || isUploading} onChange={(event) => setCatalogOnlyPublishConfirmed(event.target.checked)} className="mt-0.5" />
+                Confirmo publicar somente o catálogo principal 2.
+              </label>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input type="text" value={catalogOnlyPublishConfirmText} disabled={catalogOnlyBusy || isUploading} onChange={(event) => setCatalogOnlyPublishConfirmText(event.target.value)} placeholder={CATALOG_ONLY_CONFIRMATION_TOKEN} className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/30 px-3 py-2 text-xs font-mono text-white" />
+                <button type="button" onClick={() => void handlePublishCatalogOnly()} disabled={catalogOnlyBusy || isUploading || !catalogOnlyPublishConfirmed || catalogOnlyPublishConfirmText.trim() !== CATALOG_ONLY_CONFIRMATION_TOKEN} className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-black disabled:opacity-40">
+                  <Upload className="size-3.5" /> Publicar somente o catálogo
+                </button>
+              </div>
+            </div>
+          )}
+          {catalogOnlyFeedback && <p role="status" aria-live="polite" className="text-xs text-sky-100/90">{catalogOnlyFeedback}</p>}
         </section>
 
         {/* Step 2: Artifact ZIP or Individual SQLite Files */}
