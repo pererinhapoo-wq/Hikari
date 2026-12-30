@@ -64,7 +64,7 @@ export function assertTursoUrlMatchesDatabase(
     hostnameLabels[hostnameLabels.length - 2] === "turso" &&
     hostnameLabels[hostnameLabels.length - 1] === "io" &&
     hasSupportedRoutingLabels &&
-    /^aws-[a-z0-9]+(?:-[a-z0-9]+)*-\\d+$/.test(regionLabel);
+    /^aws-[a-z0-9]+(?:-[a-z0-9]+)*-\d+$/.test(regionLabel);
 
   const isTursoDomain = isLegacyTursoDomain || isRegionalTursoDomain;
 
