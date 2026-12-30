@@ -22,6 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getBearerToken } from "@/lib/auth/client";
 import {
   loadArtifactZipForResume,
+  loadCatalogSqliteForResume,
   saveArtifactZipForResume,
   saveCatalogSqliteForResume,
 } from "@/lib/turso-import-source-storage";
@@ -250,7 +251,69 @@ function AdminTursoImportPage() {
   useEffect(() => {
     setSavedCheckpoint(loadUploadCheckpoint());
     setCatalogOnlyCheckpoint(loadCatalogOnlyCheckpoint());
+    let cancelled = false;
+
+    // Restore the catalog SQLite from IndexedDB after a reload/browser restart.
+    // The checkpoint alone is not enough: the worker must reload the exact
+    // source file before the resumable upload can continue.
+    void (async () => {
+      try {
+        const saved = await loadCatalogSqliteForResume();
+        if (!saved || cancelled || catalogManualSourceSelectedRef.current) return;
+
+        setCatalogOnlyFile({
+          status: "validating",
+          fileName: saved.fileName,
+          fileSizeBytes: saved.fileSizeBytes,
+          snapshot: null,
+          warnings: [],
+          error: null,
+        });
+        setCatalogOnlyFeedback("Restaurando o SQLite do catálogo salvo neste navegador...");
+        appendLog("Retomada do catálogo: recuperando o SQLite preservado no armazenamento local.");
+
+        const buffer = await saved.blob.arrayBuffer();
+        if (cancelled || catalogManualSourceSelectedRef.current) return;
+        const response = await sendWorkerRequest(
+          {
+            type: "VALIDATE_AND_LOAD",
+            db: "hikari-catalog-principal",
+            catalogOnly: true,
+            fileName: "catalog.db",
+            fileSizeBytes: saved.fileSizeBytes,
+            buffer,
+          },
+          [buffer],
+        );
+        if (cancelled || catalogManualSourceSelectedRef.current) return;
+        if (response.type !== "VALIDATED" || response.db !== "hikari-catalog-principal") {
+          throw new Error("Resposta inesperada ao restaurar o SQLite salvo do catálogo.");
+        }
+
+        setCatalogOnlyFile({
+          status: "valid",
+          fileName: saved.fileName,
+          fileSizeBytes: saved.fileSizeBytes,
+          snapshot: response.snapshot,
+          warnings: response.warnings,
+          error: null,
+        });
+        const rowCount = response.snapshot.rowCounts.catalog_anime ?? 0;
+        const message = "SQLite restaurado automaticamente: " + formatCount(rowCount) +
+          " animes. O checkpoint de envio foi recuperado; destino: hikari-catalog-principal-2.";
+        setCatalogOnlyFeedback(message);
+        appendLog(message);
+      } catch (error) {
+        if (cancelled || catalogManualSourceSelectedRef.current) return;
+        const message = error instanceof Error ? error.message : "Falha ao restaurar o SQLite do catálogo.";
+        setCatalogOnlyFile({ ...INITIAL_SLOT_STATE, status: "invalid", error: message });
+        setCatalogOnlyFeedback("Não foi possível restaurar o SQLite salvo. O checkpoint foi mantido; selecione novamente o arquivo para continuar.");
+        appendLog("Falha na retomada automática do catálogo: " + message);
+      }
+    })();
+
     return () => {
+      cancelled = true;
       abortControllerRef.current?.abort();
       if (workerRef.current) {
         workerRef.current.terminate();
@@ -258,7 +321,7 @@ function AdminTursoImportPage() {
       }
       pendingWorkerCalls.current.clear();
     };
-  }, []);
+  }, [sendWorkerRequest, appendLog]);
 
   const allFilesValid = useMemo(
     () =>
