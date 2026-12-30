@@ -102,16 +102,17 @@ function normalizeSourceRow(row) {
     throw new SocialBlockFenceBackfillError("BLOQUEIO DE INTEGRIDADE: par de bloqueio inválido no CORE.");
   }
 
-  const sourceGeneration = Math.max(
-    1,
+  const active = row.active === true || row.active === "true" || row.blockExists === true;
+  const observedGeneration = Math.max(
+    0,
     Number(row.generation ?? 0) || 0,
     Number(row.outboxGeneration ?? 0) || 0,
   );
-  if (!Number.isSafeInteger(sourceGeneration) || sourceGeneration < 1) {
+  const sourceGeneration = active ? Math.max(1, observedGeneration) : observedGeneration;
+  if (!Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0) {
     throw new SocialBlockFenceBackfillError("BLOQUEIO DE INTEGRIDADE: geração de bloqueio inválida no CORE.");
   }
 
-  const active = row.active === true || row.active === "true" || row.blockExists === true;
   return { blockerId, blockedId, sourceGeneration, active };
 }
 
@@ -145,7 +146,11 @@ export function buildBackfillPlan(sourceRows, targetRows) {
     }
     seenSource.add(key);
     const current = target.get(key);
-    const nextGeneration = Math.max(row.sourceGeneration, current?.generation ?? 0, 1);
+    const nextGeneration = Math.max(
+      row.sourceGeneration,
+      current?.generation ?? 0,
+      row.active ? 1 : 0,
+    );
 
     let action;
     if (row.active) {
