@@ -4487,6 +4487,82 @@ export async function getTursoPaginatedPublicEpisodes(
       typeof input?.animeId === "string" ? input.animeId.trim() : "";
     const parsedSearch = parseEpisodeSearchQuery(input?.q);
 
+    // Caminho sem busca: pagina no próprio public_episode_projection.
+    // Evita materializar todo o catálogo de animes e todos os episódios a cada página.
+    if (!parsedSearch.hasQuery) {
+      const blockedIds = extractEffectiveVisibilityBlocklists(visCtx).loweredBlockedIds;
+      const conditions = [
+        `e."published" = 1`,
+        `e."has_playable_source" = 1`,
+        `a."archived_at" IS NULL`,
+        `COALESCE(a."hidden", 0) = 0`,
+        `UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'`,
+        `(NULLIF(TRIM(COALESCE(a."duplicate_of_id", '')), '') IS NULL OR UPPER(TRIM(COALESCE((SELECT "_dup"."country_of_origin" FROM "public_anime_projection" "_dup" WHERE "_dup"."anime_id" = TRIM(a."duplicate_of_id") LIMIT 1), ''))) <> 'CN')`,
+      ];
+      const args: InValue[] = [];
+      if (cleanAnimeId && cleanAnimeId.toLowerCase() !== "all") {
+        conditions.push(`e."anime_id" = ?`);
+        args.push(cleanAnimeId);
+      }
+      if (blockedIds.length > 0) {
+        conditions.push(`LOWER(e."anime_id") NOT IN (${blockedIds.map(() => "?").join(", ")})`);
+        args.push(...blockedIds);
+        conditions.push(`(a."duplicate_of_id" IS NULL OR LOWER(TRIM(a."duplicate_of_id")) NOT IN (${blockedIds.map(() => "?").join(", ")}))`);
+        args.push(...blockedIds);
+      }
+      const whereSql = conditions.join(" AND ");
+      const countRes = await executeProductionTursoPublicReadQuery(
+        `SELECT COUNT(*) AS "total"
+         FROM "public_episode_projection" e
+         INNER JOIN "public_anime_projection" a ON a."anime_id" = e."anime_id"
+         WHERE ${whereSql}`,
+        args,
+        pubQueryOpts,
+      );
+      const totalCount = toNumberOr(
+        (countRes.rows[0] as Record<string, unknown> | undefined)?.total,
+        0,
+      );
+      const pageRes = await executeProductionTursoPublicReadQuery(
+        `SELECT ${PUBLIC_EPISODE_PROJ_SQL_COLUMNS}
+         FROM "public_episode_projection" e
+         INNER JOIN "public_anime_projection" a ON a."anime_id" = e."anime_id"
+         WHERE ${whereSql}
+         ORDER BY CASE WHEN e."published_at" IS NULL THEN 1 ELSE 0 END ASC,
+                  e."published_at" DESC,
+                  e."season_number" DESC,
+                  e."episode_number" DESC,
+                  e."episode_id" DESC
+         LIMIT ? OFFSET ?`,
+        [...args, pageSize, (page - 1) * pageSize],
+        pubQueryOpts,
+      );
+      const pageRows = pageRes.rows.map((raw) =>
+        mapRawProjectionSqlRowToPublicEpisode(raw as Record<string, unknown>),
+      );
+      const animeById = await getPublicAnimeProjectionsByIds(
+        Array.from(new Set(pageRows.map((ep) => ep.animeId))),
+        toPublicReadOpts(options),
+      );
+      const episodes = pageRows.flatMap((ep) => {
+        const anime = animeById.get(ep.animeId);
+        if (!anime || isPubliclyBlockedAnime({
+          id: anime.animeId,
+          countryOfOrigin: anime.countryOfOrigin,
+          duplicateOfId: anime.duplicateOfId,
+        }, visCtx)) return [];
+        return [mapPublicEpisodeProjectionToPublicRow(ep, anime)];
+      });
+      return {
+        status: episodes.length > 0 ? "success" : "empty",
+        episodes,
+        totalCount,
+        page,
+        pageSize,
+        totalPages: totalCount > 0 ? Math.ceil(totalCount / pageSize) : 0,
+      };
+    }
+
     const animeConds: string[] = [
       `a."archived_at" IS NULL`,
       `COALESCE(a."hidden", 0) = 0`,
