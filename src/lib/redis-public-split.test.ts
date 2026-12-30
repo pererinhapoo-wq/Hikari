@@ -22,7 +22,6 @@ import {
   getRedisCatalogBadges,
   getRedisCatalogIndexWithFence,
   getRedisCatalogSearchWithFence,
-  getRedisClient,
   getRedisClientByRole,
   getRedisConventionalEnvelopeWithFence,
   getRedisHeroBannerPoolWithFence,
@@ -674,7 +673,7 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / PUBLIC 3 / INTERNAL", () => {
         assert.notEqual(p1, intClient);
         assert.notEqual(p2, intClient);
         assert.notEqual(p3, intClient);
-        assert.equal(getRedisClient(), p1);
+        assert.equal(getRedisPublicClient(), p1);
         assert.equal(getRedisClientByRole("public"), p1);
         assert.equal(getRedisClientByRole("public_2"), p2);
         assert.equal(getRedisClientByRole("public_3"), p3);
