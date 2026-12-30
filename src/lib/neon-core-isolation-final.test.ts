@@ -67,6 +67,26 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
           "playback must use PROFILE, CATALOG and EPISODES instead of legacy CORE",
         );
       }
+      if (file === "src/lib/profile-tracking.functions.ts") {
+        assert.match(content, /import \{ getProfileSql \} from "@\/lib\/profile-db";/);
+        assert.match(content, /import \{ getCatalogSql \} from "@\/lib\/catalog-db";/);
+        assert.match(content, /import \{ getEpisodeSql \} from "@\/lib\/episode-db";/);
+        assert.doesNotMatch(
+          content,
+          /JOIN "catalog_anime"/,
+          "tracking must hydrate CATALOG metadata separately from PROFILE rows",
+        );
+        assert.equal(
+          (content.match(/getLegacyCoreSql\(/g) ?? []).length,
+          1,
+          "tracking may only retain the isolated CORE user_block privacy check",
+        );
+        assert.match(
+          content,
+          /function getTrackingPrivacySql[\s\S]*?getLegacyCoreSql\("Verificação de bloqueio do perfil"\)/,
+          "the remaining CORE call must be isolated to the legacy user_block privacy check",
+        );
+      }
       if (file === "src/lib/storage/blob-cleanup.server.ts") {
         // deleteCommentTreeAndCleanupBlobs must use getHikariAdminSql, not getSql
         assert.equal(
