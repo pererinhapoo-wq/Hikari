@@ -12,8 +12,7 @@ export interface HydratedProfileData {
 }
 
 /**
- * Lista os bloqueios ativos no SOCIAL nas duas direções.
- * A tabela social_block_fences é a fonte operacional de bloqueios após o cutover.
+ * Lista bloqueios ativos nas duas direções. SOCIAL é a fonte autoritativa do runtime.
  */
 export async function getBlockedUserIds(
   socialSql: Sql,
