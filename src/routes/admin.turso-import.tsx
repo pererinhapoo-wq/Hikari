@@ -283,6 +283,16 @@ function AdminTursoImportPage() {
     }
   }, [appendLog]);
 
+  const buildSnapshotsRecord = useCallback((): Record<FourDbLogicalName, LocalDbSnapshot> | null => {
+    if (!allFilesValid) return null;
+    return {
+      "hikari-catalog-principal": slots["hikari-catalog-principal"].snapshot!,
+      "hikari-entities": slots["hikari-entities"].snapshot!,
+      "hikari-episodes": slots["hikari-episodes"].snapshot!,
+      "hikari-public-read": slots["hikari-public-read"].snapshot!,
+    };
+  }, [allFilesValid, slots]);
+
   const handleRecoverKnownGeneration = useCallback(async () => {
     const snapshots = buildSnapshotsRecord();
     if (!snapshots || !compositeFingerprint || remoteRecoveryBusy) return;
@@ -653,16 +663,6 @@ function AdminTursoImportPage() {
         appendLog(`Não foi possível restaurar automaticamente o ZIP: ${message}`);
       });
   }, [isAuthenticated, isAdmin, handleArtifactZipSelected, appendLog]);
-
-  const buildSnapshotsRecord = useCallback((): Record<FourDbLogicalName, LocalDbSnapshot> | null => {
-    if (!allFilesValid) return null;
-    return {
-      "hikari-catalog-principal": slots["hikari-catalog-principal"].snapshot!,
-      "hikari-entities": slots["hikari-entities"].snapshot!,
-      "hikari-episodes": slots["hikari-episodes"].snapshot!,
-      "hikari-public-read": slots["hikari-public-read"].snapshot!,
-    };
-  }, [allFilesValid, slots]);
 
   const handleSchemaCheck = useCallback(async () => {
     const snapshots = buildSnapshotsRecord();
