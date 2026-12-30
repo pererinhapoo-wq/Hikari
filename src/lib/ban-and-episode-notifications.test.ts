@@ -439,7 +439,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
     const [b1, b2, n1, c1] = await Promise.all([
       getActiveUserBan(sql, userCId, Date.now()),
       getActiveUserBan(sql, userCId, Date.now()),
-      executeGetNotifications(sql, userCId, undefined, undefined, commentsSql, profileSql),
+      executeGetNotifications(sql, userCId, undefined, socialSql, commentsSql, profileSql),
       executeGetUnreadNotificationCount(sql, userCId, commentsSql, socialSql),
     ]);
 
