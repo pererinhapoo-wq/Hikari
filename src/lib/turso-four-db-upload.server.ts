@@ -1249,10 +1249,16 @@ export async function runFourDbVerifyStaging(
       const client = factory(slot.db, targetValidation.validatedTargets[slot.db]!);
       clients.set(slot.db, client);
       const tableNames = slot.insertOrder.map(st);
+      // Keep each database verification to three SQL statements. Sending one
+      // COUNT query per staging table can exceed the Cloudflare Worker subrequest
+      // budget when all four databases are checked in the same invocation.
+      const countSql = slot.insertOrder
+        .map((table, index) => `SELECT ? AS table_name, COUNT(*) AS cnt FROM ${quoteIdent(tableNames[index])}`)
+        .join(" UNION ALL ");
       const statements: InStatement[] = [
         { sql: `SELECT "source_fingerprint" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`, args: [request.runId] },
         { sql: `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN (${tableNames.map(() => "?").join(",")})`, args: tableNames },
-        ...tableNames.map((name) => `SELECT COUNT(*) AS cnt FROM ${quoteIdent(name)}`),
+        { sql: countSql, args: [...slot.insertOrder] },
       ];
       const results = await client.batch(statements);
       const runRows = results[0].rows;
@@ -1266,6 +1272,9 @@ export async function runFourDbVerifyStaging(
         continue;
       }
       const existing = new Set(results[1].rows.map((row) => String(row.name ?? "")));
+      const actualCounts = new Map(
+        results[2].rows.map((row) => [String(row.table_name ?? ""), Number(row.cnt ?? 0)]),
+      );
       for (let i = 0; i < slot.insertOrder.length; i += 1) {
         const table = slot.insertOrder[i];
         const expected = request.expectedCounts[slot.db][table] ?? 0;
@@ -1275,7 +1284,7 @@ export async function runFourDbVerifyStaging(
           blockers.push(`${slot.db}: tabela de staging ${stageTable} ausente.`);
           continue;
         }
-        const actual = Number(results[i + 2].rows[0]?.cnt ?? 0);
+        const actual = actualCounts.get(table) ?? 0;
         const match = actual === expected;
         countsByDb[slot.db][table] = { expected, actual, match };
         if (!match) blockers.push(`${slot.db}.${table} (staging): contagem=${actual}, esperado=${expected}.`);
