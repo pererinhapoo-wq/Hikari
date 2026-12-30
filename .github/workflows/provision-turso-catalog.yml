@@ -1,43 +1,16 @@
-name: Provision Turso Catalog Principal 2
+name: DISABLED - Turso Catalog Principal 2
 
 on:
   workflow_dispatch:
-    inputs:
-      apply_schema:
-        description: "Aplicar migrations depois de revisar a inspeção"
-        required: true
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  provision-catalog-principal-2:
+  disabled:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Inspect new catalog schema (read-only)
-        env:
-          TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL }}
-          TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN }}
-        run: npx tsx scripts/provision-turso-catalog.ts
-
-      - name: Apply existing versioned schema migrations to catalog principal 2
-        if: ${{ inputs.apply_schema }}
-        env:
-          TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL }}
-          TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN }}
-        run: npx tsx scripts/provision-turso-catalog.ts --apply-schema --confirm
+      - name: Stop safely
+        run: |
+          echo "::error::Catalog principal 2 is disabled because its read quota was exhausted. This workflow performs no database access."
+          exit 1
