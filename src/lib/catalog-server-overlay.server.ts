@@ -55,7 +55,6 @@ import {
   parsePositiveIntId,
   rowIsDubbed,
 } from "@/lib/anime-identity";
-import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import { isDubbedAnimeRecord } from "@/lib/episode-id";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
@@ -2885,7 +2884,7 @@ export async function searchLocalCatalogAnime(
                OR c."title_norm" ILIKE $1 ESCAPE '\\'
                OR a."alias_norm" ILIKE $1 ESCAPE '\\'
              )
-           ORDER BY "hasEpisode" DESC, c."updatedAt" DESC
+           ORDER BY c."updatedAt" DESC
            LIMIT $2;`,
           [pattern, safeLimit],
         );
