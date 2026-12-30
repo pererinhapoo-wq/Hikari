@@ -772,6 +772,8 @@ async function getSafeUserCommentCount(
 ): Promise<number> {
   try {
     const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
+  const profileSql = profileSqlOverride ?? (await getProfileSql());
+  const catalogSql = catalogSqlOverride ?? (await getCatalogSql());
     const rows = await commentsSql<{ count: string }>`
       select count(*)::text as count from "comment" where "userId" = ${userId}
     `;
@@ -1909,6 +1911,8 @@ export async function executeGetComments(
   page = 1,
   limit = 15,
   commentsSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
+  catalogSqlOverride?: Sql,
 ): Promise<ProfileCommentsResponse> {
   const safePage = Math.max(1, page);
   const safeLimit = Math.max(1, Math.min(50, limit));
@@ -1986,7 +1990,7 @@ export async function executeGetComments(
             [targetUserId],
           ),
           distinctAnimeIds.length > 0
-            ? sql.query<{ id: string; title: string; cover: string | null }>(
+            ? catalogSql.query<{ id: string; title: string; cover: string | null }>(
                 `SELECT "id", "title", "cover"
                  FROM "catalog_anime"
                  WHERE "id" = ANY($1::text[])
@@ -1995,7 +1999,7 @@ export async function executeGetComments(
               )
             : Promise.resolve([] as Array<{ id: string; title: string; cover: string | null }>),
           distinctAnimeIds.length > 0
-            ? sql.query<{
+            ? profileSql.query<{
                 animeId: string;
                 snapshotTitle: string | null;
                 snapshotCover: string | null;
@@ -2037,7 +2041,7 @@ export async function executeGetComments(
   const missingCommentAnimeIds = distinctAnimeIds.filter((id) => !catalogById.has(id));
   const commentMetaMap =
     missingCommentAnimeIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, missingCommentAnimeIds)
+      ? await resolveCatalogMetadataMap(catalogSql, missingCommentAnimeIds)
       : new Map();
 
   const total = Number(countRows[0]?.total || 0);
@@ -2107,7 +2111,9 @@ export const getMyComments = createServerFn({
   .middleware([authMiddleware])
   .validator((d?: { page?: number; limit?: number }) => d)
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const [sql, commentsSql, profileSql, catalogSql] = await Promise.all([
+      getCore2Sql(), getCommentsSql(), getProfileSql(), getCatalogSql(),
+    ]);
     return executeGetComments(
       sql,
       context.userId,
@@ -2115,6 +2121,9 @@ export const getMyComments = createServerFn({
       true,
       data?.page ?? 1,
       data?.limit ?? 15,
+      commentsSql,
+      profileSql,
+      catalogSql,
     );
   });
 
@@ -2134,8 +2143,10 @@ export const getPublicComments = createServerFn({
       throw new Error("Usuário não informado.");
     }
 
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    const privacy = await evaluateUserPrivacy(sql, userId, viewerUserId);
+    const [sql, commentsSql, profileSql, catalogSql] = await Promise.all([
+      getCore2Sql(), getCommentsSql(), getProfileSql(), getCatalogSql(),
+    ]);
+    const privacy = await evaluateUserPrivacy(sql, userId, viewerUserId, undefined, undefined, profileSql);
     if (!privacy.canViewComments) {
       throw new Error("Os comentários deste perfil são privados.");
     }
@@ -2147,6 +2158,9 @@ export const getPublicComments = createServerFn({
       privacy.isOwner,
       data?.page ?? 1,
       data?.limit ?? 15,
+      commentsSql,
+      profileSql,
+      catalogSql,
     );
   });
 
