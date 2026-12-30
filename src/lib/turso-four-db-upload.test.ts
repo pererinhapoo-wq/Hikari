@@ -401,8 +401,8 @@ test("catalog show_in_recent is compatible when ALTER TABLE appends the column",
     '"show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0,1)), "createdAt" TEXT NOT NULL',
   );
   const actual = base.replace(
-    '\\n  )',
-    ', "show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0, 1))\\n  )',
+    '\n  )',
+    ', "show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0, 1))\n  )',
   );
   const diff = compareSchemaObjects(
     "hikari-catalog-principal",
