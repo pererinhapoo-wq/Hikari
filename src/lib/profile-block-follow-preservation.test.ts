@@ -550,12 +550,12 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     );
 
     // 4. A desbloqueia B (somente remove de user_block)
-    const unblockRes = await executeUnblockUser(coreSql, userA, userB);
+    const unblockRes = await executeUnblockUser(coreSql, userA, userB, socialSql);
     assert.equal(unblockRes.success, true);
 
-    const blockStatusAfter = await executeGetUserBlockStatus(coreSql, userA, userB);
+    const blockStatusAfter = await executeGetUserBlockStatus(socialSql, userA, userB);
     assert.equal(blockStatusAfter.isBlocked, false);
-    assert.equal((await executeGetMyBlockedUsers(coreSql, userA, profileSql)).length, 0);
+    assert.equal((await executeGetMyBlockedUsers(socialSql, userA, profileSql)).length, 0);
 
     // 5. Após desbloqueio: os dois relacionamentos reaparecem automaticamente em TODAS as 10 superfícies
     const profAAfter = await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql);
@@ -710,7 +710,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal((await executeGetProfile(coreSql, userB, socialSql, undefined, profileSql)).followersCount, 0);
     assert.equal((await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql)).followingCount, 0);
 
-    await executeUnblockUser(coreSql, userA, userB);
+    await executeUnblockUser(coreSql, userA, userB, socialSql);
 
     const profA = await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql);
     const profB = await executeGetProfile(coreSql, userB, socialSql, undefined, profileSql);
@@ -735,7 +735,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal(await countRawFollows(userA, userB), 0);
 
     await executeBlockUser(coreSql, userA, userB, socialSql);
-    await executeUnblockUser(coreSql, userA, userB);
+    await executeUnblockUser(coreSql, userA, userB, socialSql);
     assert.equal(await countRawFollows(userA, userB), 0);
     assert.equal(
       (await executeGetUserRelationship(coreSql, userA, userB, socialSql, profileSql)).isFollowing,
@@ -753,7 +753,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal(await countRawFollows(userA, userB), 0);
     assert.equal(await countRawFollows(userB, userA), 0);
 
-    await executeUnblockUser(coreSql, userA, userB);
+    await executeUnblockUser(coreSql, userA, userB, socialSql);
 
     const relAfter = await executeGetUserRelationship(coreSql, userA, userB, socialSql, profileSql);
     assert.equal(relAfter.isFollowing, false);
@@ -774,17 +774,17 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     await executeBlockUser(coreSql, userB, userA, socialSql);
 
     // A tenta "desbloquear" B -> não apaga o bloqueio criado por B
-    await executeUnblockUser(coreSql, userA, userB);
-    const statusStillBlocked = await executeGetUserBlockStatus(coreSql, userA, userB);
+    await executeUnblockUser(coreSql, userA, userB, socialSql);
+    const statusStillBlocked = await executeGetUserBlockStatus(socialSql, userA, userB);
     assert.equal(statusStillBlocked.isBlocked, true);
     assert.equal(statusStillBlocked.isBlockedByTarget, true);
     assert.equal((await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql)).followersCount, 0);
     assert.equal((await executeGetProfile(coreSql, userB, socialSql, undefined, profileSql)).followersCount, 0);
 
     // B desbloqueia A -> vínculos preservados voltam normalmente
-    await executeUnblockUser(coreSql, userB, userA);
+    await executeUnblockUser(coreSql, userB, userA, socialSql);
     assert.equal(
-      (await executeGetUserBlockStatus(coreSql, userA, userB)).isBlocked,
+      (await executeGetUserBlockStatus(socialSql, userA, userB)).isBlocked,
       false,
     );
     assert.equal((await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql)).followersCount, 1);
@@ -795,18 +795,18 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     // Bloqueio mútuo: A bloqueia B e B bloqueia A -> B desbloquear A não libera até A também desbloquear B
     await executeBlockUser(coreSql, userA, userB, socialSql);
     await executeBlockUser(coreSql, userB, userA, socialSql);
-    await executeUnblockUser(coreSql, userB, userA);
+    await executeUnblockUser(coreSql, userB, userA, socialSql);
 
     assert.equal(
-      (await executeGetUserBlockStatus(coreSql, userA, userB)).isBlocked,
+      (await executeGetUserBlockStatus(socialSql, userA, userB)).isBlocked,
       true,
     );
     assert.equal((await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql)).followersCount, 0);
     assert.equal((await executeGetProfile(coreSql, userB, socialSql, undefined, profileSql)).followersCount, 0);
 
-    await executeUnblockUser(coreSql, userA, userB);
+    await executeUnblockUser(coreSql, userA, userB, socialSql);
     assert.equal(
-      (await executeGetUserBlockStatus(coreSql, userA, userB)).isBlocked,
+      (await executeGetUserBlockStatus(socialSql, userA, userB)).isBlocked,
       false,
     );
     assert.equal((await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql)).followersCount, 1);
@@ -904,7 +904,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal(notifC.isFollowingActor, true);
 
     // Após desbloqueio, solicitação pendente que existia antes NÃO volta; apenas user_follow legítimo (B→A) volta
-    await executeUnblockUser(coreSql, userA, userB);
+    await executeUnblockUser(coreSql, userA, userB, socialSql);
     assert.equal(
       (await executeGetReceivedFollowRequestsCount(coreSql, userB, socialSql)).count,
       0,
