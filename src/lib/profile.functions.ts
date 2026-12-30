@@ -3857,12 +3857,8 @@ export const blockTargetSchema = z.object({
  */
 /**
  * Ativa o bloqueio no SOCIAL antes de limpar follows e solicitações.
- * SOCIAL é a fonte autoritativa do estado e da geração.
- */
-/**
- * Ativa o bloqueio no SOCIAL antes de limpar follows e solicitações.
- * CORE é mantido temporariamente apenas para validar a identidade do alvo e
- * para a ponte de notificações legadas; a fonte de verdade do bloqueio é SOCIAL.
+ * CORE permanece temporariamente apenas para validar a identidade do alvo e
+ * entregar notificações legadas; a fonte de verdade do bloqueio é SOCIAL.
  */
 export async function executeBlockUser(
   coreSql: Sql,
