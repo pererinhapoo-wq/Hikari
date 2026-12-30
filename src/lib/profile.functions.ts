@@ -3875,10 +3875,9 @@ export async function executeBlockUser(
     throw new Error("Você não pode bloquear este usuário.");
   }
 
-  const targetRows = await coreSql<{ id: string }>`
-    SELECT "id" FROM "user" WHERE "id" = ${cleanTarget} LIMIT 1
-  `;
-  if (!targetRows[0]) throw new Error("Usuário alvo não encontrado.");
+  // Perfil do alvo é confirmado no PROFILE; não consultar CORE.user para isso.
+  const targetProfile = await fetchProfileByUserId(cleanTarget);
+  if (!targetProfile) throw new Error("Usuário alvo não encontrado.");
 
   const socialSql = socialSqlOverride ?? (await getSocialSql());
   const preExistingFollows = await capturePreBlockFollowWatermark(
