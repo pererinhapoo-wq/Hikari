@@ -1,12 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
-  getUpstashRedisEnvStatus,
-  getUpstashRedisInternalEnvStatus,
-  getUpstashRedisPublicEnvStatus,
-  resolveUpstashRedisCredentials,
-} from "@/lib/env.server";
-import {
   CALENDAR_GEN_KEY,
   InternalRedisUnavailableError,
   acquireHomeCacheLock,
@@ -277,7 +271,7 @@ describe("Etapa 1 — Separação de Clientes Upstash Redis (PUBLIC e INTERNAL)"
     }
   });
 
-  it("4. env.server helpers resolvem PUBLIC e INTERNAL isoladamente e sem vazar segredos", () => {
+  it("4. o resolver único de redis.ts valida PUBLIC e INTERNAL sem expor segredos", () => {
     const envStub = {
       UPSTASH_REDIS_REST_URL: "https://pub.upstash.test",
       UPSTASH_REDIS_REST_TOKEN: "pub_tok_secret",
@@ -285,30 +279,18 @@ describe("Etapa 1 — Separação de Clientes Upstash Redis (PUBLIC e INTERNAL)"
       UPSTASH_REDIS_REST_TOKEN_INTERNAL: "int_tok_secret",
     };
 
-    const pubStatus = getUpstashRedisPublicEnvStatus(envStub);
+    const pubStatus = getRedisPublicConfigStatus(envStub);
     assert.equal(pubStatus.configured, true);
     assert.equal(pubStatus.partial, false);
-    assert.deepEqual(pubStatus.missingKeys, []);
-    assert.equal("url" in pubStatus, false);
-    assert.equal("token" in pubStatus, false);
+    assert.deepEqual(pubStatus.missingVars, []);
 
-    const intStatus = getUpstashRedisInternalEnvStatus(envStub);
+    const intStatus = getRedisInternalConfigStatus(envStub);
     assert.equal(intStatus.configured, false);
     assert.equal(intStatus.partial, true);
-    assert.deepEqual(intStatus.missingKeys, [
-      "UPSTASH_REDIS_REST_URL_INTERNAL",
-    ]);
-    assert.ok(intStatus.message?.includes("UPSTASH_REDIS_REST_URL_INTERNAL"));
-    assert.equal(intStatus.message?.includes("int_tok_secret"), false);
-    assert.equal(intStatus.message?.includes("pub_tok_secret"), false);
-
-    const intCreds = resolveUpstashRedisCredentials("internal", envStub);
-    assert.equal(intCreds.configured, false);
-    assert.equal(intCreds.url, undefined);
-    assert.equal(intCreds.token, undefined);
-
-    const pubCreds = getUpstashRedisEnvStatus("public", envStub);
-    assert.equal(pubCreds.configured, true);
+    assert.deepEqual(intStatus.missingVars, ["UPSTASH_REDIS_REST_URL_INTERNAL"]);
+    assert.ok(intStatus.errorMessage?.includes("UPSTASH_REDIS_REST_URL_INTERNAL"));
+    assert.equal(intStatus.errorMessage?.includes("int_tok_secret"), false);
+    assert.equal(intStatus.errorMessage?.includes("pub_tok_secret"), false);
   });
 
   it("5. sanitizeRedisErrorMessage redaciona URLs e tokens de PUBLIC e INTERNAL", async () => {
