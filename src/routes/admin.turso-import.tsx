@@ -1431,7 +1431,7 @@ function AdminTursoImportPage() {
             <div className="space-y-1">
               <div className="flex justify-between gap-2 text-xs text-white/70">
                 <span>{catalogOnlyProgress.message}</span>
-                <span>{catalogOnlyProgress.percent}%</span>
+                <span>{catalogOnlyProgress.totalRowsAllDbs > 0 ? Math.round((catalogOnlyProgress.uploadedRowsAllDbs / catalogOnlyProgress.totalRowsAllDbs) * 100) : 0}%</span>
               </div>
               <div className="h-2 overflow-hidden rounded-full bg-white/10">
                 <div className="h-full bg-sky-400 transition-all" style={{ width: `${catalogOnlyProgress.percent}%` }} />
