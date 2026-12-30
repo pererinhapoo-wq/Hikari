@@ -3,6 +3,7 @@ import { authMiddleware } from "@/lib/auth/middleware";
 import { getProfileSql } from "@/lib/profile-db";
 import { getCatalogSql } from "@/lib/catalog-db";
 import { getEpisodeSql } from "@/lib/episode-db";
+import type { Sql } from "@/lib/db";
 import {
   startEpisodeSessionSchema,
   heartbeatEpisodeProgressSchema,
@@ -25,18 +26,36 @@ import {
   resolveEquivalentEpisodeIdsFromDb,
 } from "@/lib/anime-identity";
 
+export interface PlaybackDatabaseOverrides {
+  profileSqlOverride?: Sql;
+  catalogSqlOverride?: Sql;
+  episodesSqlOverride?: Sql;
+}
+
+async function getPlaybackDatabases(overrides?: PlaybackDatabaseOverrides): Promise<{
+  profileSql: Sql;
+  catalogSql: Sql;
+  episodesSql: Sql;
+}> {
+  const [profileSql, catalogSql, episodesSql] = await Promise.all([
+    overrides?.profileSqlOverride ?? getProfileSql(),
+    overrides?.catalogSqlOverride ?? getCatalogSql(),
+    overrides?.episodesSqlOverride ?? getEpisodeSql(),
+  ]);
+  return { profileSql, catalogSql, episodesSql };
+}
+
 /**
  * Executa o início de sessão de reprodução para um usuário autenticado.
  */
 export async function executeStartEpisodeSession(
   userId: string,
   data: StartEpisodeSessionInput,
+  dbOverrides?: PlaybackDatabaseOverrides,
 ): Promise<StartEpisodeSessionResponse> {
   const { animeId, episodeId, episodeNumber, duration, animeSnapshot } = data;
 
-  const sql = await getProfileSql();
-  const catalogSql = await getCatalogSql();
-  const episodesSql = await getEpisodeSql();
+  const { profileSql: sql, catalogSql, episodesSql } = await getPlaybackDatabases(dbOverrides);
 
   // Resolve animeId canônico e consolida eventuais duplicatas existentes
   const resolved = await resolveAndConsolidateTrackingTarget(
@@ -276,6 +295,7 @@ export const startEpisodeSession = createServerFn({
 export async function executeHeartbeatEpisodeProgress(
   userId: string,
   data: HeartbeatEpisodeProgressInput,
+  dbOverrides?: PlaybackDatabaseOverrides,
 ): Promise<HeartbeatEpisodeProgressResponse> {
   const {
     animeId,
@@ -289,9 +309,7 @@ export async function executeHeartbeatEpisodeProgress(
     isSeeking = false,
   } = data;
 
-  const sql = await getProfileSql();
-  const catalogSql = await getCatalogSql();
-  const episodesSql = await getEpisodeSql();
+  const { profileSql: sql, catalogSql, episodesSql } = await getPlaybackDatabases(dbOverrides);
 
   const resolvedTarget = await resolveAndConsolidateTrackingTarget(
     sql,
@@ -680,12 +698,11 @@ export const heartbeatEpisodeProgress = createServerFn({
 export async function executeGetEpisodeProgress(
   userId: string,
   data: GetEpisodeProgressInput,
+  dbOverrides?: PlaybackDatabaseOverrides,
 ): Promise<EpisodeProgressRecord | null> {
   const { animeId, episodeId } = data;
 
-  const sql = await getProfileSql();
-  const catalogSql = await getCatalogSql();
-  const episodesSql = await getEpisodeSql();
+  const { profileSql: sql, catalogSql, episodesSql } = await getPlaybackDatabases(dbOverrides);
   const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId, undefined, catalogSql);
   const epResolved = await resolveEquivalentEpisodeIdsFromDb(
     sql,
@@ -777,12 +794,11 @@ export const getEpisodeProgress = createServerFn({
 export async function executeClearEpisodeProgress(
   userId: string,
   data: ClearEpisodeProgressInput,
+  dbOverrides?: PlaybackDatabaseOverrides,
 ): Promise<ClearEpisodeProgressResponse> {
   const { animeId, episodeId } = data;
 
-  const sql = await getProfileSql();
-  const catalogSql = await getCatalogSql();
-  const episodesSql = await getEpisodeSql();
+  const { profileSql: sql, catalogSql, episodesSql } = await getPlaybackDatabases(dbOverrides);
   const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId, undefined, catalogSql);
   const epResolved = await resolveEquivalentEpisodeIdsFromDb(
     sql,
