@@ -28,7 +28,7 @@ import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import {
   getSocialSql,
   assertTransactionalSocialOverride,
-  readSocialDatabaseUrl,
+  withSocialTransaction,
 } from "@/lib/social-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getCatalogSql } from "@/lib/catalog-db";
@@ -63,14 +63,8 @@ import {
   socialAcceptFollowRequest,
   socialRejectFollowRequest,
   socialRemoveFollower,
-  syncSocialBlockFenceOnUnblock,
+  socialClearFollowRequestsOnBlock,
 } from "@/lib/social-mutations";
-import {
-  dispatchCoreBlockOutboxEventById,
-  parsePreExistingFollowsFromPayload,
-  recordCoreBlockWithOutboxInCoreTx,
-  recordCoreUnblockInCoreTx,
-} from "@/lib/core-block-outbox";
 import {
   socialOperationIdSchema,
   validateSocialOperationId,
@@ -524,18 +518,23 @@ export async function evaluateUserPrivacy(
   let isBlockedByTarget = false;
 
   if (viewerUserId) {
-    const blockRows = await sql<{
+    const privacySocialSql = socialSqlOverride ?? (await getSocialSql());
+    const blockRows = await privacySocialSql<{
       isBlockedByOwner: boolean;
       isBlockedByViewer: boolean;
     }>`
       select
         exists (
-          select 1 from "user_block"
-          where "blockerId" = ${ownerUserId} and "blockedId" = ${viewerUserId}
+          select 1 from "social_block_fences"
+          where "blockerId" = ${ownerUserId}
+            and "blockedId" = ${viewerUserId}
+            and "active" = true
         ) as "isBlockedByOwner",
         exists (
-          select 1 from "user_block"
-          where "blockerId" = ${viewerUserId} and "blockedId" = ${ownerUserId}
+          select 1 from "social_block_fences"
+          where "blockerId" = ${viewerUserId}
+            and "blockedId" = ${ownerUserId}
+            and "active" = true
         ) as "isBlockedByViewer"
     `;
 
@@ -546,8 +545,7 @@ export async function evaluateUserPrivacy(
 
     if (!isBlocked) {
       try {
-        const socialSql = socialSqlOverride ?? (await getSocialSql());
-        isFollower = await socialIsFollowing(socialSql, viewerUserId, ownerUserId);
+        isFollower = await socialIsFollowing(privacySocialSql, viewerUserId, ownerUserId);
       } catch {
         isFollower = false;
       }
@@ -790,16 +788,16 @@ export async function executeGetProfile(
   profileSqlOverride?: Sql,
 ): Promise<UserProfile> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
   const [initialRow, commentCount, blockedSet] = await Promise.all([
     queryMainUserProfileRow(sql, userId, profileSql),
     getSafeUserCommentCount(userId, commentsSqlOverride),
-    getBlockedUserIds(sql, userId),
+    getBlockedUserIds(socialSql, userId),
   ]);
 
   let followersCount: number;
   let followingCount: number;
   try {
-    const socialSql = socialSqlOverride ?? (await getSocialSql());
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount] = await Promise.all([
       socialCountFollowers(socialSql, userId, blockedList),
@@ -1288,6 +1286,7 @@ export async function executeGetPublicProfile(
     viewerUserId && !privacy.isOwner && !privacy.isBlocked,
   );
   const checkViewerAdmin = Boolean(viewerUserId && !privacy.isOwner);
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
 
   const [coreMetaRows, commentCount, blockedSet] = await Promise.all([
     sql<{
@@ -1319,7 +1318,7 @@ export async function executeGetPublicProfile(
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
-    getMutualBlockedUserIds(sql, row.userId, viewerUserId),
+    getMutualBlockedUserIds(socialSql, row.userId, viewerUserId),
   ]);
 
   let followersCount = 0;
@@ -1328,7 +1327,6 @@ export async function executeGetPublicProfile(
   let isFollowedBy = false;
 
   try {
-    const socialSql = socialSqlOverride ?? (await getSocialSql());
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
@@ -1440,6 +1438,7 @@ export async function executeGetPublicProfileBundle(
   const checkPending = Boolean(viewerUserId && !privacy.isFollower && !privacy.isBlocked);
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
   const checkViewerAdmin = Boolean(viewerUserId);
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
 
   let trackingStatsFailed = false;
   let favoritesFailed = false;
@@ -1474,7 +1473,7 @@ export async function executeGetPublicProfileBundle(
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
-    getMutualBlockedUserIds(sql, row.userId, viewerUserId),
+    getMutualBlockedUserIds(socialSql, row.userId, viewerUserId),
     canFetchTracking
       ? (async () => {
           const trackingProfileSql = profileSqlOverride ?? sql;
@@ -1514,7 +1513,6 @@ export async function executeGetPublicProfileBundle(
   let isFollowedBy = false;
 
   try {
-    const socialSql = socialSqlOverride ?? (await getSocialSql());
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
@@ -1748,12 +1746,11 @@ export async function executeGetProfileFollowers(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  // 1. CORE: Buscar usuários bloqueados
-  const blockedSet = await getBlockedUserIds(sql, currentUserId);
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const blockedSet = await getBlockedUserIds(socialSql, currentUserId);
   const blockedList = Array.from(blockedSet);
 
-  // 2. SOCIAL: Contagem e IDs paginados dos seguidores
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  // SOCIAL: Contagem e IDs paginados dos seguidores
   const [total, followerRows] = await Promise.all([
     socialCountFollowers(socialSql, currentUserId, blockedList),
     socialGetFollowerIds(socialSql, currentUserId, blockedList, safeLimit, offset),
@@ -1850,12 +1847,11 @@ export async function executeGetProfileFollowing(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  // 1. CORE: Buscar usuários bloqueados
-  const blockedSet = await getBlockedUserIds(sql, currentUserId);
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const blockedSet = await getBlockedUserIds(socialSql, currentUserId);
   const blockedList = Array.from(blockedSet);
 
-  // 2. SOCIAL: Contagem e IDs paginados de quem o usuário segue
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  // SOCIAL: Contagem e IDs paginados de quem o usuário segue
   const [total, followingRows] = await Promise.all([
     socialCountFollowing(socialSql, currentUserId, blockedList),
     socialGetFollowingIds(socialSql, currentUserId, blockedList, safeLimit, offset),
@@ -2718,15 +2714,14 @@ export async function executeGetPublicProfileFollowers(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  // 1. CORE: Usuários bloqueados mútuos envolvendo target e viewer
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
   const [blockedSet, viewerBlockedSet] = await Promise.all([
-    getMutualBlockedUserIds(sql, targetUserId, viewerUserId),
-    viewerUserId ? getBlockedUserIds(sql, viewerUserId) : Promise.resolve(new Set<string>()),
+    getMutualBlockedUserIds(socialSql, targetUserId, viewerUserId),
+    viewerUserId ? getBlockedUserIds(socialSql, viewerUserId) : Promise.resolve(new Set<string>()),
   ]);
   const blockedList = Array.from(blockedSet);
 
-  // 2. SOCIAL: Contagem e IDs paginados dos seguidores
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  // SOCIAL: Contagem e IDs paginados dos seguidores
   const [total, followerRows] = await Promise.all([
     socialCountFollowers(socialSql, targetUserId, blockedList),
     socialGetFollowerIds(socialSql, targetUserId, blockedList, safeLimit, offset),
@@ -2843,15 +2838,14 @@ export async function executeGetPublicProfileFollowing(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  // 1. CORE: Bloqueados
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
   const [blockedSet, viewerBlockedSet] = await Promise.all([
-    getMutualBlockedUserIds(sql, targetUserId, viewerUserId),
-    viewerUserId ? getBlockedUserIds(sql, viewerUserId) : Promise.resolve(new Set<string>()),
+    getMutualBlockedUserIds(socialSql, targetUserId, viewerUserId),
+    viewerUserId ? getBlockedUserIds(socialSql, viewerUserId) : Promise.resolve(new Set<string>()),
   ]);
   const blockedList = Array.from(blockedSet);
 
-  // 2. SOCIAL: Contagem e IDs paginados de quem target segue
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  // SOCIAL: Contagem e IDs paginados de quem target segue
   const [total, followingRows] = await Promise.all([
     socialCountFollowing(socialSql, targetUserId, blockedList),
     socialGetFollowingIds(socialSql, targetUserId, blockedList, safeLimit, offset),
@@ -3523,19 +3517,22 @@ export async function executeGetUserRelationship(
     };
   }
 
-  // Bloqueio mútuo e direcional em CORE
-  const blockRows = await sql<{
+  // Bloqueio mútuo e direcional no SOCIAL
+  const relationshipSocialSql = socialSqlOverride ?? (await getSocialSql());
+  const blockRows = await relationshipSocialSql<{
     isBlockedByMe: boolean;
     isBlockedByTarget: boolean;
   }>`
     select
       exists (
-        select 1 from "user_block"
+        select 1 from "social_block_fences"
         where "blockerId" = ${viewerId} and "blockedId" = ${targetId}
+          and "active" = true
       ) as "isBlockedByMe",
       exists (
-        select 1 from "user_block"
+        select 1 from "social_block_fences"
         where "blockerId" = ${targetId} and "blockedId" = ${viewerId}
+          and "active" = true
       ) as "isBlockedByTarget"
   `;
   const isBlockedByMe = Boolean(blockRows[0]?.isBlockedByMe);
@@ -3561,7 +3558,7 @@ export async function executeGetUserRelationship(
   }
 
   // Consultas ao SOCIAL
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const socialSql = relationshipSocialSql;
   const [isFollowing, isFollowedBy, hasPendingRequestFromViewer, hasPendingRequestToViewer] =
     await Promise.all([
       socialIsFollowing(socialSql, viewerId, targetId),
