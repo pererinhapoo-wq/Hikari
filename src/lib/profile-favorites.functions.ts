@@ -1611,6 +1611,48 @@ async function resolveProfileFavoritesForUser(
     character: byId(characters), studio: byId(studios),
     company: byId(companies), person: byId(people),
   };
+  const [characterRoles, staffRoles, voiceActorRoles] = await Promise.all([
+    entityIds.character.length ? catalogSql.query<{ characterId: string; subtitle: string }>(
+      `SELECT DISTINCT ON (ac."characterId") ac."characterId",
+        CASE WHEN ac."role" = 'main' THEN 'Protagonista'
+             WHEN ac."role" = 'supporting' THEN 'Secundário'
+             ELSE 'Personagem' END AS subtitle
+       FROM "anime_character" ac
+       LEFT JOIN "catalog_anime" ca ON ca."id" = ac."animeId"
+       WHERE ac."characterId" = ANY($1::text[])
+       ORDER BY ac."characterId",
+         CASE WHEN ca."id" IS NOT NULL AND ca."archived_at" IS NULL THEN 0 ELSE 1 END,
+         CASE ac."role" WHEN 'main' THEN 0 WHEN 'supporting' THEN 1 ELSE 2 END,
+         COALESCE(ca."updatedAt", ac."createdAt") DESC, ac."animeId" ASC`,
+      [entityIds.character],
+    ) : [],
+    entityIds.person.length ? catalogSql.query<{ personId: string; subtitle: string }>(
+      `SELECT DISTINCT ON (ans."personId") ans."personId", ans."role" AS subtitle
+       FROM "anime_staff" ans
+       LEFT JOIN "catalog_anime" ca ON ca."id" = ans."animeId"
+       WHERE ans."personId" = ANY($1::text[])
+       ORDER BY ans."personId",
+         CASE WHEN ca."id" IS NOT NULL AND ca."archived_at" IS NULL THEN 0 ELSE 1 END,
+         COALESCE(ca."updatedAt", ans."createdAt") DESC, ans."role" ASC, ans."animeId" ASC`,
+      [entityIds.person],
+    ) : [],
+    entityIds.person.length ? catalogSql.query<{ personId: string; subtitle: string }>(
+      `SELECT DISTINCT ON (cva."personId") cva."personId",
+         'Dublador(a) (' || cva."language" || ')' AS subtitle
+       FROM "character_voice_actor" cva
+       LEFT JOIN "catalog_anime" ca ON ca."id" = cva."animeId"
+       WHERE cva."personId" = ANY($1::text[])
+       ORDER BY cva."personId",
+         CASE WHEN ca."id" IS NOT NULL AND ca."archived_at" IS NULL THEN 0 ELSE 1 END,
+         CASE WHEN LOWER(cva."language") LIKE '%portugu%' OR LOWER(cva."language") LIKE '%pt%' THEN 0
+              WHEN LOWER(cva."language") LIKE '%japan%' THEN 1 ELSE 2 END,
+         COALESCE(ca."updatedAt", cva."createdAt") DESC, cva."animeId" ASC`,
+      [entityIds.person],
+    ) : [],
+  ]);
+  const characterRoleMap = byId(characterRoles.map(row => ({id: row.characterId, subtitle: row.subtitle})));
+  const staffRoleMap = byId(staffRoles.map(row => ({id: row.personId, subtitle: row.subtitle})));
+  const voiceActorRoleMap = byId(voiceActorRoles.map(row => ({id: row.personId, subtitle: row.subtitle})));
 
   const animeResolvedItems: ProfileFavoriteItem[] = [];
   const filterMeta = targetIdFilter ? resolvedMetaMap.get(targetIdFilter) : undefined;
@@ -1659,12 +1701,18 @@ async function resolveProfileFavoritesForUser(
   }
 
   const nonAnimeItems: ProfileFavoriteItem[] = [];
+  const seenNonAnime = new Set<string>();
   for (const row of favoriteRows) {
     if (row.targetType === "anime") continue;
     if (targetIdFilter && targetTypeFilter && row.targetType === targetTypeFilter && row.targetId !== targetIdFilter) continue;
     const entity = entityMaps[row.targetType as keyof typeof entityMaps].get(row.targetId);
     const snapshot = parseReadSnapshot(row.animeSnapshot) as Record<string, any> | null;
     const title = entity?.name || snapshot?.name || "Sem título";
+    const entityKey = `${row.targetType}:${row.targetId}`;
+    const titleKey = `${row.targetType}:${title.toLowerCase().trim()}`;
+    if (seenNonAnime.has(entityKey) || (title !== "Sem título" && seenNonAnime.has(titleKey))) continue;
+    seenNonAnime.add(entityKey);
+    if (title !== "Sem título") seenNonAnime.add(titleKey);
     const image = row.targetType === "studio"
       ? resolveStudioProfileImage({id:row.targetId,name:title,dbLogoUrl:entity?.logoUrl ?? snapshot?.logoUrl ?? null}).src
       : entity?.imageUrl ?? entity?.logoUrl ?? snapshot?.imageUrl ?? null;
@@ -1674,7 +1722,15 @@ async function resolveProfileFavoritesForUser(
       nativeTitle:entity?.nativeName ?? snapshot?.nativeName ?? null,
       image,banner:null,
       description:entity?.description ?? entity?.biography ?? snapshot?.description ?? snapshot?.biography ?? null,
-      subtitle:row.targetType === "studio" && entity?.establishedYear ? `Fundado em ${entity.establishedYear}` : row.targetType === "company" ? entity?.website ?? null : null,
+      subtitle:row.targetType === "character"
+        ? characterRoleMap.get(row.targetId)?.subtitle ?? "Personagem"
+        : row.targetType === "studio" && entity?.establishedYear
+          ? `Fundado em ${entity.establishedYear}`
+          : row.targetType === "company"
+            ? entity?.website ?? null
+            : row.targetType === "person"
+              ? staffRoleMap.get(row.targetId)?.subtitle ?? voiceActorRoleMap.get(row.targetId)?.subtitle ?? entity?.biography ?? "Produção & Elenco"
+              : null,
       userScore:null,
     });
   }
