@@ -1551,7 +1551,7 @@ function AdminTursoImportPage() {
                           "",
                           "ENCONTRADO NO TURSO",
                           detail.actualSql || "(SQL remoto não recebido)",
-                        ].join("\\n")}
+                        ].join("\n")}
                         className="mt-2 w-full rounded-md border border-white/10 bg-black/40 p-2 font-mono text-[11px] leading-relaxed text-white/85 whitespace-pre overflow-auto"
                       />
                     </details>
