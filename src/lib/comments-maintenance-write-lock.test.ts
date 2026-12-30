@@ -212,6 +212,26 @@ async function assertStructured503(res: Response): Promise<void> {
   assert.ok(typeof payload.message === "string" && payload.message.length > 0);
 }
 
+async function createIsolatedSocialDatabase(): Promise<{
+  socialPg: PGlite;
+  socialSql: Sql;
+}> {
+  const socialPg = new PGlite();
+  await socialPg.exec(`
+    CREATE TABLE "social_block_fences" (
+      "blockerId" text NOT NULL,
+      "blockedId" text NOT NULL,
+      "lastProcessedGeneration" bigint NOT NULL DEFAULT 0,
+      "active" boolean NOT NULL DEFAULT false,
+      "lastBlockOperationId" varchar(128),
+      "updatedAt" timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY ("blockerId", "blockedId")
+    );
+  `);
+  const wrapped = wrapPGliteWithSpy(socialPg);
+  return { socialPg, socialSql: wrapped.sql };
+}
+
 describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
   const runTag = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const userId = `cmaint-u1-${runTag}`;
@@ -235,6 +255,8 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
   let resetCommentQueries: () => void;
   let profilePg: PGlite;
   let profileSql: Sql;
+  let socialPg: PGlite;
+  let socialSql: Sql;
 
   before(async () => {
     const coreSql = await getSql();
@@ -265,6 +287,10 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     const wrappedProfile = wrapPGliteWithSpy(isolatedProfilePg);
     profilePg = isolatedProfilePg;
     profileSql = wrappedProfile.sql;
+
+    const isolatedSocial = await createIsolatedSocialDatabase();
+    socialPg = isolatedSocial.socialPg;
+    socialSql = isolatedSocial.socialSql;
 
     for (const u of [
       { id: userId, name: "Autor Manut", nick: `cm1_${runTag.slice(-5)}`, role: "user" },
@@ -393,6 +419,9 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     if (profilePg) {
       await profilePg.close();
     }
+    if (socialPg) {
+      await socialPg.close();
+    }
   });
 
   it("1. Manutenção desligada -> escritas normais em comentários, likes, moderação/denúncias e typing funcionam", async () => {
@@ -415,6 +444,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -440,6 +470,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -458,6 +489,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -481,6 +513,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -498,6 +531,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -541,6 +575,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -586,6 +621,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -606,6 +642,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -649,6 +686,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
         }),
         {
           getSql: async () => spyCoreSql,
+          getSocialSql: async () => socialSql,
           getCommentsSql: async () => commentsSql,
           getProfileSql: async () => profileSql,
           evaluateGate: async () => ALLOW_GATE,
@@ -695,6 +733,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -714,6 +753,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -751,6 +791,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -766,6 +807,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       ),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -791,6 +833,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       ),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -994,6 +1037,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       ),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1011,6 +1055,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       ),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1098,6 +1143,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1121,6 +1167,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1137,6 +1184,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
         resolveUser: async () => null,
@@ -1156,6 +1204,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         assertSameSite: () => {},
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -1172,6 +1221,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -1189,6 +1239,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1213,6 +1264,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getSocialSql: async () => socialSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
