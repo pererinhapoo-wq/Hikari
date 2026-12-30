@@ -2184,435 +2184,304 @@ export async function executeGetUserActivities(
     includeCount?: boolean;
     preview?: boolean;
     cursor?: string;
+    catalogSqlOverride?: Sql;
   },
 ): Promise<UserActivitiesResponse> {
-  const isOwner =
-    typeof permissionsOrIsOwner === "boolean"
-      ? permissionsOrIsOwner
-      : Boolean(permissionsOrIsOwner.isOwner);
-  const canViewLists =
-    typeof permissionsOrIsOwner === "boolean"
-      ? permissionsOrIsOwner
-      : Boolean(permissionsOrIsOwner.canViewLists ?? isOwner);
-  const canViewFavorites =
-    typeof permissionsOrIsOwner === "boolean"
-      ? permissionsOrIsOwner
-      : Boolean(permissionsOrIsOwner.canViewFavorites ?? isOwner);
+  const isOwner = typeof permissionsOrIsOwner === "boolean"
+    ? permissionsOrIsOwner
+    : Boolean(permissionsOrIsOwner.isOwner);
+  const canViewLists = typeof permissionsOrIsOwner === "boolean"
+    ? permissionsOrIsOwner
+    : Boolean(permissionsOrIsOwner.canViewLists ?? isOwner);
+  const canViewFavorites = typeof permissionsOrIsOwner === "boolean"
+    ? permissionsOrIsOwner
+    : Boolean(permissionsOrIsOwner.canViewFavorites ?? isOwner);
 
+  const profileSql = sql;
+  const catalogSql = options?.catalogSqlOverride ?? (await getCatalogSql());
   const safePage = Math.max(1, page);
   const safeLimit = Math.max(1, Math.min(50, limit));
   const offset = (safePage - 1) * safeLimit;
-  const isPreview = Boolean(options?.preview);
-  const branchLimit = options?.cursor ? safeLimit : offset + safeLimit;
+  const cursorParts = options?.cursor?.split("_") ?? [];
+  const cursorCreatedAt = cursorParts.length >= 2 ? cursorParts[0] : null;
+  const cursorId = cursorParts.length >= 2 ? cursorParts.slice(1).join("_") : null;
+  const branchLimit = cursorCreatedAt ? safeLimit : offset + safeLimit;
 
-  // Suporte a cursor ("createdAt_id") para paginação cronológica eficiente
-  let cursorCreatedAt: string | null = null;
-  let cursorId: string | null = null;
-  if (options?.cursor) {
-    const parts = options.cursor.split("_");
-    if (parts.length >= 2) {
-      cursorCreatedAt = parts[0];
-      cursorId = parts.slice(1).join("_");
-    }
-  }
-
-  // Consulta de seleção com pushdown de LIMIT em cada branch do UNION ALL,
-  // aproveitando índices compostos e varreduras parciais limitadas
-  const selectQuery = `
-    WITH user_activities AS (
-      -- 1. Episódios assistidos exclusivos (playback ou históricos)
-      (
-        SELECT
-          'watched:' || uwe."animeId" || ':' || uwe."episodeId" || ':' || to_char(uwe."watchedAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS') AS "id",
-          'watched_episode' AS "type",
-          uwe."watchedAt" AS "createdAt",
-          'Atualizou o progresso de ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'este anime') || ' para o episódio ' || uwe."episodeNumber" || '.' AS "description",
-          uwe."animeId" AS "resourceId",
-          COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'Anime') AS "resourceTitle",
-          COALESCE(ca."cover", (uat."animeSnapshot"->>'cover'), NULL) AS "resourceCover",
-          'anime' AS "resourceType",
-          json_build_object(
-            'episodeId', uwe."episodeId",
-            'episodeNumber', uwe."episodeNumber",
-            'origin', uwe."origin",
-            'status', CASE WHEN $3::boolean = true THEN uat."status" ELSE NULL END
-          )::text AS "metadata"
-        FROM "user_watched_episode" uwe
-        LEFT JOIN "catalog_anime" ca ON ca."id" = uwe."animeId" AND ca."archived_at" IS NULL
-        LEFT JOIN "user_anime_tracking" uat ON uat."userId" = uwe."userId" AND uat."animeId" = uwe."animeId"
-        WHERE uwe."userId" = $1
-          AND (
-            $8::timestamptz IS NULL
-            OR uwe."watchedAt" < $8::timestamptz
-            OR (uwe."watchedAt" = $8::timestamptz AND ('watched:' || uwe."animeId" || ':' || uwe."episodeId" || ':' || to_char(uwe."watchedAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS')) < $9::text)
-          )
-          AND (
-            uwe."origin" = 'playback'
-            OR NOT EXISTS (
-              SELECT 1 FROM "user_anime_tracking" uat_chk
-              WHERE uat_chk."userId" = uwe."userId"
-                AND uat_chk."animeId" = uwe."animeId"
-                AND (
-                  (uat_chk."episodesWatched" = uwe."episodeNumber" AND abs(extract(epoch from (uat_chk."updatedAt" - uwe."watchedAt"))) < 10)
-                  OR (uat_chk."episodesWatched" = uwe."episodeNumber" AND abs(extract(epoch from (uat_chk."createdAt" - uwe."watchedAt"))) < 10)
-                )
-            )
-          )
-        ORDER BY uwe."watchedAt" DESC
-        LIMIT $5
-      )
-
-      UNION ALL
-
-      -- 2. Anime adicionado ao acompanhamento (consolidado)
-      (
-        SELECT
-          'tracking_add:' || uat."animeId" || ':' || to_char(uat."createdAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS') AS "id",
-          'tracking_added' AS "type",
-          uat."createdAt" AS "createdAt",
-          CASE
-            WHEN uat."status" = 'completed' THEN
-              CASE
-                WHEN uat."episodesWatched" > 0 THEN 'Completou ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || ' no episódio ' || uat."episodesWatched" || '.'
-                ELSE 'Completou ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || '.'
-              END
-            WHEN uat."status" = 'on_hold' THEN
-              CASE
-                WHEN uat."episodesWatched" > 0 THEN 'Colocou ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || ' em espera no episódio ' || uat."episodesWatched" || '.'
-                ELSE 'Colocou ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || ' em espera.'
-              END
-            WHEN uat."status" = 'dropped' THEN
-              CASE
-                WHEN uat."episodesWatched" > 0 THEN 'Abandonou ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || ' no episódio ' || uat."episodesWatched" || '.'
-                ELSE 'Abandonou ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || '.'
-              END
-            WHEN uat."status" = 'watching' THEN
-              CASE
-                WHEN uat."episodesWatched" > 0 THEN 'Atualizou o progresso de ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || ' para o episódio ' || uat."episodesWatched" || '.'
-                ELSE 'Começou a assistir ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || '.'
-              END
-            WHEN uat."status" = 'planning' THEN
-              'Adicionou ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || ' à lista de interesse.'
-            ELSE 'Atualizou acompanhamento de ' || COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'o anime') || '.'
-          END AS "description",
-          uat."animeId" AS "resourceId",
-          COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'Anime') AS "resourceTitle",
-          COALESCE(ca."cover", (uat."animeSnapshot"->>'cover'), NULL) AS "resourceCover",
-          'anime' AS "resourceType",
-          json_build_object(
-            'status', uat."status",
-            'score', uat."score",
-            'episodeNumber', uat."episodesWatched",
-            'episodesWatched', uat."episodesWatched"
-          )::text AS "metadata"
-        FROM "user_anime_tracking" uat
-        LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId" AND ca."archived_at" IS NULL
-        WHERE uat."userId" = $1
-          AND ($3::boolean = true)
-          AND (
-            $8::timestamptz IS NULL
-            OR uat."createdAt" < $8::timestamptz
-            OR (uat."createdAt" = $8::timestamptz AND ('tracking_add:' || uat."animeId" || ':' || to_char(uat."createdAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS')) < $9::text)
-          )
-        ORDER BY uat."createdAt" DESC
-        LIMIT $5
-      )
-
-      UNION ALL
-
-      -- 3. Favoritos adicionados
-      (
-        SELECT
-          'fav:' || uf."id" AS "id",
-          'favorite_added' AS "type",
-          uf."createdAt" AS "createdAt",
-          CASE uf."targetType"
-            WHEN 'anime' THEN 'Adicionou anime aos favoritos'
-            WHEN 'character' THEN 'Adicionou personagem aos favoritos'
-            WHEN 'studio' THEN 'Adicionou estúdio aos favoritos'
-            WHEN 'company' THEN 'Adicionou produtora aos favoritos'
-            WHEN 'person' THEN 'Adicionou pessoa aos favoritos'
-            ELSE 'Adicionou aos favoritos'
-          END AS "description",
-          COALESCE(uf."animeId", uf."characterId", uf."studioId", uf."companyId", uf."personId") AS "resourceId",
-          COALESCE(ca."title", (uf."animeSnapshot"->>'title'), cc."name", cs."name", cco."name", cp."name", 'Favorito') AS "resourceTitle",
-          COALESCE(ca."cover", (uf."animeSnapshot"->>'cover'), cc."imageUrl", cs."logoUrl", cco."logoUrl", cp."imageUrl", NULL) AS "resourceCover",
-          uf."targetType" AS "resourceType",
-          json_build_object(
-            'targetType', uf."targetType"
-          )::text AS "metadata"
-        FROM "user_favorite" uf
-        LEFT JOIN "catalog_anime" ca ON ca."id" = uf."animeId" AND ca."archived_at" IS NULL
-        LEFT JOIN "catalog_character" cc ON cc."id" = uf."characterId"
-        LEFT JOIN "catalog_studio" cs ON cs."id" = uf."studioId"
-        LEFT JOIN "catalog_company" cco ON cco."id" = uf."companyId"
-        LEFT JOIN "catalog_person" cp ON cp."id" = uf."personId"
-        WHERE uf."userId" = $1
-          AND ($4::boolean = true)
-          AND (
-            $8::timestamptz IS NULL
-            OR uf."createdAt" < $8::timestamptz
-            OR (uf."createdAt" = $8::timestamptz AND ('fav:' || uf."id") < $9::text)
-          )
-        ORDER BY uf."createdAt" DESC
-        LIMIT $5
-      )
-
-      UNION ALL
-
-      -- 4. Criação de lista personalizada
-      (
-        SELECT
-          'list_create:' || ucl."id" AS "id",
-          'list_created' AS "type",
-          ucl."createdAt" AS "createdAt",
-          'Criou a lista "' || ucl."title" || '"' AS "description",
-          ucl."id" AS "resourceId",
-          ucl."title" AS "resourceTitle",
-          NULL AS "resourceCover",
-          'list' AS "resourceType",
-          json_build_object(
-            'listId', ucl."id",
-            'isPublic', ucl."isPublic"
-          )::text AS "metadata"
-        FROM "user_custom_list" ucl
-        WHERE ucl."userId" = $1
-          AND ($3::boolean = true)
-          AND ($2::boolean = true OR ucl."isPublic" = true)
-          AND (
-            $8::timestamptz IS NULL
-            OR ucl."createdAt" < $8::timestamptz
-            OR (ucl."createdAt" = $8::timestamptz AND ('list_create:' || ucl."id") < $9::text)
-          )
-        ORDER BY ucl."createdAt" DESC
-        LIMIT $5
-      )
-
-      UNION ALL
-
-      -- 5. Adição de anime a uma lista personalizada
-      (
-        SELECT
-          'list_item:' || ucli."listId" || ':' || ucli."animeId" AS "id",
-          'list_item_added' AS "type",
-          ucli."addedAt" AS "createdAt",
-          'Adicionou à lista "' || ucl."title" || '"' AS "description",
-          ucli."animeId" AS "resourceId",
-          COALESCE(ca."title", (ucli."animeSnapshot"->>'title'), 'Anime') AS "resourceTitle",
-          COALESCE(ca."cover", (ucli."animeSnapshot"->>'cover'), NULL) AS "resourceCover",
-          'anime' AS "resourceType",
-          json_build_object(
-            'listId', ucl."id",
-            'listTitle', ucl."title"
-          )::text AS "metadata"
-        FROM "user_custom_list_item" ucli
-        INNER JOIN "user_custom_list" ucl ON ucl."id" = ucli."listId"
-        LEFT JOIN "catalog_anime" ca ON ca."id" = ucli."animeId" AND ca."archived_at" IS NULL
-        WHERE ucl."userId" = $1
-          AND ($3::boolean = true)
-          AND ($2::boolean = true OR ucl."isPublic" = true)
-          AND (
-            $8::timestamptz IS NULL
-            OR ucli."addedAt" < $8::timestamptz
-            OR (ucli."addedAt" = $8::timestamptz AND ('list_item:' || ucli."listId" || ':' || ucli."animeId") < $9::text)
-          )
-        ORDER BY ucli."addedAt" DESC
-        LIMIT $5
-      )
-    )
-    SELECT
-      "id",
-      "type",
-      "createdAt",
-      "description",
-      "resourceId",
-      "resourceTitle",
-      "resourceCover",
-      "resourceType",
-      "metadata"
-    FROM user_activities
-    ORDER BY "createdAt" DESC, "id" DESC
-    LIMIT $6 OFFSET $7;
-  `;
-
-  const rows = await sql.query<{
+  type ActivityRow = {
     id: string;
     type: ActivityType;
     createdAt: Date | string;
-    description: string;
     resourceId: string;
-    resourceTitle: string;
-    resourceCover: string | null;
-    resourceType: "anime" | "list" | "character" | "studio" | "company" | "person";
-    metadata: string | null;
-  }>(selectQuery, [
-    targetUserId,
-    isOwner,
-    canViewLists,
-    canViewFavorites,
-    branchLimit,
-    safeLimit,
-    cursorCreatedAt ? 0 : offset,
-    cursorCreatedAt,
-    cursorId,
+    resourceType: UserActivityItem["resourceType"];
+    rawTitle: string | null;
+    rawCover: string | null;
+    animeSnapshot: unknown;
+    metadata: Record<string, unknown>;
+    description: string;
+    listTitle?: string | null;
+  };
+  const cursorParams = [targetUserId, branchLimit, cursorCreatedAt, cursorId] as const;
+
+  const [watchedRows, trackingRows, favoriteRows, listRows, listItemRows] = await Promise.all([
+    profileSql.query<{
+      id: string; createdAt: Date | string; animeId: string; episodeId: string;
+      episodeNumber: number; origin: string; status: string | null;
+      animeSnapshot: unknown;
+    }>(
+      `SELECT
+         'watched:' || uwe."animeId" || ':' || uwe."episodeId" || ':' ||
+           to_char(uwe."watchedAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS') AS id,
+         uwe."watchedAt" AS "createdAt", uwe."animeId", uwe."episodeId",
+         uwe."episodeNumber", uwe."origin", uat."status", uat."animeSnapshot"
+       FROM "user_watched_episode" uwe
+       LEFT JOIN "user_anime_tracking" uat
+         ON uat."userId" = uwe."userId" AND uat."animeId" = uwe."animeId"
+       WHERE uwe."userId" = $1
+         AND (
+           uwe."origin" = 'playback'
+           OR NOT EXISTS (
+             SELECT 1 FROM "user_anime_tracking" uat_chk
+             WHERE uat_chk."userId" = uwe."userId"
+               AND uat_chk."animeId" = uwe."animeId"
+               AND (
+                 (uat_chk."episodesWatched" = uwe."episodeNumber" AND abs(extract(epoch from (uat_chk."updatedAt" - uwe."watchedAt"))) < 10)
+                 OR (uat_chk."episodesWatched" = uwe."episodeNumber" AND abs(extract(epoch from (uat_chk."createdAt" - uwe."watchedAt"))) < 10)
+               )
+           )
+         )
+         AND ($3::timestamptz IS NULL OR uwe."watchedAt" < $3::timestamptz
+           OR (uwe."watchedAt" = $3::timestamptz AND
+             ('watched:' || uwe."animeId" || ':' || uwe."episodeId" || ':' ||
+              to_char(uwe."watchedAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS')) < $4::text))
+       ORDER BY uwe."watchedAt" DESC, id DESC
+       LIMIT $2`,
+      cursorParams,
+    ),
+    canViewLists ? profileSql.query<{
+      id: string; createdAt: Date | string; animeId: string; status: TrackingStatus;
+      score: number | string | null; episodesWatched: number; animeSnapshot: unknown;
+    }>(
+      `SELECT 'tracking_add:' || "animeId" || ':' ||
+          to_char("createdAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS') AS id,
+         "createdAt", "animeId", "status", "score", "episodesWatched", "animeSnapshot"
+       FROM "user_anime_tracking"
+       WHERE "userId" = $1
+         AND ($3::timestamptz IS NULL OR "createdAt" < $3::timestamptz
+           OR ("createdAt" = $3::timestamptz AND
+             ('tracking_add:' || "animeId" || ':' ||
+              to_char("createdAt" at time zone 'UTC', 'YYYYMMDDHH24MISSMS')) < $4::text))
+       ORDER BY "createdAt" DESC, id DESC LIMIT $2`,
+      cursorParams,
+    ) : Promise.resolve([] as Array<{
+      id: string; createdAt: Date | string; animeId: string; status: TrackingStatus;
+      score: number | string | null; episodesWatched: number; animeSnapshot: unknown;
+    }>),
+    canViewFavorites ? profileSql.query<{
+      id: string; createdAt: Date | string; targetType: FavoriteTargetType;
+      targetId: string; animeSnapshot: unknown;
+    }>(
+      `SELECT 'fav:' || "id" AS id, "createdAt", "targetType",
+         COALESCE("animeId", "characterId", "studioId", "companyId", "personId") AS "targetId",
+         "animeSnapshot"
+       FROM "user_favorite"
+       WHERE "userId" = $1
+         AND ($3::timestamptz IS NULL OR "createdAt" < $3::timestamptz
+           OR ("createdAt" = $3::timestamptz AND ('fav:' || "id") < $4::text))
+       ORDER BY "createdAt" DESC, id DESC LIMIT $2`,
+      cursorParams,
+    ) : Promise.resolve([] as Array<{
+      id: string; createdAt: Date | string; targetType: FavoriteTargetType;
+      targetId: string; animeSnapshot: unknown;
+    }>),
+    canViewLists ? profileSql.query<{
+      id: string; createdAt: Date | string; title: string; isPublic: boolean;
+    }>(
+      `SELECT 'list_create:' || "id" AS id, "createdAt", "title", "isPublic"
+       FROM "user_custom_list"
+       WHERE "userId" = $1 AND ($2::boolean = true OR "isPublic" = true)
+         AND ($3::timestamptz IS NULL OR "createdAt" < $3::timestamptz
+           OR ("createdAt" = $3::timestamptz AND ('list_create:' || "id") < $4::text))
+       ORDER BY "createdAt" DESC, id DESC LIMIT $5`,
+      [targetUserId, isOwner, cursorCreatedAt, cursorId, branchLimit],
+    ) : Promise.resolve([] as Array<{
+      id: string; createdAt: Date | string; title: string; isPublic: boolean;
+    }>),
+    canViewLists ? profileSql.query<{
+      id: string; createdAt: Date | string; listId: string; listTitle: string;
+      isPublic: boolean; animeId: string; animeSnapshot: unknown;
+    }>(
+      `SELECT 'list_item:' || ucli."listId" || ':' || ucli."animeId" AS id,
+         ucli."addedAt" AS "createdAt", ucli."listId", ucl."title" AS "listTitle",
+         ucl."isPublic", ucli."animeId", ucli."animeSnapshot"
+       FROM "user_custom_list_item" ucli
+       INNER JOIN "user_custom_list" ucl ON ucl."id" = ucli."listId"
+       WHERE ucl."userId" = $1 AND ($2::boolean = true OR ucl."isPublic" = true)
+         AND ($3::timestamptz IS NULL OR ucli."addedAt" < $3::timestamptz
+           OR (ucli."addedAt" = $3::timestamptz AND
+             ('list_item:' || ucli."listId" || ':' || ucli."animeId") < $4::text))
+       ORDER BY ucli."addedAt" DESC, id DESC LIMIT $5`,
+      [targetUserId, isOwner, cursorCreatedAt, cursorId, branchLimit],
+    ) : Promise.resolve([] as Array<{
+      id: string; createdAt: Date | string; listId: string; listTitle: string;
+      isPublic: boolean; animeId: string; animeSnapshot: unknown;
+    }>),
   ]);
 
-  // Se safePage === 1 e retornou menos que o limite, ou se for preview / contagem desativada,
-  // evita a execução onerosa de countQuery com varredura completa do histórico
-  let total: number;
-  const shouldSkipCount =
-    isPreview ||
-    options?.includeCount === false ||
-    Boolean(cursorCreatedAt) ||
-    (safePage === 1 && rows.length < safeLimit);
-
-  if (shouldSkipCount) {
-    total = rows.length;
-  } else {
-    const countQuery = `
-      WITH user_activities AS (
-        SELECT uwe."watchedAt" AS "createdAt"
-        FROM "user_watched_episode" uwe
-        WHERE uwe."userId" = $1 AND uwe."origin" = 'playback'
-
-        UNION ALL
-
-        SELECT uat."createdAt" AS "createdAt"
-        FROM "user_anime_tracking" uat
-        WHERE uat."userId" = $1 AND ($3::boolean = true)
-
-        UNION ALL
-
-        SELECT uf."createdAt" AS "createdAt"
-        FROM "user_favorite" uf
-        WHERE uf."userId" = $1 AND ($4::boolean = true)
-
-        UNION ALL
-
-        SELECT ucl."createdAt" AS "createdAt"
-        FROM "user_custom_list" ucl
-        WHERE ucl."userId" = $1 AND ($3::boolean = true) AND ($2::boolean = true OR ucl."isPublic" = true)
-
-        UNION ALL
-
-        SELECT ucli."addedAt" AS "createdAt"
-        FROM "user_custom_list_item" ucli
-        INNER JOIN "user_custom_list" ucl ON ucl."id" = ucli."listId"
-        WHERE ucl."userId" = $1 AND ($3::boolean = true) AND ($2::boolean = true OR ucl."isPublic" = true)
-      )
-      SELECT count(*)::int AS total FROM user_activities;
-    `;
-
-    const countRes = await sql.query<{ total: number }>(countQuery, [
-      targetUserId,
-      isOwner,
-      canViewLists,
-      canViewFavorites,
-    ]);
-    total = Number(countRes[0]?.total || 0);
-  }
-
-  const totalPages = Math.ceil(total / safeLimit) || 1;
-  const hasMore = cursorCreatedAt
-    ? rows.length >= safeLimit
-    : safePage < totalPages || rows.length >= safeLimit;
-
-  let nextCursor: string | null = null;
-  if (rows.length > 0 && rows.length >= safeLimit) {
-    const lastRow = rows[rows.length - 1];
-    const lastDate =
-      lastRow.createdAt instanceof Date
-        ? lastRow.createdAt.toISOString()
-        : String(lastRow.createdAt);
-    nextCursor = `${lastDate}_${lastRow.id}`;
-  }
-
-  const animeActivityIds = rows
-    .filter((r) => r.resourceType === "anime" && r.resourceId)
-    .map((r) => r.resourceId);
-  const activityMetaMap =
-    animeActivityIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, animeActivityIds)
-      : new Map();
-
-  const items: UserActivityItem[] = rows.map((r) => {
-    let parsedMetadata = undefined;
-    if (r.metadata) {
+  const parseSnapshot = (value: unknown): Record<string, unknown> => {
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+    if (typeof value === "string") {
       try {
-        parsedMetadata =
-          typeof r.metadata === "string" ? JSON.parse(r.metadata) : r.metadata;
-      } catch {
-        parsedMetadata = undefined;
-      }
+        const parsed = JSON.parse(value);
+        return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : {};
+      } catch { return {}; }
     }
+    return {};
+  };
+  const rawEvents: ActivityRow[] = [];
+  for (const row of watchedRows) {
+    const snapshot = parseSnapshot(row.animeSnapshot);
+    rawEvents.push({
+      id: row.id, type: "watched_episode", createdAt: row.createdAt,
+      resourceId: row.animeId, resourceType: "anime",
+      rawTitle: typeof snapshot.title === "string" ? snapshot.title : null,
+      rawCover: typeof snapshot.cover === "string" ? snapshot.cover : null,
+      animeSnapshot: snapshot,
+      metadata: {episodeId:row.episodeId,episodeNumber:Number(row.episodeNumber),origin:row.origin,...(isOwner ? {status:row.status ?? undefined} : {})},
+      description: "",
+    });
+  }
+  for (const row of trackingRows) {
+    const snapshot = parseSnapshot(row.animeSnapshot);
+    const title = typeof snapshot.title === "string" ? snapshot.title : "o anime";
+    const ep = Number(row.episodesWatched) || 0;
+    const description = row.status === "completed"
+      ? (ep > 0 ? `Completou ${title} no episódio ${ep}.` : `Completou ${title}.`)
+      : row.status === "on_hold"
+        ? (ep > 0 ? `Colocou ${title} em espera no episódio ${ep}.` : `Colocou ${title} em espera.`)
+        : row.status === "dropped"
+          ? (ep > 0 ? `Abandonou ${title} no episódio ${ep}.` : `Abandonou ${title}.`)
+          : row.status === "watching"
+            ? (ep > 0 ? `Atualizou o progresso de ${title} para o episódio ${ep}.` : `Começou a assistir ${title}.`)
+            : row.status === "planning" ? `Adicionou ${title} à lista de interesse.` : `Atualizou acompanhamento de ${title}.`;
+    rawEvents.push({
+      id:row.id,type:"tracking_added",createdAt:row.createdAt,resourceId:row.animeId,
+      resourceType:"anime",rawTitle:typeof snapshot.title === "string" ? snapshot.title : null,
+      rawCover:typeof snapshot.cover === "string" ? snapshot.cover : null,animeSnapshot:snapshot,
+      metadata:{status:row.status,score:row.score === null ? null : Number(row.score),episodeNumber:ep,episodesWatched:ep},
+      description,
+    });
+  }
+  for (const row of favoriteRows) {
+    const snapshot = parseSnapshot(row.animeSnapshot);
+    const label = row.targetType === "anime" ? "anime" : row.targetType === "character" ? "personagem" : row.targetType === "studio" ? "estúdio" : row.targetType === "company" ? "produtora" : "pessoa";
+    rawEvents.push({
+      id:row.id,type:"favorite_added",createdAt:row.createdAt,resourceId:row.targetId,
+      resourceType:row.targetType,rawTitle:typeof snapshot.title === "string" ? snapshot.title : typeof snapshot.name === "string" ? snapshot.name : null,
+      rawCover:typeof snapshot.cover === "string" ? snapshot.cover : typeof snapshot.imageUrl === "string" ? snapshot.imageUrl : null,
+      animeSnapshot:snapshot,metadata:{targetType:row.targetType},description:`Adicionou ${label} aos favoritos`,
+    });
+  }
+  for (const row of listRows) {
+    rawEvents.push({
+      id:row.id,type:"list_created",createdAt:row.createdAt,resourceId:row.id.replace(/^list_create:/,""),
+      resourceType:"list",rawTitle:row.title,rawCover:null,animeSnapshot:{},
+      metadata:{listId:row.id.replace(/^list_create:/,""),isPublic:row.isPublic},
+      description:`Criou a lista "${row.title}"`,
+    });
+  }
+  for (const row of listItemRows) {
+    const snapshot = parseSnapshot(row.animeSnapshot);
+    rawEvents.push({
+      id:row.id,type:"list_item_added",createdAt:row.createdAt,resourceId:row.animeId,
+      resourceType:"anime",rawTitle:typeof snapshot.title === "string" ? snapshot.title : null,
+      rawCover:typeof snapshot.cover === "string" ? snapshot.cover : null,animeSnapshot:snapshot,
+      metadata:{listId:row.listId,listTitle:row.listTitle},
+      description:`Adicionou à lista "${row.listTitle}"`,listTitle:row.listTitle,
+    });
+  }
 
-    const resolvedMeta =
-      r.resourceType === "anime" ? activityMetaMap.get(r.resourceId) : undefined;
+  rawEvents.sort((a,b) => {
+    const dateDiff = (Date.parse(String(b.createdAt)) || 0) - (Date.parse(String(a.createdAt)) || 0);
+    return dateDiff || b.id.localeCompare(a.id);
+  });
+  const selectedEvents = rawEvents.slice(cursorCreatedAt ? 0 : offset, (cursorCreatedAt ? 0 : offset) + safeLimit);
 
-    let resourceTitle = r.resourceTitle || "Item";
-    let resourceCover = r.resourceCover || null;
-    let resourceId = r.resourceId;
+  const animeIds = Array.from(new Set(selectedEvents.filter(e => e.resourceType === "anime").map(e => e.resourceId)));
+  const animeMetaMap = animeIds.length ? await resolveCatalogMetadataMap(catalogSql, animeIds) : new Map();
+  const entityIds = {
+    character:selectedEvents.filter(e => e.resourceType === "character").map(e => e.resourceId),
+    studio:selectedEvents.filter(e => e.resourceType === "studio").map(e => e.resourceId),
+    company:selectedEvents.filter(e => e.resourceType === "company").map(e => e.resourceId),
+    person:selectedEvents.filter(e => e.resourceType === "person").map(e => e.resourceId),
+  };
+  const [characterRows, studioRows, companyRows, personRows] = await Promise.all([
+    entityIds.character.length ? catalogSql.query<{id:string;name:string;imageUrl:string|null}>(`SELECT "id","name","imageUrl" FROM "catalog_character" WHERE "id"=ANY($1::text[])`,[entityIds.character]) : [],
+    entityIds.studio.length ? catalogSql.query<{id:string;name:string;logoUrl:string|null}>(`SELECT "id","name","logoUrl" FROM "catalog_studio" WHERE "id"=ANY($1::text[])`,[entityIds.studio]) : [],
+    entityIds.company.length ? catalogSql.query<{id:string;name:string;logoUrl:string|null}>(`SELECT "id","name","logoUrl" FROM "catalog_company" WHERE "id"=ANY($1::text[])`,[entityIds.company]) : [],
+    entityIds.person.length ? catalogSql.query<{id:string;name:string;imageUrl:string|null}>(`SELECT "id","name","imageUrl" FROM "catalog_person" WHERE "id"=ANY($1::text[])`,[entityIds.person]) : [],
+  ]);
+  const entityMap = new Map<string,{name:string;image:string|null}>();
+  for (const row of characterRows) entityMap.set(`character:${row.id}`,{name:row.name,image:row.imageUrl});
+  for (const row of studioRows) entityMap.set(`studio:${row.id}`,{name:row.name,image:row.logoUrl});
+  for (const row of companyRows) entityMap.set(`company:${row.id}`,{name:row.name,image:row.logoUrl});
+  for (const row of personRows) entityMap.set(`person:${row.id}`,{name:row.name,image:row.imageUrl});
 
-    if (r.resourceType === "anime") {
-      if (resolvedMeta?.isActive) {
-        resourceId = resolvedMeta.canonicalId;
-        resourceTitle = resolvedMeta.title || resourceTitle;
-        resourceCover = resolvedMeta.cover || resourceCover;
-      } else if (
-        resolvedMeta &&
-        (!resourceTitle || resourceTitle === "Anime" || resourceTitle === "Favorito")
-      ) {
-        resourceTitle = resolvedMeta.title || resourceTitle;
-        resourceCover = resolvedMeta.cover || resourceCover;
-      }
-    } else if (r.resourceType === "studio") {
-      resourceCover = resolveStudioProfileImage({
-        id: resourceId,
-        name: resourceTitle,
-        dbLogoUrl: resourceCover,
-      }).src;
+  const items: UserActivityItem[] = selectedEvents.map(event => {
+    const meta = event.resourceType === "anime" ? animeMetaMap.get(event.resourceId) : undefined;
+    const entity = entityMap.get(`${event.resourceType}:${event.resourceId}`);
+    let resourceTitle = meta?.title || entity?.name || event.rawTitle || "Item";
+    let resourceCover = meta?.cover || entity?.image || event.rawCover || null;
+    let resourceId = event.resourceId;
+    if (event.resourceType === "anime" && meta?.isActive) resourceId = meta.canonicalId;
+    if (event.resourceType === "studio") {
+      resourceCover = resolveStudioProfileImage({id:resourceId,name:resourceTitle,dbLogoUrl:resourceCover}).src;
     }
-
-    if (
-      r.resourceType === "anime" &&
-      (!resourceTitle || resourceTitle === "Anime" || resourceTitle === "Favorito")
-    ) {
-      const fallback = FALLBACK_ANIMES.find((a) => a.id === resourceId || a.id === r.resourceId);
-      if (fallback) {
-        resourceTitle =
-          fallback.titles?.romaji ||
-          fallback.titles?.english ||
-          fallback.titles?.native ||
-          resourceTitle;
-        resourceCover = fallback.cover || resourceCover;
-      }
+    if (event.type === "watched_episode" && resourceTitle) {
+      const episodeNumber = Number(event.metadata.episodeNumber) || 0;
+      event.description = `Atualizou o progresso de ${resourceTitle} para o episódio ${episodeNumber}.`;
+    } else if (event.type === "tracking_added" && event.description) {
+      const snapTitle = event.rawTitle || resourceTitle;
+      event.description = event.description.replace(event.rawTitle || "o anime", snapTitle);
     }
-
     return {
-      id: r.id,
-      type: r.type,
-      createdAt:
-        r.createdAt instanceof Date
-          ? r.createdAt.toISOString()
-          : String(r.createdAt),
-      description: r.description,
-      resourceId,
-      resourceTitle,
-      resourceCover,
-      resourceType: r.resourceType,
-      metadata: parsedMetadata,
+      id:event.id,type:event.type,createdAt:event.createdAt instanceof Date ? event.createdAt.toISOString() : String(event.createdAt),
+      description:event.description,resourceId,resourceTitle,resourceCover,resourceType:event.resourceType,
+      metadata:event.metadata as UserActivityItem["metadata"],
     };
   });
 
-  return {
-    items,
-    total,
-    page: safePage,
-    limit: safeLimit,
-    totalPages,
-    hasMore,
-    nextCursor,
-  };
+  let total: number;
+  const shouldSkipCount = Boolean(options?.preview) || options?.includeCount === false ||
+    Boolean(cursorCreatedAt) || (safePage === 1 && items.length < safeLimit);
+  if (shouldSkipCount) {
+    total = items.length;
+  } else {
+    const countRows = await profileSql.query<{
+      watched: number; tracking: number; favorites: number; lists: number; listItems: number;
+    }>(
+      `SELECT
+        (SELECT count(*)::int FROM "user_watched_episode" uwe
+         WHERE uwe."userId"=$1 AND (uwe."origin"='playback' OR NOT EXISTS (
+           SELECT 1 FROM "user_anime_tracking" uat
+           WHERE uat."userId"=uwe."userId" AND uat."animeId"=uwe."animeId"
+             AND ((uat."episodesWatched"=uwe."episodeNumber" AND abs(extract(epoch from (uat."updatedAt"-uwe."watchedAt"))) < 10)
+               OR (uat."episodesWatched"=uwe."episodeNumber" AND abs(extract(epoch from (uat."createdAt"-uwe."watchedAt"))) < 10))
+         ))) AS watched,
+        (SELECT count(*)::int FROM "user_anime_tracking" WHERE "userId"=$1 AND $3::boolean) AS tracking,
+        (SELECT count(*)::int FROM "user_favorite" WHERE "userId"=$1 AND $4::boolean) AS favorites,
+        (SELECT count(*)::int FROM "user_custom_list" WHERE "userId"=$1 AND $3::boolean AND ($2::boolean OR "isPublic"=true)) AS lists,
+        (SELECT count(*)::int FROM "user_custom_list_item" i INNER JOIN "user_custom_list" l ON l."id"=i."listId"
+         WHERE l."userId"=$1 AND $3::boolean AND ($2::boolean OR l."isPublic"=true)) AS "listItems"`,
+      [targetUserId,isOwner,canViewLists,canViewFavorites],
+    );
+    const count = countRows[0];
+    total = Number(count?.watched ?? 0) + Number(count?.tracking ?? 0) + Number(count?.favorites ?? 0) + Number(count?.lists ?? 0) + Number(count?.listItems ?? 0);
+  }
+  const totalPages = Math.ceil(total / safeLimit) || 1;
+  const hasMore = cursorCreatedAt ? items.length >= safeLimit : safePage < totalPages || items.length >= safeLimit;
+  const lastItem = items[items.length - 1];
+  const nextCursor = lastItem && items.length >= safeLimit ? `${lastItem.createdAt}_${lastItem.id}` : null;
+  return {items,total,page:safePage,limit:safeLimit,totalPages,hasMore,nextCursor};
 }
 
 export const getMyActivities = createServerFn({
