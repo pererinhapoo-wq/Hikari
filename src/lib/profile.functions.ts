@@ -4540,11 +4540,11 @@ export const setUserBadge = createServerFn({
   });
 
 export async function executeGetReceivedFollowRequestsCount(
-  socialSql: Sql,
+  _sql: Sql,
   ownerId: string,
   socialSqlOverride?: Sql,
 ): Promise<{ count: number }> {
-  const socialClient = socialSqlOverride ?? socialSql;
+  const socialClient = socialSqlOverride ?? (await getSocialSql());
   const blockedIds = await getBlockedUserIds(socialClient, ownerId);
   const rows =
     blockedIds.size > 0
