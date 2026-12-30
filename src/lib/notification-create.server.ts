@@ -1,6 +1,6 @@
 import type { Sql } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
-import { isBlockedEitherDirection } from "@/lib/social-queries";
+import { getBlockedUserIds, isBlockedEitherDirection } from "@/lib/social-queries";
 
 export type NotificationType =
   | "new_follower"
