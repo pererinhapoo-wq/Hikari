@@ -30,6 +30,7 @@ import {
   FOUR_DB_SLOTS,
   FOUR_DB_TARGET_NAMES,
   computeCombinedFingerprint,
+  deriveGenerationSuffix,
   type FourDbLogicalName,
   type LocalDbSnapshot,
   type PreflightResponse,
@@ -43,6 +44,7 @@ import {
   loadUploadCheckpoint,
   requestTursoCleanup,
   requestTursoPreflight,
+  requestTursoGenerationStatus,
   requestTursoRollback,
   requestTursoSchemaCheck,
   runFourDbUploadWorkflow,
@@ -126,6 +128,7 @@ function AdminTursoImportPage() {
 
   const [isUploading, setIsUploading] = useState(false);
   const [maintenanceBusy, setMaintenanceBusy] = useState(false);
+  const [remoteRecoveryBusy, setRemoteRecoveryBusy] = useState(false);
   const [progress, setProgress] = useState<UploadPhaseProgress | null>(null);
   const [stagingVerifyResult, setStagingVerifyResult] = useState<VerifyStagingResponse | null>(null);
   const [verifyResult, setVerifyResult] = useState<VerifyResponse | null>(null);
@@ -278,6 +281,86 @@ function AdminTursoImportPage() {
       setPreflightLoading(false);
     }
   }, [appendLog]);
+
+  const handleRecoverKnownGeneration = useCallback(async () => {
+    const snapshots = buildSnapshotsRecord();
+    if (!snapshots || !compositeFingerprint || remoteRecoveryBusy) return;
+
+    const runId = "turso_ecbdd3e57aa74b7cb319b09eec710dd8";
+    setRemoteRecoveryBusy(true);
+    appendLog(`Recuperando checkpoint remoto da geração existente ${runId} (somente leitura)...`);
+    try {
+      const livePreflight = await requestTursoPreflight(getBearerToken);
+      setPreflight(livePreflight);
+      if (!livePreflight.ok) {
+        appendLog(`Recuperação bloqueada pelo preflight: ${livePreflight.blockers.join(" | ")}`);
+        return;
+      }
+
+      const remote = await requestTursoGenerationStatus(runId, getBearerToken);
+      if (!remote.ok) {
+        appendLog("Não foi possível consultar os recibos remotos. Nenhum dado foi alterado.");
+        return;
+      }
+
+      const byDb = new Map(remote.databases.map((item) => [item.db, item]));
+      const missing = FOUR_DB_TARGET_NAMES.filter((db) => !byDb.get(db)?.exists);
+      if (missing.length > 0) {
+        appendLog(`Recuperação bloqueada: a geração não foi encontrada nos bancos ${missing.join(", ")}. Nenhum dado foi alterado.`);
+        return;
+      }
+
+      const fingerprintMismatches = FOUR_DB_TARGET_NAMES.filter(
+        (db) => byDb.get(db)?.sourceFingerprintSha256 !== compositeFingerprint,
+      );
+      if (fingerprintMismatches.length > 0) {
+        appendLog(`Recuperação bloqueada: fingerprint remoto não confere em ${fingerprintMismatches.join(", ")}. Nenhum dado foi alterado.`);
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const checkpoint: TursoUploadCheckpoint = {
+        version: 2,
+        mode: "generation_staging",
+        runId,
+        genSuffix: await deriveGenerationSuffix(runId),
+        sourceFingerprintSha256: compositeFingerprint,
+        fileHashes: {
+          "hikari-catalog-principal": snapshots["hikari-catalog-principal"].sha256,
+          "hikari-entities": snapshots["hikari-entities"].sha256,
+          "hikari-episodes": snapshots["hikari-episodes"].sha256,
+          "hikari-public-read": snapshots["hikari-public-read"].sha256,
+        },
+        fileSizes: {
+          "hikari-catalog-principal": snapshots["hikari-catalog-principal"].fileSizeBytes,
+          "hikari-entities": snapshots["hikari-entities"].fileSizeBytes,
+          "hikari-episodes": snapshots["hikari-episodes"].fileSizeBytes,
+          "hikari-public-read": snapshots["hikari-public-read"].fileSizeBytes,
+        },
+        startedAt: now,
+        updatedAt: now,
+        state: "staging",
+        preparedDbs: FOUR_DB_TARGET_NAMES.filter((db) => byDb.get(db)?.exists),
+        completedTables: [],
+        lastConfirmedBatchByTable: {},
+        confirmedRowsByTable: {},
+        stagingVerified: false,
+        publishedDbs: [],
+        fts5Rebuilt: false,
+        verified: false,
+        pendingBatch: null,
+        lastError: "Checkpoint local reconstruído a partir dos recibos remotos; reconciliação pendente.",
+      };
+      saveUploadCheckpoint(checkpoint);
+      setSavedCheckpoint(checkpoint);
+      appendLog("Checkpoint recuperado com sucesso. A geração remota e os quatro fingerprints conferem; nenhum lote foi reenviado e nenhum dado foi publicado.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Falha ao recuperar checkpoint remoto.";
+      appendLog(`Recuperação não concluída: ${message}. Nenhum dado foi alterado.`);
+    } finally {
+      setRemoteRecoveryBusy(false);
+    }
+  }, [buildSnapshotsRecord, compositeFingerprint, remoteRecoveryBusy, appendLog]);
 
   const handleFileSelected = useCallback(
     async (db: FourDbLogicalName, file: File | null) => {
@@ -1420,6 +1503,27 @@ function AdminTursoImportPage() {
                 </button>
               </div>
             </div>
+          </section>
+        )}
+
+        {!matchingCheckpoint && allFilesValid && compositeFingerprint && !artifactIntegrityBlocked && (
+          <section className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-5 space-y-3">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-sky-200">Recuperar geração existente pelo Turso</h3>
+              <p className="text-xs text-white/70 leading-relaxed">
+                Consulta somente os recibos da geração já iniciada e compara o fingerprint dos quatro SQLite.
+                Não cria geração, não envia lotes, não limpa staging e não publica dados.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleRecoverKnownGeneration()}
+              disabled={remoteRecoveryBusy || isUploading || artifactZipBusy}
+              className="inline-flex items-center gap-2 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/25 disabled:opacity-50 transition"
+            >
+              {remoteRecoveryBusy ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
+              Recuperar geração existente (somente leitura)
+            </button>
           </section>
         )}
 
