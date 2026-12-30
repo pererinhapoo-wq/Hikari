@@ -1,5 +1,6 @@
 import {
   FOUR_DB_CONFIRMATION_TOKEN,
+  THREE_DB_CONFIRMATION_TOKEN,
   FOUR_DB_SLOT_BY_NAME,
   FOUR_DB_SLOTS,
   FOUR_DB_TARGET_NAMES,
@@ -209,6 +210,40 @@ export async function requestTursoGenerationStatus(
     ok: false,
     runId,
     databases: [],
+  };
+}
+
+export async function requestTursoPublishRemainingThree(
+  runId: string,
+  sourceFingerprintSha256: string,
+  expectedCounts: Record<FourDbLogicalName, Record<string, number>>,
+  getAuthToken?: () => string | null,
+): Promise<PublishGenerationResponse> {
+  const res = await fetchJsonWithTimeout<PublishGenerationResponse>(
+    "/api/admin/turso-import/publish",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        confirmationToken: THREE_DB_CONFIRMATION_TOKEN,
+        runId,
+        sourceFingerprintSha256,
+        publishOnlyRemaining: true,
+        expectedCounts,
+      }),
+    },
+    300_000,
+    getAuthToken,
+  );
+  if (res.data) return res.data;
+  return {
+    ok: false,
+    runId,
+    published: false,
+    rolledBack: false,
+    publishedDbs: [],
+    rolledBackDbs: [],
+    results: [],
+    blockers: [res.error ?? "Falha ao publicar os três bancos restantes."],
   };
 }
 
