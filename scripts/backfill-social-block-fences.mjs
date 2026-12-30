@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Backfill dos bloqueios ativos do CORE para SOCIAL.
+ * Reconciliação do estado atual de bloqueios e gerações do CORE para SOCIAL (ativos e inativos).
  *
  * Segurança:
  * - --dry-run é o padrão e mantém as duas sessões READ ONLY.
