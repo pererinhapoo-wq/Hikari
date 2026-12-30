@@ -3298,15 +3298,15 @@ export async function executeUpdateProfile(
     }
   }
 
+  const socialSqlForBlocks = options?.socialSqlOverride ?? (await getSocialSql());
   const [commentCount, blockedSet] = await Promise.all([
     getSafeUserCommentCount(userId, options?.commentsSqlOverride),
-    getBlockedUserIds(sql, userId),
+    getBlockedUserIds(socialSqlForBlocks, userId),
   ]);
 
   let followersCount = 0;
   let followingCount = 0;
   try {
-    const socialSql = options?.socialSqlOverride ?? (await getSocialSql());
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount] = await Promise.all([
       socialCountFollowers(socialSql, userId, blockedList),
@@ -3855,56 +3855,87 @@ export const blockTargetSchema = z.object({
  * + limpeza de notificações + outbox durável `core_social_outbox_events`) e SOCIAL
  * (`socialClearFollowRequestsOnBlock` -> `social_ledger_events` + `social_outbox_events`).
  */
+/**
+ * Ativa o bloqueio no SOCIAL antes de limpar follows e solicitações.
+ * SOCIAL é a fonte autoritativa do estado e da geração.
+ */
 export async function executeBlockUser(
-  sql: Sql,
+  _sql: Sql,
   blockerId: string,
   targetId: string,
   socialSqlOverride?: Sql,
   operationId?: string,
 ) {
   assertTransactionalSocialOverride(socialSqlOverride);
-  const validatedOperationId = validateSocialOperationId(
-    operationId,
-    "operationId",
-  );
-
-  if (blockerId === targetId) {
-    throw new Error("Você não pode bloquear a si próprio.");
+  const validatedOperationId = validateSocialOperationId(operationId, "operationId");
+  const cleanBlocker = blockerId.trim();
+  const cleanTarget = targetId.trim();
+  if (!cleanBlocker || !cleanTarget || cleanBlocker === cleanTarget) {
+    throw new Error("Você não pode bloquear este usuário.");
   }
 
-  // 1. Validar a existência do usuário de destino no CORE e obter cliente SOCIAL
-  const userCheck = await sql<{ id: string }>`
-    select "id" from "user" where "id" = ${targetId} limit 1
-  `;
-  if (!userCheck[0]) {
-    throw new Error("Usuário alvo não encontrado.");
-  }
+  const targetProfile = await fetchProfileByUserId(cleanTarget);
+  if (!targetProfile) throw new Error("Usuário alvo não encontrado.");
+
   const socialSql = socialSqlOverride ?? (await getSocialSql());
-
-  // 2. Capturar watermark MVCC (read-only sem lock) dos follows comprometidos no SOCIAL
-  //    antes de persistir o bloqueio no CORE.
   const preExistingFollows = await capturePreBlockFollowWatermark(
     socialSql,
-    blockerId,
-    targetId,
+    cleanBlocker,
+    cleanTarget,
   );
 
-  // 3. Transação CORE: grava `user_block`, incrementa `user_block_generations`,
-  //    limpa notificações mútuas e registra evento durável na `core_social_outbox_events`.
-  const { event } = await recordCoreBlockWithOutboxInCoreTx(sql, {
-    blockerId,
-    targetId,
-    operationId: validatedOperationId,
-    preExistingFollows,
-  });
+  const fenceState = await withSocialTransaction(async (tx) => {
+    await tx`
+      INSERT INTO "social_block_fences" (
+        "blockerId", "blockedId", "lastProcessedGeneration", "active", "updatedAt"
+      )
+      VALUES (${cleanBlocker}, ${cleanTarget}, 0, false, clock_timestamp())
+      ON CONFLICT ("blockerId", "blockedId") DO NOTHING
+    `;
+    const rows = await tx<{
+      lastProcessedGeneration: string | number;
+      active: boolean;
+      lastBlockOperationId: string | null;
+    }>`
+      SELECT "lastProcessedGeneration", "active", "lastBlockOperationId"
+      FROM "social_block_fences"
+      WHERE "blockerId" = ${cleanBlocker}
+        AND "blockedId" = ${cleanTarget}
+      FOR UPDATE
+    `;
+    const current = rows[0];
+    if (!current) throw new Error("Não foi possível ler a cerca do bloqueio no SOCIAL.");
+    const lastGeneration = Number(current.lastProcessedGeneration) || 0;
 
-  // 4. Despacha imediatamente o evento do outbox CORE -> SOCIAL (propagando erros no
-  //    caminho síncrono enquanto a tentativa durável permanece salva no CORE para retry/cron).
-  await dispatchCoreBlockOutboxEventById(event.id, {
-    coreSqlOverride: sql,
-    socialSqlOverride: socialSql,
-    throwOnError: true,
-  });
+    if (current.active && current.lastBlockOperationId) {
+      return { generation: lastGeneration, shouldClean: false };
+    }
+
+    const generation = lastGeneration + 1;
+    await tx`
+      UPDATE "social_block_fences"
+      SET
+        "active" = true,
+        "lastBlockOperationId" = NULL,
+        "updatedAt" = clock_timestamp()
+      WHERE "blockerId" = ${cleanBlocker}
+        AND "blockedId" = ${cleanTarget}
+    `;
+    return { generation, shouldClean: true };
+  }, socialSql);
+
+  if (fenceState.shouldClean) {
+    await socialClearFollowRequestsOnBlock({
+      blockerId: cleanBlocker,
+      targetUserId: cleanTarget,
+      operationId: validatedOperationId,
+      internalOperationIdForLedger: validatedOperationId,
+      blockGeneration: fenceState.generation,
+      allowReconcileSameGeneration: false,
+      preExistingFollows,
+      socialSqlOverride: socialSql,
+    });
+  }
 
   return {
     success: true,
@@ -3912,58 +3943,42 @@ export async function executeBlockUser(
   };
 }
 
+/**
+ * Desativa o bloqueio no SOCIAL sem reiniciar a geração monotônica.
+ */
 export async function executeUnblockUser(
-  sql: Sql,
+  _sql: Sql,
   blockerId: string,
   targetId: string,
   socialSqlOverride?: Sql,
 ) {
   assertTransactionalSocialOverride(socialSqlOverride);
-  if (blockerId === targetId) {
+  const cleanBlocker = blockerId.trim();
+  const cleanTarget = targetId.trim();
+  if (!cleanBlocker || !cleanTarget || cleanBlocker === cleanTarget) {
     throw new Error("Operação inválida.");
   }
 
-  // Remove `user_block` e marca `user_block_generations.active = false` sem resetar a geração monotônica
-  const unblockState = await recordCoreUnblockInCoreTx(sql, {
-    blockerId,
-    targetId,
-  });
-
-  // Propagação best-effort para social_block_fences no SOCIAL (fallback seguro mantido
-  // via revalidação CORE dentro da transação SOCIAL + reconciliador)
-  if (
-    unblockState.generation > 0 &&
-    (socialSqlOverride !== undefined || readSocialDatabaseUrl() !== undefined)
-  ) {
-    try {
-      const pendingRows = await sql<{ payload: unknown }>`
-        SELECT "payload"
-        FROM "core_social_outbox_events"
-        WHERE "blockerId" = ${blockerId.trim()}
-          AND "blockedId" = ${targetId.trim()}
-          AND "blockGeneration" = ${unblockState.generation}
-          AND "status" IN ('pending', 'failed', 'processing')
-        ORDER BY "createdAt" DESC
-        LIMIT 1
-      `;
-      const pendingPreExistingFollows = pendingRows[0]
-        ? parsePreExistingFollowsFromPayload(pendingRows[0].payload)
-        : undefined;
-
-      await syncSocialBlockFenceOnUnblock({
-        blockerId,
-        targetUserId: targetId,
-        blockGeneration: unblockState.generation,
-        pendingPreExistingFollows,
-        coreSqlOverride: sql,
-        socialSqlOverride,
-      });
-    } catch {
-      // Non-fatal: a checagem CORE in-tx em socialFollowUser/socialAcceptFollowRequest/socialClearFollowRequestsOnBlock
-      // continua sendo a verdade autoritativa caso o SOCIAL esteja temporariamente indisponível.
-    }
-  }
-
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  await withSocialTransaction(async (tx) => {
+    await tx`
+      INSERT INTO "social_block_fences" (
+        "blockerId", "blockedId", "lastProcessedGeneration", "active", "updatedAt"
+      )
+      VALUES (${cleanBlocker}, ${cleanTarget}, 0, false, clock_timestamp())
+      ON CONFLICT ("blockerId", "blockedId") DO NOTHING
+    `;
+    await tx`
+      UPDATE "social_block_fences"
+      SET
+        "active" = false,
+        "lastBlockOperationId" = NULL,
+        "updatedAt" = clock_timestamp()
+      WHERE "blockerId" = ${cleanBlocker}
+        AND "blockedId" = ${cleanTarget}
+        AND "active" = true
+    `;
+  }, socialSql);
   return {
     success: true,
     message: "Usuário desbloqueado com sucesso.",
@@ -3979,25 +3994,21 @@ export interface BlockedUserRow {
 }
 
 export async function executeGetMyBlockedUsers(
-  sql: Sql,
+  socialSql: Sql,
   userId: string,
   profileSqlOverride?: Sql,
 ): Promise<BlockedUserItem[]> {
-  const rows = await sql<{
+  const rows = await socialSql<{
     userId: string;
-    userName: string | null;
-    userImage: string | null;
     blockedAt: string;
   }>`
     select
-      b."blockedId" as "userId",
-      u."name" as "userName",
-      u."image" as "userImage",
-      to_char(b."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "blockedAt"
-    from "user_block" b
-    inner join "user" u on u."id" = b."blockedId"
-    where b."blockerId" = ${userId}
-    order by b."createdAt" desc
+      "blockedId" as "userId",
+      to_char("updatedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "blockedAt"
+    from "social_block_fences"
+    where "blockerId" = ${userId}
+      and "active" = true
+    order by "updatedAt" desc
   `;
 
   const profileMap = await fetchProfileMapByUserIds(
@@ -4007,9 +4018,9 @@ export async function executeGetMyBlockedUsers(
 
   return rows.map((r) => {
     const prof = profileMap.get(r.userId);
-    const nick = prof?.nick ?? r.userName ?? "usuario";
-    const name = prof?.displayName ?? r.userName ?? "Usuário";
-    const image = prof?.avatarUrl ?? r.userImage ?? null;
+    const nick = prof?.nick ?? r.userId;
+    const name = prof?.displayName ?? prof?.nick ?? "Usuário";
+    const image = prof?.avatarUrl ?? null;
     return {
       id: r.userId,
       userId: r.userId,
@@ -4023,22 +4034,24 @@ export async function executeGetMyBlockedUsers(
 }
 
 export async function executeGetUserBlockStatus(
-  sql: Sql,
+  socialSql: Sql,
   viewerId: string,
   targetId: string,
 ): Promise<UserBlockStatus> {
-  const rows = await sql<{
+  const rows = await socialSql<{
     isBlockedByMe: boolean;
     isBlockedByTarget: boolean;
   }>`
     select
       exists(
-        select 1 from "user_block"
+        select 1 from "social_block_fences"
         where "blockerId" = ${viewerId} and "blockedId" = ${targetId}
+          and "active" = true
       ) as "isBlockedByMe",
       exists(
-        select 1 from "user_block"
+        select 1 from "social_block_fences"
         where "blockerId" = ${targetId} and "blockedId" = ${viewerId}
+          and "active" = true
       ) as "isBlockedByTarget"
   `;
 
@@ -4066,12 +4079,12 @@ export const blockUser = createServerFn({
     blockTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const socialSql = await getSocialSql();
     return executeBlockUser(
-      sql,
+      socialSql,
       context.userId,
       data.targetUserId,
-      undefined,
+      socialSql,
       data.operationId,
     );
   });
@@ -4086,8 +4099,8 @@ export const unblockUser = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { targetUserId: string }) => blockTargetSchema.parse(d))
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    return executeUnblockUser(sql, context.userId, data.targetUserId);
+    const socialSql = await getSocialSql();
+    return executeUnblockUser(socialSql, context.userId, data.targetUserId, socialSql);
   });
 
 /**
@@ -4099,8 +4112,8 @@ export const getMyBlockedUsers = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<BlockedUserItem[]> => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    return executeGetMyBlockedUsers(sql, context.userId);
+    const [socialSql, profileSql] = await Promise.all([getSocialSql(), getProfileSql()]);
+    return executeGetMyBlockedUsers(socialSql, context.userId, profileSql);
   });
 
 /**
@@ -4113,8 +4126,8 @@ export const getUserBlockStatus = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { targetUserId: string }) => blockTargetSchema.parse(d))
   .handler(async ({ context, data }): Promise<UserBlockStatus> => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    return executeGetUserBlockStatus(sql, context.userId, data.targetUserId);
+    const socialSql = await getSocialSql();
+    return executeGetUserBlockStatus(socialSql, context.userId, data.targetUserId);
   });
 
 /* ============================================================ */
@@ -4169,6 +4182,7 @@ export async function executeSearchUsers(
   const candidatePoolLimit = Math.max(200, (offset + limit) * 5);
 
   const profileSql = await resolveProfileSql(profileSqlOverride);
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
 
   // 1. Buscar candidatos por nick / displayName no banco PROFILE
   const profileMatches = await profileSql<{ userId: string }>`
@@ -4201,11 +4215,6 @@ export async function executeSearchUsers(
             or lower(u."id") = ${cleanQueryLower}
             or (${profileMatchedIds.length > 0} and u."id" = any(${profileMatchedIds}::text[]))
           )
-          and not exists (
-            select 1 from "user_block" ub
-            where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
-               or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
-          )
       `
     : await sql<{
         userId: string;
@@ -4225,18 +4234,22 @@ export async function executeSearchUsers(
           )
       `;
 
-  if (coreCandidates.length === 0) {
+  const blockedIds = viewerUserId
+    ? await getBlockedUserIds(socialSql, viewerUserId)
+    : new Set<string>();
+  const visibleCandidates = coreCandidates.filter((candidate) => !blockedIds.has(candidate.userId));
+  if (visibleCandidates.length === 0) {
     return [];
   }
 
-  // 3. Hidratar dados visuais/privacidade do PROFILE para todos os candidatos do CORE
+  // 3. Hidratar os dados do PROFILE dos candidatos não bloqueados.
   const profileMap = await fetchProfileMapByUserIds(
-    coreCandidates.map((c) => c.userId),
+    visibleCandidates.map((c) => c.userId),
     profileSql,
   );
 
-  // 4. Ordenar de forma idêntica à ordenação SQL original e paginar
-  const merged = coreCandidates.map((u) => {
+  // 4. Ordenar e paginar.
+  const merged = visibleCandidates.map((u) => {
     const prof = profileMap.get(u.userId);
     const nick = prof?.nick || u.userId;
     const displayName = prof?.displayName || u.userName || prof?.nick || "Usuário";
@@ -4277,7 +4290,6 @@ export async function executeSearchUsers(
 
   let followingSet = new Set<string>();
   if (viewerUserId && paged.length > 0) {
-    const socialSql = socialSqlOverride ?? (await getSocialSql());
     const candidateIds = paged.map((r) => r.userId);
     followingSet = await socialFilterFollowingSet(socialSql, viewerUserId, candidateIds);
   }
