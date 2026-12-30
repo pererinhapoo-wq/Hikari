@@ -111,7 +111,8 @@ function normalizeSourceRow(row) {
     throw new SocialBlockFenceBackfillError("BLOQUEIO DE INTEGRIDADE: geração de bloqueio inválida no CORE.");
   }
 
-  return { blockerId, blockedId, sourceGeneration };
+  const active = row.active === true || row.active === "true" || row.blockExists === true;
+  return { blockerId, blockedId, sourceGeneration, active };
 }
 
 export function buildBackfillPlan(sourceRows, targetRows) {
@@ -140,34 +141,47 @@ export function buildBackfillPlan(sourceRows, targetRows) {
   for (const row of source) {
     const key = `${row.blockerId}\u0000${row.blockedId}`;
     if (seenSource.has(key)) {
-      throw new SocialBlockFenceBackfillError("BLOQUEIO DE INTEGRIDADE: bloqueio duplicado no CORE.");
+      throw new SocialBlockFenceBackfillError("BLOQUEIO DE INTEGRIDADE: par duplicado no CORE.");
     }
     seenSource.add(key);
     const current = target.get(key);
     const nextGeneration = Math.max(row.sourceGeneration, current?.generation ?? 0, 1);
 
-    let action = "insert";
-    if (current?.active) {
-      action = nextGeneration > current.generation ? "advance_generation" : "already_active";
-    } else if (current) {
-      action = "reactivate";
+    let action;
+    if (row.active) {
+      if (!current) action = "insert_active";
+      else if (!current.active) action = "reactivate";
+      else if (nextGeneration > current.generation) action = "advance_generation_active";
+      else action = "already_active";
+    } else {
+      if (!current) action = "insert_inactive";
+      else if (current.active) action = "deactivate";
+      else if (nextGeneration > current.generation) action = "advance_generation_inactive";
+      else action = "already_inactive";
     }
 
     actions.push({
       blockerId: row.blockerId,
       blockedId: row.blockedId,
       generation: nextGeneration,
+      active: row.active,
       action,
     });
   }
 
   return {
-    sourceCount: source.length,
+    sourcePairCount: source.length,
+    activeCoreBlocks: source.filter((x) => x.active).length,
+    inactiveCorePairs: source.filter((x) => !x.active).length,
     targetFenceCount: target.size,
-    insert: actions.filter((x) => x.action === "insert").length,
+    insertActive: actions.filter((x) => x.action === "insert_active").length,
+    insertInactive: actions.filter((x) => x.action === "insert_inactive").length,
     reactivate: actions.filter((x) => x.action === "reactivate").length,
-    advanceGeneration: actions.filter((x) => x.action === "advance_generation").length,
+    deactivate: actions.filter((x) => x.action === "deactivate").length,
+    advanceGenerationActive: actions.filter((x) => x.action === "advance_generation_active").length,
+    advanceGenerationInactive: actions.filter((x) => x.action === "advance_generation_inactive").length,
     alreadyActive: actions.filter((x) => x.action === "already_active").length,
+    alreadyInactive: actions.filter((x) => x.action === "already_inactive").length,
     actions,
   };
 }
@@ -193,9 +207,9 @@ async function readCoreActiveBlocks(coreClient) {
     throw new SocialBlockFenceBackfillError("BLOQUEIO DE SCHEMA: CORE não possui user_block.");
   }
 
-  // No apply, congelar por breve período as tabelas de origem para impedir que
-  // bloqueios/desbloqueios concorrentes alterem o snapshot durante o cutover.
-  // LOCK TABLE não escreve dados no CORE.
+  // No apply, congelar brevemente as tabelas de origem para impedir que um
+  // bloqueio/desbloqueio antigo altere o snapshot durante a transferência.
+  // LOCK TABLE não modifica registros no CORE.
   if (coreClient.__socialBlockFenceApplyLock === true) {
     const lockTables = ['"user_block"'];
     if (schema.has_generations) lockTables.push('"user_block_generations"');
@@ -203,30 +217,50 @@ async function readCoreActiveBlocks(coreClient) {
     await coreClient.query(`LOCK TABLE ${lockTables.join(", ")} IN SHARE MODE`);
   }
 
+  const pairSources = [`
+    SELECT "blockerId", "blockedId" FROM "user_block"
+  `];
+  if (schema.has_generations) {
+    pairSources.push(`
+      SELECT "blockerId", "blockedId" FROM "user_block_generations"
+    `);
+  }
+  if (schema.has_outbox) {
+    pairSources.push(`
+      SELECT "blockerId", "blockedId" FROM "core_social_outbox_events"
+    `);
+  }
+
   const generationJoin = schema.has_generations
     ? `LEFT JOIN "user_block_generations" g
-         ON g."blockerId" = b."blockerId" AND g."blockedId" = b."blockedId"`
+         ON g."blockerId" = pairs."blockerId" AND g."blockedId" = pairs."blockedId"`
     : "";
   const outboxJoin = schema.has_outbox
     ? `LEFT JOIN (
          SELECT "blockerId", "blockedId", MAX("blockGeneration") AS "maxGeneration"
          FROM "core_social_outbox_events"
          GROUP BY "blockerId", "blockedId"
-       ) o ON o."blockerId" = b."blockerId" AND o."blockedId" = b."blockedId"`
+       ) o ON o."blockerId" = pairs."blockerId" AND o."blockedId" = pairs."blockedId"`
     : "";
   const generationExpr = schema.has_generations ? `COALESCE(g."generation", 0)` : "0";
   const outboxExpr = schema.has_outbox ? `COALESCE(o."maxGeneration", 0)` : "0";
 
   const result = await coreClient.query(`
     SELECT
-      b."blockerId",
-      b."blockedId",
-      ${generationExpr}::text AS "generation",
+      pairs."blockerId",
+      pairs."blockedId",
+      (b."blockerId" IS NOT NULL) AS active,
+      ${generationExpr}::text AS generation,
       ${outboxExpr}::text AS "outboxGeneration"
-    FROM "user_block" b
+    FROM (
+      ${pairSources.join(" UNION ")}
+    ) pairs
+    LEFT JOIN "user_block" b
+      ON b."blockerId" = pairs."blockerId"
+     AND b."blockedId" = pairs."blockedId"
     ${generationJoin}
     ${outboxJoin}
-    ORDER BY b."blockerId", b."blockedId"
+    ORDER BY pairs."blockerId", pairs."blockedId"
   `);
   return result.rows;
 }
@@ -255,30 +289,43 @@ async function readSocialFences(socialClient) {
 
 async function applyBackfillPlan(socialClient, plan) {
   for (const action of plan.actions) {
-    if (action.action === "already_active") continue;
+    if (action.action === "already_active" || action.action === "already_inactive") {
+      continue;
+    }
 
-    if (action.action === "insert") {
+    if (action.action === "insert_active" || action.action === "insert_inactive") {
       await socialClient.query(
         `INSERT INTO "social_block_fences" (
            "blockerId", "blockedId", "lastProcessedGeneration",
            "active", "lastBlockOperationId", "updatedAt"
-         ) VALUES ($1, $2, $3, true, NULL, clock_timestamp())
-         ON CONFLICT ("blockerId", "blockedId") DO NOTHING`,
-        [action.blockerId, action.blockedId, action.generation],
+         ) VALUES ($1, $2, $3, $4, NULL, clock_timestamp())
+         ON CONFLICT ("blockerId", "blockedId") DO UPDATE SET
+           "lastProcessedGeneration" = GREATEST(
+             "social_block_fences"."lastProcessedGeneration",
+             EXCLUDED."lastProcessedGeneration"
+           ),
+           "active" = EXCLUDED."active",
+           "lastBlockOperationId" = CASE
+             WHEN EXCLUDED."active" = true AND "social_block_fences"."active" = true
+               THEN "social_block_fences"."lastBlockOperationId"
+             ELSE NULL
+           END,
+           "updatedAt" = clock_timestamp()`,
+        [action.blockerId, action.blockedId, action.generation, action.active],
       );
       continue;
     }
 
-    if (action.action === "reactivate") {
+    if (action.action === "reactivate" || action.action === "deactivate") {
       await socialClient.query(
         `UPDATE "social_block_fences"
          SET
            "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", $3),
-           "active" = true,
+           "active" = $4,
            "lastBlockOperationId" = NULL,
            "updatedAt" = clock_timestamp()
          WHERE "blockerId" = $1 AND "blockedId" = $2`,
-        [action.blockerId, action.blockedId, action.generation],
+        [action.blockerId, action.blockedId, action.generation, action.active],
       );
       continue;
     }
@@ -288,27 +335,31 @@ async function applyBackfillPlan(socialClient, plan) {
        SET
          "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", $3),
          "updatedAt" = clock_timestamp()
-       WHERE "blockerId" = $1 AND "blockedId" = $2 AND "active" = true`,
-      [action.blockerId, action.blockedId, action.generation],
+       WHERE "blockerId" = $1 AND "blockedId" = $2
+         AND "active" = $4`,
+      [action.blockerId, action.blockedId, action.generation, action.active],
     );
   }
 
-  if (plan.sourceCount === 0) return;
+  if (plan.sourcePairCount === 0) return;
   const blockerIds = plan.actions.map((x) => x.blockerId);
   const blockedIds = plan.actions.map((x) => x.blockedId);
+  const activeStates = plan.actions.map((x) => x.active);
   const verification = await socialClient.query(
-    `SELECT count(*)::int AS active_count
-     FROM unnest($1::text[], $2::text[]) AS source("blockerId", "blockedId")
-     INNER JOIN "social_block_fences" fence
+    `SELECT count(*)::int AS mismatch_count
+     FROM unnest($1::text[], $2::text[], $3::boolean[])
+       AS source("blockerId", "blockedId", active)
+     LEFT JOIN "social_block_fences" fence
        ON fence."blockerId" = source."blockerId"
       AND fence."blockedId" = source."blockedId"
-      AND fence."active" = true`,
-    [blockerIds, blockedIds],
+     WHERE fence."blockerId" IS NULL
+        OR fence."active" IS DISTINCT FROM source.active`,
+    [blockerIds, blockedIds, activeStates],
   );
-  const activeCount = Number(verification.rows[0]?.active_count ?? 0);
-  if (activeCount !== plan.sourceCount) {
+  const mismatchCount = Number(verification.rows[0]?.mismatch_count ?? 0);
+  if (mismatchCount !== 0) {
     throw new SocialBlockFenceBackfillError(
-      `FALHA DE INTEGRIDADE: apenas ${activeCount} de ${plan.sourceCount} bloqueios do CORE ficaram ativos no SOCIAL.`,
+      `FALHA DE INTEGRIDADE: ${mismatchCount} pares CORE/SOCIAL não ficaram com o mesmo estado ativo/inativo.`,
     );
   }
 }
@@ -383,12 +434,18 @@ export async function runSocialBlockFenceBackfill({
           social: { host: identities.social.host, database: socialDb.rows[0]?.database },
         },
         counts: {
-          sourceCoreBlocks: plan.sourceCount,
+          sourceCorePairs: plan.sourcePairCount,
+          activeCoreBlocks: plan.activeCoreBlocks,
+          inactiveCorePairs: plan.inactiveCorePairs,
           existingSocialFences: plan.targetFenceCount,
-          insert: plan.insert,
+          insertActive: plan.insertActive,
+          insertInactive: plan.insertInactive,
           reactivate: plan.reactivate,
-          advanceGeneration: plan.advanceGeneration,
+          deactivate: plan.deactivate,
+          advanceGenerationActive: plan.advanceGenerationActive,
+          advanceGenerationInactive: plan.advanceGenerationInactive,
           alreadyActive: plan.alreadyActive,
+          alreadyInactive: plan.alreadyInactive,
         },
       };
       log("[social-block-backfill] Dry-run concluído:", report);
@@ -410,12 +467,18 @@ export async function runSocialBlockFenceBackfill({
         social: { host: identities.social.host, database: socialDb.rows[0]?.database },
       },
       counts: {
-        sourceCoreBlocks: plan.sourceCount,
+        sourceCorePairs: plan.sourcePairCount,
+        activeCoreBlocks: plan.activeCoreBlocks,
+        inactiveCorePairs: plan.inactiveCorePairs,
         existingSocialFences: plan.targetFenceCount,
-        inserted: plan.insert,
+        insertedActive: plan.insertActive,
+        insertedInactive: plan.insertInactive,
         reactivated: plan.reactivate,
-        generationsAdvanced: plan.advanceGeneration,
+        deactivated: plan.deactivate,
+        activeGenerationsAdvanced: plan.advanceGenerationActive,
+        inactiveGenerationsAdvanced: plan.advanceGenerationInactive,
         alreadyActive: plan.alreadyActive,
+        alreadyInactive: plan.alreadyInactive,
       },
     };
     log("[social-block-backfill] Apply concluído:", report);
