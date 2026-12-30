@@ -6,7 +6,7 @@ import {
   authMiddleware,
   optionalAuthMiddleware,
 } from "@/lib/auth/middleware";
-import type { Sql } from "@/lib/db";
+import { getLegacyCoreSql, type Sql } from "@/lib/db";
 import { getCore2Sql } from "@/lib/core2-db";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { ensureUserProfile } from "@/lib/profile-provision";
@@ -1428,6 +1428,8 @@ export async function executeGetPublicProfileBundle(
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
   const checkViewerAdmin = Boolean(viewerUserId);
   const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const favoritesProfileSql = profileSqlOverride ?? (await getProfileSql());
+  const favoritesCatalogSql = catalogSqlOverride ?? (await getCatalogSql());
 
   let trackingStatsFailed = false;
   let favoritesFailed = false;
@@ -1464,8 +1466,10 @@ export async function executeGetPublicProfileBundle(
         })
       : Promise.resolve(createEmptyTrackingStatsSummary()),
     canFetchFavorites
-      ? executeGetPublicProfileFavorites(sql, row.userId, viewerUserId, {
+      ? executeGetPublicProfileFavorites(favoritesProfileSql, row.userId, viewerUserId, {
           privacy,
+          profileSql: favoritesProfileSql,
+          catalogSql: favoritesCatalogSql,
         }).catch((err) => {
           favoritesFailed = true;
           console.warn(
@@ -1593,6 +1597,8 @@ export async function executeGetAccountProfileBundle(
     throw new Error("Usuário não autenticado.");
   }
 
+  const accountProfileSql = profileSqlOverride ?? (await getProfileSql());
+  const accountCatalogSql = catalogSqlOverride ?? (await getCatalogSql());
   const [profileSettled, requestsSettled, trackingSettled, favoritesSettled] =
     await Promise.allSettled([
       executeGetProfile(
@@ -1608,7 +1614,7 @@ export async function executeGetAccountProfileBundle(
         cleanUserId,
         catalogSqlOverride ?? sql,
       ),
-      executeGetMyProfileFavorites(sql, cleanUserId, {}),
+      executeGetMyProfileFavorites(accountProfileSql, cleanUserId, { catalogSql: accountCatalogSql }),
     ]);
 
   if (profileSettled.status === "rejected") {
