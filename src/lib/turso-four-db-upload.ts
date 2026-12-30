@@ -528,6 +528,7 @@ export const PublishGenerationRequestSchema = z.object({
   confirmationToken: z.literal(FOUR_DB_CONFIRMATION_TOKEN),
   runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
   sourceFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  publishOnlyRemaining: z.boolean().optional(),
   expectedCounts: z.object({
     "hikari-catalog-principal": z.record(z.string(), z.number().int().min(0)),
     "hikari-entities": z.record(z.string(), z.number().int().min(0)),
