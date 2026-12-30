@@ -179,7 +179,7 @@ async function createTestHarness(): Promise<TestHarness> {
   const env: Record<string, string> = {};
 
   const envMap: Record<FourDbLogicalName, [string, string]> = {
-    "hikari-catalog-principal": ["TURSO_CATALOG_PRIMARY_DATABASE_URL", "TURSO_CATALOG_PRIMARY_AUTH_TOKEN"],
+    "hikari-catalog-principal": ["TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL", "TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN"],
     "hikari-entities": ["TURSO_ENTITIES_DATABASE_URL", "TURSO_ENTITIES_AUTH_TOKEN"],
     "hikari-episodes": ["TURSO_EPISODES_DATABASE_URL", "TURSO_EPISODES_AUTH_TOKEN"],
     "hikari-public-read": ["TURSO_PUBLIC_READ_DATABASE_URL", "TURSO_PUBLIC_READ_AUTH_TOKEN"],
@@ -337,8 +337,8 @@ async function prepareAllFourDbs(
 
 test("target validation enforces distinct Turso hostnames and rejects missing credentials", () => {
   const validEnv = {
-    TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://hikari-catalog-principal-org.aws-sa-east-1.turso.io",
-    TURSO_CATALOG_PRIMARY_AUTH_TOKEN: "t1",
+    TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL: "libsql://hikari-catalog-principal-2-org.aws-sa-east-1.turso.io",
+    TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN: "t1",
     TURSO_ENTITIES_DATABASE_URL: "libsql://hikari-entities-org.aws-sa-east-1.turso.io",
     TURSO_ENTITIES_AUTH_TOKEN: "t2",
     TURSO_EPISODES_DATABASE_URL: "libsql://hikari-episodes-org.aws-sa-east-1.turso.io",
