@@ -810,6 +810,7 @@ export async function executeAddAnimeToProfileList(
   sql: Sql,
   userId: string,
   data: AddAnimeToProfileListInput,
+  catalogSql: Sql = sql,
 ): Promise<ProfileListItem> {
   const { listId, animeId, animeSnapshot } = data;
 
@@ -828,7 +829,7 @@ export async function executeAddAnimeToProfileList(
 
   // 2. Resolve ID canônico ativo via alias/identificadores externos/título inequívoco
   const snapIdentity = extractIdentityFromSnapshot(animeSnapshot, animeId);
-  const canonicalLookup = await findCanonicalCatalogAnime(sql, {
+  const canonicalLookup = await findCanonicalCatalogAnime(catalogSql, {
     id: animeId,
     serverCatalogId: snapIdentity.serverCatalogId,
     anilistId: snapIdentity.anilistId,
@@ -844,7 +845,7 @@ export async function executeAddAnimeToProfileList(
   });
   const canonicalAnimeId = canonicalLookup.canonicalId || animeId;
   const candidateRes = await resolveAnimeCandidateIdsFromDb(
-    sql,
+    catalogSql,
     canonicalAnimeId,
   );
   const duplicateCandidateIds = Array.from(
@@ -862,7 +863,7 @@ export async function executeAddAnimeToProfileList(
   }
 
   // 4. Consulta catálogo oficial ativo para complementar snapshot
-  const catalogRows = await sql.query<{
+  const catalogRows = await catalogSql.query<{
     id: string;
     title: string;
     titleRomaji: string | null;
@@ -994,21 +995,25 @@ export const addAnimeToProfileList = createServerFn({
   .middleware([authMiddleware])
   .validator(addAnimeToProfileListSchema)
   .handler(async ({ context, data }): Promise<ProfileListItem> => {
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeAddAnimeToProfileList(sql, context.userId, data);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeAddAnimeToProfileList(profileSql, context.userId, data, catalogSql);
   });
 
 export async function executeRemoveAnimeFromProfileList(
   sql: Sql,
   userId: string,
   data: RemoveAnimeFromProfileListInput,
+  catalogSql: Sql = sql,
 ): Promise<{
   success: boolean;
   listId: string;
   removedAnimeId: string;
 }> {
   const { listId, animeId } = data;
-  const resolvedCandidates = await resolveAnimeCandidateIdsFromDb(sql, animeId);
+  const resolvedCandidates = await resolveAnimeCandidateIdsFromDb(catalogSql, animeId);
   const candidateAnimeIds = Array.from(
     new Set([animeId, ...resolvedCandidates.candidateIds]),
   );
@@ -1077,8 +1082,11 @@ export const removeAnimeFromProfileList = createServerFn({
       listId: string;
       removedAnimeId: string;
     }> => {
-      const sql = await getLegacyCoreSql("Listas do perfil");
-      return executeRemoveAnimeFromProfileList(sql, context.userId, data);
+      const [profileSql, catalogSql] = await Promise.all([
+        getProfileSql(),
+        (await import("@/lib/catalog-db")).getCatalogSql(),
+      ]);
+      return executeRemoveAnimeFromProfileList(profileSql, context.userId, data, catalogSql);
     },
   );
 
@@ -1086,6 +1094,7 @@ export async function executeReorderProfileListItems(
   sql: Sql,
   userId: string,
   data: ReorderProfileListItemsInput,
+  catalogSql: Sql = sql,
 ): Promise<{
   success: boolean;
   listId: string;
@@ -1155,7 +1164,7 @@ export async function executeReorderProfileListItems(
           mapped.push(incomingId);
           continue;
         }
-        const candRes = await resolveAnimeCandidateIdsFromDb(sql, incomingId);
+        const candRes = await resolveAnimeCandidateIdsFromDb(catalogSql, incomingId);
         const matches = candRes.candidateIds.filter(
           (cid) => dbIdSet.has(cid) && !usedDbIds.has(cid),
         );
@@ -1312,7 +1321,10 @@ export const reorderProfileListItems = createServerFn({
       listId: string;
       updatedCount: number;
     }> => {
-      const sql = await getLegacyCoreSql("Listas do perfil");
-      return executeReorderProfileListItems(sql, context.userId, data);
+      const [profileSql, catalogSql] = await Promise.all([
+        getProfileSql(),
+        (await import("@/lib/catalog-db")).getCatalogSql(),
+      ]);
+      return executeReorderProfileListItems(profileSql, context.userId, data, catalogSql);
     },
   );
