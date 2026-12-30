@@ -618,9 +618,11 @@ export async function executeGetProfileListDetails(
     (r) => r.animeId,
     (r) => r.animeSnapshot,
   );
+  const catalogSql =
+    options?.catalogSql ?? (await (await import("@/lib/catalog-db")).getCatalogSql());
   const resolvedMetaMap =
     allItemIds.length > 0
-      ? await resolveCatalogMetadataMap(options?.catalogSql ?? (await import("@/lib/catalog-db")).getCatalogSql(), allItemIds, snapshotsById)
+      ? await resolveCatalogMetadataMap(catalogSql, allItemIds, snapshotsById)
       : new Map();
 
   const groups = groupConvergentEntriesByIdentity(itemRows, {
@@ -769,8 +771,8 @@ export async function executeGetProfileListDetails(
       itemCount: items.length,
       isOwner,
       ownerNick: ownerProfile?.nick ?? null,
-      ownerName: ownerProfile?.displayName || listRow.ownerName || "Usuário",
-      ownerImage: ownerProfile?.avatarUrl || listRow.ownerImage || null,
+      ownerName: ownerProfile?.displayName || ownerProfile?.nick || "Usuário",
+      ownerImage: ownerProfile?.avatarUrl || null,
     },
     items,
   };
