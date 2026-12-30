@@ -488,22 +488,8 @@ export async function loadCatalogIndex(options?: {
                  : `NULL::text AS "countryOfOrigin",
              NULL::text AS "duplicateOfId",`
              }
-              EXISTS (
-                SELECT 1
-                FROM "catalog_episode" e
-                WHERE e."animeId" = a."id"
-                  AND e."published" = true
-              ) AS "hasEpisode",
-              EXISTS (
-                SELECT 1
-                FROM "catalog_episode" e
-                LEFT JOIN "catalog_season" cs
-                  ON cs."animeId" = e."animeId"
-                 AND cs."number" = e."seasonNumber"
-                WHERE e."animeId" = a."id"
-                  AND e."published" = true
-                  AND ${buildEpisodeDubbedSqlCondition("e", "cs", "a")}
-              ) AS "hasDubbedEpisode"
+              false AS "hasEpisode",
+              false AS "hasDubbedEpisode"
             FROM "catalog_anime" a
             WHERE a."archived_at" IS NULL
             ORDER BY a."updatedAt" DESC;`;
@@ -568,6 +554,20 @@ export async function loadCatalogIndex(options?: {
             console.warn("[turso-shadow] catalog_index error ignored:", shadowErr);
           }
         })();
+      }
+
+      if (activeSource !== "turso" && rows.length > 0) {
+        const { getTursoEpisodeFlagsByAnime } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        const flagsById = await getTursoEpisodeFlagsByAnime(rows);
+        rows = rows.map((row) => ({
+          ...row,
+          ...(flagsById.get(row.id) ?? {
+            hasEpisode: false,
+            hasDubbedEpisode: false,
+          }),
+        }));
       }
 
       emitCacheDiagnostic({
@@ -2163,22 +2163,8 @@ async function fetchNeonCatalogAnimeRowById(
            : `NULL::text AS "countryOfOrigin",
        NULL::text AS "duplicateOfId",`
        }
-       EXISTS (
-         SELECT 1
-         FROM "catalog_episode" e
-         WHERE e."animeId" = a."id"
-           AND e."published" = true
-       ) AS "hasEpisode",
-       EXISTS (
-         SELECT 1
-         FROM "catalog_episode" e
-         LEFT JOIN "catalog_season" cs
-           ON cs."animeId" = e."animeId"
-          AND cs."number" = e."seasonNumber"
-         WHERE e."animeId" = a."id"
-           AND e."published" = true
-           AND ${buildEpisodeDubbedSqlCondition("e", "cs", "a")}
-       ) AS "hasDubbedEpisode"
+       false AS "hasEpisode",
+        false AS "hasDubbedEpisode"
      FROM "catalog_anime" a
      WHERE a."id" = $1
        AND a."archived_at" IS NULL
@@ -2211,7 +2197,17 @@ async function fetchNeonCatalogAnimeRowById(
       throw err;
     }
   }
-  return rows[0] ?? null;
+  const row = rows[0] ?? null;
+  if (!row) return null;
+  const { getTursoEpisodeFlagsByAnime } = await import(
+    "@/lib/turso-catalog-read.server"
+  );
+  const flags = (await getTursoEpisodeFlagsByAnime([row])).get(row.id);
+  return {
+    ...row,
+    hasEpisode: flags?.hasEpisode ?? false,
+    hasDubbedEpisode: flags?.hasDubbedEpisode ?? false,
+  };
 }
 
 async function resolveNeonRowForDetailOverlay(
@@ -2879,22 +2875,8 @@ export async function searchLocalCatalogAnime(
         const rows = await sql.query<DbCatalogAnimeRow>(
           `SELECT DISTINCT
              c.*,
-             EXISTS (
-               SELECT 1
-               FROM "catalog_episode" e
-               WHERE e."animeId" = c."id"
-                 AND e."published" = true
-             ) AS "hasEpisode",
-             EXISTS (
-               SELECT 1
-               FROM "catalog_episode" e
-               LEFT JOIN "catalog_season" cs
-                 ON cs."animeId" = e."animeId"
-                AND cs."number" = e."seasonNumber"
-               WHERE e."animeId" = c."id"
-                 AND e."published" = true
-                 AND ${buildEpisodeDubbedSqlCondition("e", "cs", "c")}
-             ) AS "hasDubbedEpisode"
+             false AS "hasEpisode",
+              false AS "hasDubbedEpisode"
            FROM "catalog_anime" c
            LEFT JOIN "anime_alias" a ON a."anime_id" = c."id"
            WHERE ${includeBlocked ? "" : 'c."hidden" = false AND '}c."archived_at" IS NULL
@@ -2916,10 +2898,16 @@ export async function searchLocalCatalogAnime(
           meta: { limit: safeLimit },
         });
 
+        const { getTursoEpisodeFlagsByAnime } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        const flagsById = await getTursoEpisodeFlagsByAnime(rows ?? []);
         const mappedResults: SlimAnime[] =
           !rows || rows.length === 0
             ? []
-            : rows.map((row) => ({
+            : rows.map((row) => {
+                const flags = flagsById.get(row.id);
+                return ({
                 id: row.id,
                 anilistId: row.anilistId ?? undefined,
                 malId: row.malId ?? undefined,
@@ -2946,10 +2934,11 @@ export async function searchLocalCatalogAnime(
                 duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
                 catalogUpdatedAt: toTimestampMs(row.updatedAt),
                 serverCatalogId: row.id,
-                hasEpisode: Boolean(row.hasEpisode),
-                isDubbed: resolveCatalogRowIsDubbed(row),
+                hasEpisode: flags?.hasEpisode ?? false,
+                isDubbed: flags?.hasDubbedEpisode ?? false,
                 source: "local" as const,
-              }));
+                });
+              });
 
         if (includeBlocked) {
           return mappedResults;
