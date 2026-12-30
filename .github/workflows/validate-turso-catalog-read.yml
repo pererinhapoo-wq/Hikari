@@ -7,6 +7,8 @@ on:
     paths:
       - "src/lib/catalog-episodes.server.ts"
       - "src/lib/turso-catalog-read.test.ts"
+      - "src/lib/turso-catalog-config.ts"
+      - "src/lib/turso-catalog-search-fts5.test.ts"
       - ".github/workflows/validate-turso-catalog-read.yml"
   push:
     branches:
@@ -14,6 +16,8 @@ on:
     paths:
       - "src/lib/catalog-episodes.server.ts"
       - "src/lib/turso-catalog-read.test.ts"
+      - "src/lib/turso-catalog-config.ts"
+      - "src/lib/turso-catalog-search-fts5.test.ts"
       - ".github/workflows/validate-turso-catalog-read.yml"
 
 permissions:
@@ -37,7 +41,7 @@ jobs:
         run: npm ci
 
       - name: Run focused Turso catalog tests
-        run: npx tsx --test src/lib/turso-catalog-read.test.ts
+        run: npx tsx --test src/lib/turso-catalog-read.test.ts src/lib/turso-catalog-search-fts5.test.ts
 
       - name: Build application
         run: npm run build
