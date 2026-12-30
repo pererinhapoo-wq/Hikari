@@ -24,7 +24,7 @@ const CATALOG_CHECKPOINT_KEY = "hikari.catalog-principal-2.upload.checkpoint.v1"
 const CATALOG_ACTION_URL = "/api/admin/turso-import/catalog-only";
 const MAX_TRANSIENT_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1200;
-const CATALOG_ANIME_BATCH_CONCURRENCY = 2;
+const CATALOG_ANIME_BATCH_CONCURRENCY = 1;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -440,10 +440,13 @@ export async function runCatalogOnlyUploadWorkflow(
             break;
           }
 
-          if (reconcile.data?.status === "not_committed" && attempt < MAX_TRANSIENT_RETRIES) {
-            attempt += 1;
-            await sleep(RETRY_BASE_DELAY_MS * attempt, signal);
-            continue;
+          if (reconcile.data?.status === "not_committed") {
+            // A 5xx/524 is an ambiguous transport outcome. Even when the receipt
+            // currently says not_committed, do not immediately replay the write:
+            // pause and let an explicit resume re-read the authoritative generation
+            // status before any further batch is sent.
+            const reason = reconcile.data.reason ?? "O recibo remoto ainda não confirma a gravação.";
+            throw new Error(`Lote ${table} #${currentBatchIndex + 1} não confirmado após resposta incerta; envio pausado sem reenvio automático: ${reason}`);
           }
 
           const reason = reconcile.data?.reason ?? reconcile.error ?? errorMessage ?? "Estado do lote desconhecido.";
