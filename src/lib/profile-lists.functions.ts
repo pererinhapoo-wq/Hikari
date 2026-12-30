@@ -1,6 +1,7 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { getLegacyCoreSql, type Sql } from "@/lib/db";
+import { getProfileSql } from "@/lib/profile-db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import {
   extractIdentityFromSnapshot,
@@ -208,7 +209,7 @@ export const createProfileList = createServerFn({
   .middleware([authMiddleware])
   .validator(createProfileListSchema)
   .handler(async ({ context, data }): Promise<ProfileListRecord> => {
-    const sql = await getLegacyCoreSql("Listas do perfil");
+    const sql = await getProfileSql();
     return executeCreateProfileList(sql, context.userId, data);
   });
 
@@ -225,7 +226,7 @@ export const updateProfileList = createServerFn({
     const userId = context.userId;
     const { listId, title, description, isPublic } = data;
 
-    const sql = await getLegacyCoreSql("Listas do perfil");
+    const sql = await getProfileSql();
 
     // 1. Atualização atômica apenas se a lista pertencer ao context.userId
     const updateQuery = `
@@ -304,7 +305,7 @@ export const deleteProfileList = createServerFn({
       const userId = context.userId;
       const { listId } = data;
 
-      const sql = await getLegacyCoreSql("Listas do perfil");
+      const sql = await getProfileSql();
 
       const deleteQuery = `
       DELETE FROM "user_custom_list"
