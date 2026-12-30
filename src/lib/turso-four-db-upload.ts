@@ -990,10 +990,11 @@ export function compareSchemaObjects(
     const compatibleAliasSql =
       db === "hikari-catalog-principal" && obj.type === "table" && obj.name === "catalog_anime_id_alias"
         ? compatibleCatalogAnimeSql
-            .replace(" check(trim(old_id)<>'')", "")
-            .replace(" check(current_id is null or(trim(current_id)<>'' and current_id<>old_id))", "")
-            .replace(" check(is_dubbed in(0,1))", "")
-        : compatibleCatalogAnimeSql;
+            // The normalizer preserves whitespace around <>; tolerate it only
+            // inside these three known destination-only CHECK clauses.
+            .replace(/ check\(trim\(old_id\)\s*<>\s*''\)/, "")
+            .replace(/ check\(current_id is null or\(trim\(current_id\)\s*<>\s*'' and current_id\s*<>\s*old_id\)\)/, "")
+            .replace(/ check\(is_dubbed in\(0,1\)\)/, "")        : compatibleCatalogAnimeSql;
     actualMap.set(key, {
       obj,
       normalizedSql: compatibleAliasSql,
