@@ -1720,6 +1720,7 @@ export async function executeGetMyProfileFavorites(
   options?: {
     targetType?: FavoriteTargetType | null;
     targetId?: string | null;
+    catalogSql?: Sql;
   },
 ): Promise<ProfileFavoritesResponse> {
   const cleanUserId = assertAuthenticatedFavoriteUserId(userId);
@@ -1737,10 +1738,14 @@ export const getMyProfileFavorites = createServerFn({
   .validator(getFavoritesSchema)
   .handler(async ({ context, data }): Promise<ProfileFavoritesResponse> => {
     const userId = assertAuthenticatedFavoriteUserId(context?.userId);
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
-    return executeGetMyProfileFavorites(sql, userId, {
+    const [profileSql, catalogSql] = await Promise.all([
+      (await import("@/lib/profile-db")).getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetMyProfileFavorites(profileSql, userId, {
       targetType: data?.targetType ?? null,
       targetId: data?.targetId ?? null,
+      catalogSql,
     });
   });
 
@@ -1752,6 +1757,7 @@ export async function executeGetPublicProfileFavorites(
     targetType?: FavoriteTargetType | null;
     privacy?: EvaluatedPrivacy;
     profileSql?: Sql;
+    catalogSql?: Sql;
   },
 ): Promise<ProfileFavoritesResponse> {
   const cleanTargetUserId = (targetUserId || "").trim();
@@ -1774,8 +1780,10 @@ export async function executeGetPublicProfileFavorites(
     throw new Error("Os favoritos deste perfil são privados.");
   }
 
-  return resolveProfileFavoritesForUser(sql, cleanTargetUserId, {
+  const profileSql = options?.profileSql ?? (await (await import("@/lib/profile-db")).getProfileSql());
+  return resolveProfileFavoritesForUser(profileSql, cleanTargetUserId, {
     targetType: options?.targetType ?? null,
+    catalogSql: options?.catalogSql,
   });
 }
 
@@ -1792,9 +1800,14 @@ export const getPublicProfileFavorites = createServerFn({
     const targetUserId = (data?.userId || "").trim();
     if (!targetUserId) throw new Error("Usuário não informado.");
 
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
-    return executeGetPublicProfileFavorites(sql, targetUserId, viewerId, {
+    const [profileSql, catalogSql] = await Promise.all([
+      (await import("@/lib/profile-db")).getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetPublicProfileFavorites(profileSql, targetUserId, viewerId, {
       targetType: data?.targetType ?? null,
+      profileSql,
+      catalogSql,
     });
   });
 
