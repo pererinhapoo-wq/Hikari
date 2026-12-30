@@ -1380,8 +1380,8 @@ function AdminTursoImportPage() {
           <div className="space-y-1">
             <h2 className="text-base font-semibold text-sky-100">Catálogo principal isolado — hikari-catalog-principal-2</h2>
             <p className="text-xs leading-relaxed text-white/70">
-              Selecione <strong>hikari-catalog-admin-ready.zip</strong> ou um SQLite de catálogo.
-              O Admin extrai automaticamente o <code>catalog.db</code> de dentro do ZIP e valida tudo localmente.
+              Selecione o ZIP completo <strong>kitsu-offline-four-db-plan-*.zip</strong> ou um SQLite de catálogo.
+              O Admin extrai e valida somente <code>staging-catalog.sqlite</code> do ZIP; os arquivos de entities, episodes e public-read são ignorados.
               Este fluxo não carrega, consulta nem publica os outros três bancos.
             </p>
           </div>
