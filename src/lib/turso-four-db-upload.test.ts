@@ -638,7 +638,7 @@ test("full generation publish preserves episode_sources, rebuilds FTS5, supports
     const fp = await h.fingerprint(snapshots);
 
     assert.equal(
-      (await runFourDbPrepareGeneration(
+      (await prepareAllFourDbs(
         { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
         h.deps,
       )).ok,
@@ -796,7 +796,7 @@ test("automatic reverse rollback triggers when publishing hikari-public-read fai
     });
     const fp = await h.fingerprint(snapshots);
 
-    await runFourDbPrepareGeneration(
+    await prepareAllFourDbs(
       { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
       h.deps,
     );
