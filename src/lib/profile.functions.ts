@@ -3866,6 +3866,7 @@ export async function executeBlockUser(
   targetId: string,
   socialSqlOverride?: Sql,
   operationId?: string,
+  profileSqlOverride?: Sql,
 ) {
   assertTransactionalSocialOverride(socialSqlOverride);
   const validatedOperationId = validateSocialOperationId(operationId, "operationId");
@@ -3876,7 +3877,7 @@ export async function executeBlockUser(
   }
 
   // Perfil do alvo é confirmado no PROFILE; não consultar CORE.user para isso.
-  const targetProfile = await fetchProfileByUserId(cleanTarget);
+  const targetProfile = await fetchProfileByUserId(cleanTarget, profileSqlOverride);
   if (!targetProfile) throw new Error("Usuário alvo não encontrado.");
 
   const socialSql = socialSqlOverride ?? (await getSocialSql());
@@ -4082,9 +4083,10 @@ export const blockUser = createServerFn({
     blockTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const [coreSql, socialSql] = await Promise.all([
-      getLegacyCoreSql("Identidade do usuário para bloqueio"),
+    const [coreSql, socialSql, profileSql] = await Promise.all([
+      getLegacyCoreSql("Ponte legada de notificações do bloqueio"),
       getSocialSql(),
+      getProfileSql(),
     ]);
     return executeBlockUser(
       coreSql,
@@ -4092,6 +4094,7 @@ export const blockUser = createServerFn({
       data.targetUserId,
       socialSql,
       data.operationId,
+      profileSql,
     );
   });
 
