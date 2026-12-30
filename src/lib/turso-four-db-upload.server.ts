@@ -2308,6 +2308,19 @@ export async function runFourDbCleanupGeneration(
  * Read-only schema gate for the isolated hikari-catalog-principal-2 target.
  * It deliberately opens exactly one endpoint and never reads legacy DB secrets.
  */
+/**
+ * Adds the missing catalog-principal-2 column without touching any other DB.
+ * This is idempotent; existing values receive the default 1.
+ */
+async function ensureCatalogPrincipal2ShowInRecentColumn(client: Client): Promise<void> {
+  const columns = await readTableColumns(client, "catalog_anime");
+  if (!columns.includes("show_in_recent")) {
+    await client.execute(
+      'ALTER TABLE "catalog_anime" ADD COLUMN "show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0, 1))',
+    );
+  }
+}
+
 export async function runCatalogPrincipal2SchemaCheck(
   snapshot: import("./turso-four-db-upload").LocalDbSnapshot,
   deps: TursoServerDependencies = {},
@@ -2320,6 +2333,7 @@ export async function runCatalogPrincipal2SchemaCheck(
   try {
     if (snapshot.db !== db) throw new Error("O SQLite selecionado não é um snapshot de catálogo.");
     client = validateAndOpenSingleClient(db, { ...deps, catalogPrincipal2Only: true });
+    await ensureCatalogPrincipal2ShowInRecentColumn(client);
     const remoteObjects = await readRemoteSchemaObjects(client);
     const diff = compareSchemaObjects(db, snapshot.schemaObjects, remoteObjects);
     const remoteTables = new Set(remoteObjects.filter((item) => item.type === "table").map((item) => item.name));
@@ -2390,6 +2404,7 @@ export async function runCatalogPrincipal2PrepareGeneration(
   let client: Client | null = null;
   try {
     client = validateAndOpenSingleClient(db, { ...deps, catalogPrincipal2Only: true });
+    await ensureCatalogPrincipal2ShowInRecentColumn(client);
     const slot = FOUR_DB_SLOT_BY_NAME[db];
     const remoteObjects = await readRemoteSchemaObjects(client);
     const diff = compareSchemaObjects(db, request.snapshot.schemaObjects, remoteObjects);
