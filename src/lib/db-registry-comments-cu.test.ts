@@ -420,7 +420,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     assert.equal(report.ok, true);
     assert.equal(report.databases.core?.status, "ok");
     assert.equal(report.databases.comments?.status, "ok");
-    assert.equal(report.databases.comments?.appliedMigrationsCount, 4);
+    assert.equal(report.databases.comments?.appliedMigrationsCount, 5);
 
     unregisterCustomDatabaseSpec("analytics");
   });
