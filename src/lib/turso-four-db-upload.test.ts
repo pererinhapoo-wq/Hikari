@@ -644,9 +644,9 @@ test("remaining-three publish never opens hikari-catalog-principal", async () =>
       { db: "hikari-entities", table: "catalog_character", columns: ["id", "name"], rows: [["c-new", "New Character"]] },
       { db: "hikari-entities", table: "anime_character", columns: ["animeId", "characterId"], rows: [["live-1", "c-new"]] },
       { db: "hikari-episodes", table: "catalog_season", columns: ["animeId", "number", "title"], rows: [["live-1", 1, "S1"]] },
-      { db: "hikari-episodes", table: "catalog_episode", columns: ["id", "animeId", "seasonNumber", "number", "title"], rows: [["ep-new", "live-1", 1, 1, "Episode 1"]] },
+      { db: "hikari-episodes", table: "catalog_episode", columns: ["id", "animeId", "seasonNumber", "number", "title"], rows: [["ep-keep", "live-1", 1, 1, "Episode 1"]] },
       { db: "hikari-public-read", table: "public_anime_projection", columns: ["anime_id", "title"], rows: [["live-1", "New Anime"]] },
-      { db: "hikari-public-read", table: "public_episode_projection", columns: ["episode_id", "anime_id"], rows: [["ep-new", "live-1"]] },
+      { db: "hikari-public-read", table: "public_episode_projection", columns: ["episode_id", "anime_id"], rows: [["ep-keep", "live-1"]] },
     ] as const;
     for (const item of staged) {
       await runFourDbStageBatch({
