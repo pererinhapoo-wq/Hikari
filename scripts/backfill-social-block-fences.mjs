@@ -6,7 +6,8 @@
  * Segurança:
  * - --dry-run é o padrão e mantém as duas sessões READ ONLY.
  * - --apply exige SOCIAL_BLOCK_FENCE_BACKFILL_CONFIRM=BACKFILL_SOCIAL_BLOCK_FENCES.
- * - CORE é sempre READ ONLY; somente social_block_fences pode receber escrita.
+ * - CORE nunca recebe dados; no modo apply há apenas locks de tabela para consistência.
+ * - Somente social_block_fences pode receber escrita.
  * - Nunca remove nem modifica user_block, user_block_generations ou a outbox legada.
  * - Valida que DATABASE_URL e DATABASE_URL_SOCIAL apontam para bancos diferentes.
  * - Logs nunca exibem URLs, senhas ou tokens.
@@ -192,6 +193,16 @@ async function readCoreActiveBlocks(coreClient) {
     throw new SocialBlockFenceBackfillError("BLOQUEIO DE SCHEMA: CORE não possui user_block.");
   }
 
+  // No apply, congelar por breve período as tabelas de origem para impedir que
+  // bloqueios/desbloqueios concorrentes alterem o snapshot durante o cutover.
+  // LOCK TABLE não escreve dados no CORE.
+  if (coreClient.__socialBlockFenceApplyLock === true) {
+    const lockTables = ['"user_block"'];
+    if (schema.has_generations) lockTables.push('"user_block_generations"');
+    if (schema.has_outbox) lockTables.push('"core_social_outbox_events"');
+    await coreClient.query(`LOCK TABLE ${lockTables.join(", ")} IN SHARE MODE`);
+  }
+
   const generationJoin = schema.has_generations
     ? `LEFT JOIN "user_block_generations" g
          ON g."blockerId" = b."blockerId" AND g."blockedId" = b."blockedId"`
@@ -330,7 +341,6 @@ export async function runSocialBlockFenceBackfill({
   let socialClient;
   let coreTx = false;
   let socialTx = false;
-  let lockAcquired = false;
 
   try {
     corePool = poolFactory(identities.coreUrl, "core");
@@ -338,15 +348,15 @@ export async function runSocialBlockFenceBackfill({
     coreClient = await corePool.connect();
     socialClient = await socialPool.connect();
 
-    await coreClient.query("BEGIN READ ONLY");
+    await coreClient.query(mode === "apply" ? "BEGIN" : "BEGIN READ ONLY");
     coreTx = true;
+    coreClient.__socialBlockFenceApplyLock = mode === "apply";
     if (mode === "apply") {
       await socialClient.query("BEGIN");
       socialTx = true;
       await socialClient.query("SELECT pg_advisory_xact_lock($1::bigint)", [
         SOCIAL_BLOCK_FENCE_LOCK_ID,
       ]);
-      lockAcquired = true;
     } else {
       await socialClient.query("BEGIN READ ONLY");
       socialTx = true;
