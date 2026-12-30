@@ -942,7 +942,7 @@ export function compareSchemaObjects(
     const compatibleCatalogAnimeSql =
       db === "hikari-catalog-principal" && obj.type === "table" && obj.name === "catalog_anime"
         ? normalizedExpectedSql.replace(
-            /,?show_in_recent integer not null default 1 check\\(show_in_recent in\\(0,1\\)\\)/,
+            /,?show_in_recent integer not null default 1 check\(show_in_recent in\(0,1\\)\\)/,
             "",
           )
         : normalizedExpectedSql;
@@ -981,7 +981,7 @@ export function compareSchemaObjects(
     const compatibleCatalogAnimeSql =
       db === "hikari-catalog-principal" && obj.type === "table" && obj.name === "catalog_anime"
         ? normalizedActualSql.replace(
-            /,?show_in_recent integer not null default 1 check\\(show_in_recent in\\(0,1\\)\\)/,
+            /,?show_in_recent integer not null default 1 check\(show_in_recent in\(0,1\\)\\)/,
             "",
           )
         : normalizedActualSql;
