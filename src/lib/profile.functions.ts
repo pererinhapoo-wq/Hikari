@@ -6,7 +6,8 @@ import {
   authMiddleware,
   optionalAuthMiddleware,
 } from "@/lib/auth/middleware";
-import { getLegacyCoreSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getCore2Sql } from "@/lib/core2-db";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { ensureUserProfile } from "@/lib/profile-provision";
 import {
@@ -870,7 +871,7 @@ export const getProfile =
   })
     .middleware([authMiddleware])
     .handler(async ({ context }) => {
-      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+      const sql = await getCore2Sql();
       return executeGetProfile(sql, context.userId);
     });
 
@@ -1288,38 +1289,23 @@ export async function executeGetPublicProfile(
   const checkViewerAdmin = Boolean(viewerUserId && !privacy.isOwner);
   const socialSql = socialSqlOverride ?? (await getSocialSql());
 
-  const [coreMetaRows, commentCount, blockedSet] = await Promise.all([
-    sql<{
-      viewerEmail: string | null;
-      viewerRole: string | null;
-    }>`
-      select
-        case
-          when ${checkViewerAdmin}
-            then (
-              select u."email"
-              from "user" u
-              where u."id" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerEmail",
-        case
-          when ${checkViewerAdmin}
-            then (
-              select p."role"
-              from "profile" p
-              where p."userId" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerRole"
-    `,
+  const profileSql = await resolveProfileSql(profileSqlOverride);
+  const [viewerUserRows, viewerProfileRows, commentCount, blockedSet] = await Promise.all([
+    checkViewerAdmin && viewerUserId
+      ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
+      : Promise.resolve([] as Array<{ email: string | null }>),
+    checkViewerAdmin && viewerUserId
+      ? profileSql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
+      : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
     getMutualBlockedUserIds(socialSql, row.userId, viewerUserId),
   ]);
+  const coreMetaRows = [{
+    viewerEmail: viewerUserRows[0]?.email ?? null,
+    viewerRole: viewerProfileRows[0]?.role ?? null,
+  }];
 
   let followersCount = 0;
   let followingCount = 0;
@@ -1350,7 +1336,10 @@ export async function executeGetPublicProfile(
     // Fail-open default
   }
 
-  const meta = coreMetaRows[0];
+  const meta = {
+    viewerEmail: viewerUserRows[0]?.email ?? null,
+    viewerRole: viewerProfileRows[0]?.role ?? null,
+  };
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
@@ -1381,7 +1370,7 @@ export const getPublicProfile =
     .validator((d: { nick: string }) => d)
     .handler(async ({ context, data }) => {
       const viewerUserId = context?.userId ?? null;
-      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+      const sql = await getCore2Sql();
       return executeGetPublicProfile(sql, data?.nick, viewerUserId);
     });
 
@@ -1443,33 +1432,14 @@ export async function executeGetPublicProfileBundle(
   let trackingStatsFailed = false;
   let favoritesFailed = false;
 
-  const [coreMetaRows, bundleCommentCount, blockedSet, trackingStats, favoritesRes] = await Promise.all([
-    sql<{
-      viewerEmail: string | null;
-      viewerRole: string | null;
-    }>`
-      select
-        case
-          when ${checkViewerAdmin}
-            then (
-              select u."email"
-              from "user" u
-              where u."id" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerEmail",
-        case
-          when ${checkViewerAdmin}
-            then (
-              select p."role"
-              from "profile" p
-              where p."userId" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerRole"
-    `,
+  const profileSql = await resolveProfileSql(profileSqlOverride);
+  const [viewerUserRows, viewerProfileRows, bundleCommentCount, blockedSet, trackingStats, favoritesRes] = await Promise.all([
+    checkViewerAdmin && viewerUserId
+      ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
+      : Promise.resolve([] as Array<{ email: string | null }>),
+    checkViewerAdmin && viewerUserId
+      ? profileSql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
+      : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
@@ -1588,7 +1558,7 @@ export const getPublicProfileBundle = createServerFn({
   .handler(async ({ context, data }): Promise<PublicProfileBundle> => {
     // Nunca aceitar viewerUserId enviado pelo cliente: somente context.userId verificado no servidor
     const viewerUserId = context?.userId ?? null;
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
       getProfileSql(),
       getCatalogSql(),
@@ -1705,7 +1675,7 @@ export const getAccountProfileBundle = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<AccountProfileBundle> => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
       getProfileSql(),
       getCatalogSql(),
@@ -1817,7 +1787,7 @@ export const getProfileFollowers =
       context,
       data,
     }): Promise<PaginatedProfileUsers> => {
-      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+      const sql = await getCore2Sql();
       return executeGetProfileFollowers(sql, context?.userId ?? null, data);
     });
 
@@ -1917,7 +1887,7 @@ export const getProfileFollowing =
       context,
       data,
     }): Promise<PaginatedProfileUsers> => {
-      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+      const sql = await getCore2Sql();
       return executeGetProfileFollowing(sql, context?.userId ?? null, data);
     });
 
@@ -2798,7 +2768,7 @@ export const getPublicProfileFollowers =
       const targetUserId = (data?.userId || "").trim();
       if (!targetUserId) throw new Error("Usuário não informado.");
 
-      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+      const sql = await getCore2Sql();
       const res = await executeGetPublicProfileFollowers(sql, targetUserId, viewerUserId, {
         page: data?.page,
         limit: data?.limit,
@@ -2924,7 +2894,7 @@ export const getPublicProfileFollowing =
       const targetUserId = (data?.userId || "").trim();
       if (!targetUserId) throw new Error("Usuário não informado.");
 
-      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+      const sql = await getCore2Sql();
       const res = await executeGetPublicProfileFollowing(sql, targetUserId, viewerUserId, {
         page: data?.page,
         limit: data?.limit,
@@ -3347,7 +3317,7 @@ export const updateProfile =
     .middleware([authMiddleware])
     .validator((d: unknown) => updateProfileInputSchema.parse(d))
     .handler(async ({ context, data }) => {
-      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+      const sql = await getCore2Sql();
       return executeUpdateProfile(sql, context.userId, data);
     });
 
@@ -4526,7 +4496,7 @@ export const setUserBadge = createServerFn({
     setUserBadgeSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeSetUserBadge(
       sql,
       {
