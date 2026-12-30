@@ -358,6 +358,7 @@ type RawListSummaryItemRow = {
 async function buildListSummariesWithCanonicalResolution(
   sql: Sql,
   lists: RawListHeaderRow[],
+  catalogSql: Sql = sql,
 ): Promise<ProfileListSummary[]> {
   if (lists.length === 0) return [];
 
@@ -380,7 +381,7 @@ async function buildListSummariesWithCanonicalResolution(
   );
   const resolvedMetaMap =
     uniqueAnimeIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, uniqueAnimeIds, snapshotsById)
+      ? await resolveCatalogMetadataMap(catalogSql, uniqueAnimeIds, snapshotsById)
       : new Map();
 
   const itemsByListId = new Map<string, RawListSummaryItemRow[]>();
@@ -432,6 +433,7 @@ async function buildListSummariesWithCanonicalResolution(
 export async function executeGetMyProfileLists(
   sql: Sql,
   userId: string,
+  catalogSql: Sql = sql,
 ): Promise<ProfileListSummary[]> {
   const rows = await sql.query<RawListHeaderRow>(
     `SELECT "id", "userId", "title", "description", "isPublic", "createdAt", "updatedAt"
@@ -441,7 +443,7 @@ export async function executeGetMyProfileLists(
     [userId],
   );
 
-  return buildListSummariesWithCanonicalResolution(sql, rows);
+  return buildListSummariesWithCanonicalResolution(sql, rows, catalogSql);
 }
 
 /**
@@ -454,15 +456,18 @@ export const getMyProfileLists = createServerFn({
   .middleware([authMiddleware])
   .validator(getMyProfileListsSchema)
   .handler(async ({ context }): Promise<ProfileListSummary[]> => {
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeGetMyProfileLists(sql, context.userId);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetMyProfileLists(profileSql, context.userId, catalogSql);
   });
 
 export async function executeGetPublicProfileLists(
   sql: Sql,
   targetUserId: string,
   viewerId: string | null,
-  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql },
+  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql; catalogSql?: Sql },
 ): Promise<ProfileListSummary[]> {
   const cleanTargetUserId = (targetUserId || "").trim();
   if (!cleanTargetUserId) throw new Error("Usuário não informado.");
@@ -484,7 +489,8 @@ export async function executeGetPublicProfileLists(
   }
 
   const isOwner = Boolean(viewerId && viewerId === cleanTargetUserId);
-  const rows = await sql.query<RawListHeaderRow>(
+  const profileSql = options?.profileSql ?? await getProfileSql();
+  const rows = await profileSql.query<RawListHeaderRow>(
     `SELECT "id", "userId", "title", "description", "isPublic", "createdAt", "updatedAt"
      FROM "user_custom_list"
      WHERE "userId" = $1
@@ -493,7 +499,8 @@ export async function executeGetPublicProfileLists(
     [cleanTargetUserId, isOwner],
   );
 
-  return buildListSummariesWithCanonicalResolution(sql, rows);
+  const catalogSql = options?.catalogSql ?? (await import("@/lib/catalog-db")).getCatalogSql();
+  return buildListSummariesWithCanonicalResolution(profileSql, rows, await catalogSql);
 }
 
 /**
@@ -509,8 +516,14 @@ export const getPublicProfileLists = createServerFn({
     const targetUserId = (data?.userId || "").trim();
     if (!targetUserId) throw new Error("Usuário não informado.");
 
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeGetPublicProfileLists(sql, targetUserId, viewerId);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetPublicProfileLists(profileSql, targetUserId, viewerId, {
+      profileSql,
+      catalogSql,
+    });
   });
 
 export async function executeGetProfileListDetails(
