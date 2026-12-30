@@ -1186,24 +1186,11 @@ export async function runFourDbGenerationStatus(
   };
 }
 
-async function readDistinctSet(
-  client: Client,
-  table: string,
-  column: string,
-): Promise<Set<string>> {
-  const res = await client.execute(`SELECT DISTINCT ${quoteIdent(column)} AS val FROM ${quoteIdent(table)}`);
-  const set = new Set<string>();
-  for (const row of res.rows) {
-    const val = String(row.val ?? "").trim();
-    if (val) set.add(val);
-  }
-  return set;
-}
-
 /**
- * 7) Read-only verification gate across ALL FOUR staging generations BEFORE
- *    a single live row can be modified. Validates exact row counts, intra-DB FKs,
- *    cross-DB referential integrity, and live episode_sources safety.
+ * 7) Read-only staging gate. Each Turso database is queried once for compact
+ * aggregates and bounded keysets; episode/entity relationship rows are never
+ * materialized in the Worker. This keeps the Worker subrequest and memory
+ * budgets bounded for the full Kitsu catalog.
  */
 export async function runFourDbVerifyStaging(
   request: VerifyStagingRequest,
@@ -1229,176 +1216,321 @@ export async function runFourDbVerifyStaging(
     orphanPublicAliasIds: 0, issues: [],
   };
   const clients = new Map<FourDbLogicalName, Client>();
+  const catalogAnimeIds = new Set<string>();
+  const entityAnimeIds = new Set<string>();
+  const publicAnimeIds = new Set<string>();
+  const catalogOldIds = new Set<string>();
+  const publicOldIds = new Set<string>();
+  const seasonAnimeRefs = new Map<string, number>();
+  const episodeAnimeRefs = new Map<string, number>();
+  let episodeIdSignature = "";
+  let publicEpisodeIdSignature = "";
+
+  const sqlLiteral = (value: string) => "'" + value.replace(/'/g, "''") + "'";
   const st = (table: string) => stagingTableName(genSuffix, table);
-  const readSet = (rows: Array<Record<string, unknown>>, key: string) => {
-    const values = new Set<string>();
-    for (const row of rows) {
-      const value = String(row[key] ?? "").trim();
-      if (value) values.add(value);
-    }
-    return values;
+  const addIntegrityCount = (branches: string[], key: string, query: string) => {
+    branches.push(
+      "SELECT 'integrity' AS kind, " + sqlLiteral(key) +
+      " AS key, CAST((" + query + ") AS TEXT) AS value",
+    );
   };
+  const addValueRows = (branches: string[], kind: string, query: string) => {
+    branches.push(
+      "SELECT " + sqlLiteral(kind) + " AS kind, '' AS key, CAST(value AS TEXT) AS value FROM (" + query + ")",
+    );
+  };
+  const buildIdSignature = (table: string, column: string) => {
+    const col = quoteIdent(column);
+    const weights = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97];
+    const charScore = weights.map((weight, index) =>
+      "COALESCE(unicode(substr(" + col + ", " + (index + 1) + ", 1)), 0) * " + weight,
+    ).join(" + ");
+    const score = "COALESCE(SUM(length(" + col + ") * 127 + " + charScore + "), 0)";
+    return (
+      "SELECT 'episode_signature' AS kind, '' AS key, " +
+      "CAST(COUNT(*) || ':' || COALESCE(MIN(" + col + "), '') || ':' || " +
+      "COALESCE(MAX(" + col + "), '') || ':' || COALESCE(SUM(length(" + col + ")), 0) || ':' || " +
+      score + " AS TEXT) AS value FROM " + quoteIdent(table)
+    );
+  };
+
   try {
     if (!targetValidation.ok) {
       crossDbIntegrity.ok = false;
       return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
     }
 
-    // One HTTP batch per database: run/fingerprint, staged-table inventory and all row counts.
+    // One compact SQL statement per Turso database. UNION ALL emits only
+    // counts, trigger names, anime keys and one scalar episode-ID signature.
     for (const slot of FOUR_DB_SLOTS) {
-      const client = factory(slot.db, targetValidation.validatedTargets[slot.db]!);
-      clients.set(slot.db, client);
-      const tableNames = slot.insertOrder.map(st);
-      // Keep each database verification to three SQL statements. Sending one
-      // COUNT query per staging table can exceed the Cloudflare Worker subrequest
-      // budget when all four databases are checked in the same invocation.
-      const countSql = slot.insertOrder
-        .map((table, index) => `SELECT ? AS table_name, COUNT(*) AS cnt FROM ${quoteIdent(tableNames[index])}`)
-        .join(" UNION ALL ");
-      const statements: InStatement[] = [
-        { sql: `SELECT "source_fingerprint" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`, args: [request.runId] },
-        { sql: `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN (${tableNames.map(() => "?").join(",")})`, args: tableNames },
-        { sql: countSql, args: [...slot.insertOrder] },
-      ];
-      const results = await client.batch(statements);
-      const runRows = results[0].rows;
-      if (!runRows.length) {
-        blockers.push(`${slot.db}: geração "${request.runId}" não encontrada.`);
-        continue;
-      }
-      const fingerprint = String(runRows[0]?.source_fingerprint ?? "");
-      if (fingerprint.toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
-        blockers.push(`${slot.db}: fingerprint da geração diverge dos arquivos selecionados.`);
-        continue;
-      }
-      const existing = new Set(results[1].rows.map((row) => String(row.name ?? "")));
-      const actualCounts = new Map(
-        results[2].rows.map((row) => [String(row.table_name ?? ""), Number(row.cnt ?? 0)]),
-      );
-      for (let i = 0; i < slot.insertOrder.length; i += 1) {
-        const table = slot.insertOrder[i];
-        const expected = request.expectedCounts[slot.db][table] ?? 0;
-        const stageTable = tableNames[i];
-        if (!existing.has(stageTable)) {
-          countsByDb[slot.db][table] = { expected, actual: -1, match: false };
-          blockers.push(`${slot.db}: tabela de staging ${stageTable} ausente.`);
-          continue;
+      let client: Client | null = null;
+      try {
+        client = factory(slot.db, targetValidation.validatedTargets[slot.db]!);
+        clients.set(slot.db, client);
+        const tableNames = slot.insertOrder.map(st);
+        const branches: string[] = [];
+
+        branches.push(
+          "SELECT 'fingerprint' AS kind, '' AS key, CAST(\"source_fingerprint\" AS TEXT) AS value " +
+          "FROM " + quoteIdent(IMPORT_RUNS_CONTROL_TABLE) + " WHERE \"run_id\" = ?",
+        );
+        branches.push(
+          "SELECT 'table' AS kind, \"name\" AS key, '1' AS value FROM \"sqlite_master\" " +
+          "WHERE \"type\" = 'table' AND \"name\" IN (" + tableNames.map(sqlLiteral).join(",") + ")",
+        );
+        for (let index = 0; index < slot.insertOrder.length; index += 1) {
+          const table = slot.insertOrder[index];
+          branches.push(
+            "SELECT 'count' AS kind, " + sqlLiteral(table) +
+            " AS key, CAST(COUNT(*) AS TEXT) AS value FROM " + quoteIdent(tableNames[index]),
+          );
         }
-        const actual = actualCounts.get(table) ?? 0;
-        const match = actual === expected;
-        countsByDb[slot.db][table] = { expected, actual, match };
-        if (!match) blockers.push(`${slot.db}.${table} (staging): contagem=${actual}, esperado=${expected}.`);
+
+        if (slot.db === "hikari-catalog-principal") {
+          addIntegrityCount(
+            branches,
+            "orphanAnimeAliasIds",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("anime_alias")) + " aa LEFT JOIN " +
+            quoteIdent(st("catalog_anime")) + " a ON a.\"id\" = aa.\"anime_id\" WHERE a.\"id\" IS NULL",
+          );
+          addIntegrityCount(
+            branches,
+            "orphanIdAliasCurrentIds",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("catalog_anime_id_alias")) + " ia LEFT JOIN " +
+            quoteIdent(st("catalog_anime")) + " a ON a.\"id\" = ia.\"current_id\" WHERE a.\"id\" IS NULL",
+          );
+          addValueRows(
+            branches,
+            "catalog_anime_id",
+            "SELECT \"id\" AS value FROM " + quoteIdent(st("catalog_anime")) + " WHERE \"id\" IS NOT NULL",
+          );
+          addValueRows(
+            branches,
+            "catalog_alias_old_id",
+            "SELECT \"old_id\" AS value FROM " + quoteIdent(st("catalog_anime_id_alias")) + " WHERE \"old_id\" IS NOT NULL",
+          );
+          branches.push(
+            "SELECT 'trigger' AS kind, \"name\" AS key, '1' AS value FROM \"sqlite_master\" " +
+            "WHERE \"type\" = 'trigger' AND \"name\" IN (" +
+            CATALOG_SEARCH_TRIGGER_NAMES.map(sqlLiteral).join(",") + ")",
+          );
+        } else if (slot.db === "hikari-entities") {
+          addIntegrityCount(
+            branches,
+            "orphanAnimeCharacterIds",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("anime_character")) + " ac LEFT JOIN " +
+            quoteIdent(st("catalog_character")) + " c ON c.\"id\" = ac.\"characterId\" WHERE c.\"id\" IS NULL",
+          );
+          addIntegrityCount(
+            branches,
+            "orphanVoiceActorRefs",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("character_voice_actor")) + " va " +
+            "LEFT JOIN " + quoteIdent(st("catalog_person")) + " p ON p.\"id\" = va.\"personId\" " +
+            "LEFT JOIN " + quoteIdent(st("anime_character")) + " ac " +
+            "ON ac.\"animeId\" = va.\"animeId\" AND ac.\"characterId\" = va.\"characterId\" " +
+            "WHERE p.\"id\" IS NULL OR ac.\"animeId\" IS NULL",
+          );
+          addIntegrityCount(
+            branches,
+            "orphanAnimeStudioIds",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("anime_studio")) + " x LEFT JOIN " +
+            quoteIdent(st("catalog_studio")) + " s ON s.\"id\" = x.\"studioId\" WHERE s.\"id\" IS NULL",
+          );
+          addIntegrityCount(
+            branches,
+            "orphanAnimeCompanyIds",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("anime_company")) + " x LEFT JOIN " +
+            quoteIdent(st("catalog_company")) + " c ON c.\"id\" = x.\"companyId\" WHERE c.\"id\" IS NULL",
+          );
+          addIntegrityCount(
+            branches,
+            "orphanAnimeStaffPersonIds",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("anime_staff")) + " x LEFT JOIN " +
+            quoteIdent(st("catalog_person")) + " p ON p.\"id\" = x.\"personId\" WHERE p.\"id\" IS NULL",
+          );
+          addValueRows(
+            branches,
+            "entity_anime_id",
+            "SELECT \"animeId\" AS value FROM " + quoteIdent(st("anime_character")) +
+            " WHERE \"animeId\" IS NOT NULL UNION SELECT \"animeId\" AS value FROM " +
+            quoteIdent(st("character_voice_actor")) + " WHERE \"animeId\" IS NOT NULL UNION " +
+            "SELECT \"animeId\" AS value FROM " + quoteIdent(st("anime_studio")) +
+            " WHERE \"animeId\" IS NOT NULL UNION SELECT \"animeId\" AS value FROM " +
+            quoteIdent(st("anime_company")) + " WHERE \"animeId\" IS NOT NULL UNION " +
+            "SELECT \"animeId\" AS value FROM " + quoteIdent(st("anime_staff")) + " WHERE \"animeId\" IS NOT NULL",
+          );
+        } else if (slot.db === "hikari-episodes") {
+          addIntegrityCount(
+            branches,
+            "orphanEpisodeSeasonKeys",
+            "SELECT COUNT(*) FROM " + quoteIdent(st("catalog_episode")) + " e LEFT JOIN " +
+            quoteIdent(st("catalog_season")) + " s ON s.\"animeId\" = e.\"animeId\" " +
+            "AND s.\"number\" = e.\"seasonNumber\" WHERE s.\"animeId\" IS NULL",
+          );
+          branches.push(
+            "SELECT 'season_anime_id' AS kind, CAST(\"animeId\" AS TEXT) AS key, " +
+            "CAST(COUNT(*) AS TEXT) AS value FROM " + quoteIdent(st("catalog_season")) +
+            " GROUP BY \"animeId\"",
+          );
+          branches.push(
+            "SELECT 'episode_anime_id' AS kind, CAST(\"animeId\" AS TEXT) AS key, " +
+            "CAST(COUNT(*) AS TEXT) AS value FROM " + quoteIdent(st("catalog_episode")) +
+            " GROUP BY \"animeId\"",
+          );
+          branches.push(
+            "SELECT 'source_schema' AS kind, '' AS key, COALESCE((" +
+            "SELECT \"sql\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"name\" = 'episode_sources'" +
+            "), '') AS value",
+          );
+          branches.push(buildIdSignature(st("catalog_episode"), "id"));
+        } else if (slot.db === "hikari-public-read") {
+          addValueRows(
+            branches,
+            "public_anime_id",
+            "SELECT \"anime_id\" AS value FROM " + quoteIdent(st("public_anime_projection")) +
+            " WHERE \"anime_id\" IS NOT NULL",
+          );
+          addValueRows(
+            branches,
+            "public_alias_old_id",
+            "SELECT \"old_id\" AS value FROM " + quoteIdent(st("public_anime_alias_projection")) +
+            " WHERE \"old_id\" IS NOT NULL",
+          );
+          branches.push(buildIdSignature(st("public_episode_projection"), "episode_id"));
+        }
+
+        const result = await client.execute({
+          sql: branches.join(" UNION ALL "),
+          args: [request.runId],
+        });
+        const tableInventory = new Set<string>();
+        const actualCounts = new Map<string, number>();
+        let fingerprint = "";
+        let hasFingerprint = false;
+        let sourceSchema = "";
+
+        for (const row of result.rows) {
+          const kind = String(row.kind ?? "");
+          const key = String(row.key ?? "");
+          const value = String(row.value ?? "");
+          if (kind === "fingerprint") {
+            fingerprint = value;
+            hasFingerprint = true;
+          } else if (kind === "table") {
+            tableInventory.add(key);
+          } else if (kind === "count") {
+            actualCounts.set(key, Number(value));
+          } else if (kind === "integrity") {
+            (crossDbIntegrity as unknown as Record<string, number>)[key] = Number(value);
+          } else if (kind === "trigger") {
+            liveTriggers.add(key);
+          } else if (kind === "source_schema") {
+            sourceSchema = value;
+          } else if (kind === "catalog_anime_id") {
+            catalogAnimeIds.add(value);
+          } else if (kind === "catalog_alias_old_id") {
+            catalogOldIds.add(value);
+          } else if (kind === "entity_anime_id") {
+            entityAnimeIds.add(value);
+          } else if (kind === "season_anime_id") {
+            seasonAnimeRefs.set(key, Number(value));
+          } else if (kind === "episode_anime_id") {
+            episodeAnimeRefs.set(key, Number(value));
+          } else if (kind === "public_anime_id") {
+            publicAnimeIds.add(value);
+          } else if (kind === "public_alias_old_id") {
+            publicOldIds.add(value);
+          } else if (kind === "episode_signature") {
+            if (slot.db === "hikari-episodes") episodeIdSignature = value;
+            if (slot.db === "hikari-public-read") publicEpisodeIdSignature = value;
+          }
+        }
+
+        if (!hasFingerprint) {
+          blockers.push(slot.db + ": geração \"" + request.runId + "\" não encontrada.");
+        } else if (fingerprint.toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
+          blockers.push(slot.db + ": fingerprint da geração diverge dos arquivos selecionados.");
+        }
+
+        for (let index = 0; index < slot.insertOrder.length; index += 1) {
+          const table = slot.insertOrder[index];
+          const expected = request.expectedCounts[slot.db][table] ?? 0;
+          const stageTable = tableNames[index];
+          if (!tableInventory.has(stageTable)) {
+            countsByDb[slot.db][table] = { expected, actual: -1, match: false };
+            blockers.push(slot.db + ": tabela de staging " + stageTable + " ausente.");
+            continue;
+          }
+          const actual = actualCounts.get(table) ?? 0;
+          const match = actual === expected;
+          countsByDb[slot.db][table] = { expected, actual, match };
+          if (!match) blockers.push(slot.db + "." + table + " (staging): contagem=" + actual + ", esperado=" + expected + ".");
+        }
+
+        if (slot.db === "hikari-catalog-principal") {
+          const missingTriggers = CATALOG_SEARCH_TRIGGER_NAMES.filter((name) => !liveTriggers.has(name));
+          if (missingTriggers.length) {
+            blockers.push("hikari-catalog-principal: triggers FTS5 ausentes (" + missingTriggers.join(", ") + ").");
+          }
+        }
+
+        // The Player table is live and preserved. Check its FK against staged
+        // episode IDs with a scalar anti-join instead of transferring every ID.
+        if (slot.db === "hikari-episodes" && sourceSchema) {
+          const sourceColumns = await readTableColumns(client, "episode_sources");
+          const fkCol = sourceColumns.includes("episode_id")
+            ? "episode_id"
+            : sourceColumns.includes("episodeId")
+              ? "episodeId"
+              : null;
+          if (fkCol) {
+            const sourceOrphans = await client.execute(
+              "SELECT COUNT(*) AS cnt FROM \"episode_sources\" src WHERE NOT EXISTS (" +
+              "SELECT 1 FROM " + quoteIdent(st("catalog_episode")) +
+              " ep WHERE ep.\"id\" = src." + quoteIdent(fkCol) + ")",
+            );
+            crossDbIntegrity.orphanLiveEpisodeSources = Number(sourceOrphans.rows[0]?.cnt ?? 0);
+          }
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Falha na validação do staging.";
+        blockers.push(slot.db + ": " + message);
       }
     }
+
     if (blockers.length) {
       crossDbIntegrity.ok = false;
       crossDbIntegrity.issues.push("Validação cruzada interrompida por pendências de staging/contagem.");
       return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
     }
 
-    const cat = clients.get("hikari-catalog-principal")!;
-    const ent = clients.get("hikari-entities")!;
-    const ep = clients.get("hikari-episodes")!;
-    const pub = clients.get("hikari-public-read")!;
-
-    // Read all relationship keysets using four batched HTTP requests, rather than one request per query.
-    const catSql = [
-      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_anime"))}`,
-      `SELECT DISTINCT "anime_id" AS val FROM ${quoteIdent(st("anime_alias"))}`,
-      `SELECT DISTINCT "current_id" AS val FROM ${quoteIdent(st("catalog_anime_id_alias"))}`,
-      `SELECT DISTINCT "old_id" AS val FROM ${quoteIdent(st("catalog_anime_id_alias"))}`,
-      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'trigger'`,
-    ];
-    const entSql = [
-      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_character"))}`,
-      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_person"))}`,
-      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_studio"))}`,
-      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_company"))}`,
-      `SELECT "animeId", "characterId" FROM ${quoteIdent(st("anime_character"))}`,
-      `SELECT "animeId", "characterId", "personId" FROM ${quoteIdent(st("character_voice_actor"))}`,
-      `SELECT DISTINCT "animeId" AS val FROM ${quoteIdent(st("anime_studio"))}`,
-      `SELECT DISTINCT "studioId" AS val FROM ${quoteIdent(st("anime_studio"))}`,
-      `SELECT DISTINCT "animeId" AS val FROM ${quoteIdent(st("anime_company"))}`,
-      `SELECT DISTINCT "companyId" AS val FROM ${quoteIdent(st("anime_company"))}`,
-      `SELECT DISTINCT "animeId" AS val FROM ${quoteIdent(st("anime_staff"))}`,
-      `SELECT DISTINCT "personId" AS val FROM ${quoteIdent(st("anime_staff"))}`,
-    ];
-    const epSql = [
-      `SELECT "animeId", "number" FROM ${quoteIdent(st("catalog_season"))}`,
-      `SELECT "id", "animeId", "seasonNumber" FROM ${quoteIdent(st("catalog_episode"))}`,
-      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = 'episode_sources'`,
-    ];
-    const pubSql = [
-      `SELECT DISTINCT "anime_id" AS val FROM ${quoteIdent(st("public_anime_projection"))}`,
-      `SELECT DISTINCT "episode_id" AS val FROM ${quoteIdent(st("public_episode_projection"))}`,
-      `SELECT DISTINCT "old_id" AS val FROM ${quoteIdent(st("public_anime_alias_projection"))}`,
-    ];
-    const [catR, entR, epR, pubR] = await Promise.all([
-      cat.batch(catSql), ent.batch(entSql), ep.batch(epSql), pub.batch(pubSql),
-    ]);
-    const catalogAnimeIds = readSet(catR[0].rows, "val");
-    const aliasAnimeIds = readSet(catR[1].rows, "val");
-    const idAliasCurrentIds = readSet(catR[2].rows, "val");
-    const catalogOldIds = readSet(catR[3].rows, "val");
-    for (const id of aliasAnimeIds) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanAnimeAliasIds++;
-    for (const id of idAliasCurrentIds) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanIdAliasCurrentIds++;
-
-    const charIds = readSet(entR[0].rows, "val");
-    const personIds = readSet(entR[1].rows, "val");
-    const studioIds = readSet(entR[2].rows, "val");
-    const companyIds = readSet(entR[3].rows, "val");
-    const entAnimeIds = new Set<string>();
-    const animeCharKeys = new Set<string>();
-    for (const row of entR[4].rows) {
-      const aid = String(row.animeId ?? ""), cid = String(row.characterId ?? "");
-      if (aid) entAnimeIds.add(aid);
-      animeCharKeys.add(`${aid}::${cid}`);
-      if (!charIds.has(cid)) crossDbIntegrity.orphanAnimeCharacterIds++;
+    for (const id of entityAnimeIds) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanEntityAnimeIds += 1;
     }
-    for (const row of entR[5].rows) {
-      const aid = String(row.animeId ?? ""), cid = String(row.characterId ?? ""), pid = String(row.personId ?? "");
-      if (aid) entAnimeIds.add(aid);
-      if (!personIds.has(pid) || !animeCharKeys.has(`${aid}::${cid}`)) crossDbIntegrity.orphanVoiceActorRefs++;
+    for (const [id, count] of seasonAnimeRefs) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanSeasonAnimeIds += count;
     }
-    for (const id of readSet(entR[6].rows, "val")) entAnimeIds.add(id);
-    for (const id of readSet(entR[7].rows, "val")) if (!studioIds.has(id)) crossDbIntegrity.orphanAnimeStudioIds++;
-    for (const id of readSet(entR[8].rows, "val")) entAnimeIds.add(id);
-    for (const id of readSet(entR[9].rows, "val")) if (!companyIds.has(id)) crossDbIntegrity.orphanAnimeCompanyIds++;
-    for (const id of readSet(entR[10].rows, "val")) entAnimeIds.add(id);
-    for (const id of readSet(entR[11].rows, "val")) if (!personIds.has(id)) crossDbIntegrity.orphanAnimeStaffPersonIds++;
-    for (const id of entAnimeIds) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanEntityAnimeIds++;
-
-    const seasonKeys = new Set<string>();
-    for (const row of epR[0].rows) {
-      const aid = String(row.animeId ?? ""), num = Number(row.number ?? 0);
-      seasonKeys.add(`${aid}::${num}`);
-      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanSeasonAnimeIds++;
+    for (const [id, count] of episodeAnimeRefs) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanEpisodeAnimeIds += count;
     }
-    const stagedEpisodeIds = new Set<string>();
-    for (const row of epR[1].rows) {
-      const eid = String(row.id ?? ""), aid = String(row.animeId ?? ""), sn = Number(row.seasonNumber ?? 0);
-      if (eid) stagedEpisodeIds.add(eid);
-      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanEpisodeAnimeIds++;
-      if (!seasonKeys.has(`${aid}::${sn}`)) crossDbIntegrity.orphanEpisodeSeasonKeys++;
+    for (const id of publicAnimeIds) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanPublicAnimeIds += 1;
     }
-
-    // Existing Player sources are checked read-only and preserved.
-    if (epR[2].rows.length) {
-      const cols = await readTableColumns(ep, "episode_sources");
-      const fkCol = cols.includes("episode_id") ? "episode_id" : cols.includes("episodeId") ? "episodeId" : null;
-      if (fkCol) {
-        const srcRows = await ep.execute(`SELECT DISTINCT ${quoteIdent(fkCol)} AS val FROM "episode_sources"`);
-        for (const id of readSet(srcRows.rows, "val")) if (!stagedEpisodeIds.has(id)) crossDbIntegrity.orphanLiveEpisodeSources++;
-      }
+    for (const id of publicOldIds) {
+      if (!catalogOldIds.has(id)) crossDbIntegrity.orphanPublicAliasIds += 1;
     }
-    for (const id of readSet(pubR[0].rows, "val")) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanPublicAnimeIds++;
-    for (const id of readSet(pubR[1].rows, "val")) if (!stagedEpisodeIds.has(id)) crossDbIntegrity.orphanPublicEpisodeIds++;
-    for (const id of readSet(pubR[2].rows, "val")) if (!catalogOldIds.has(id)) crossDbIntegrity.orphanPublicAliasIds++;
+    // Both tables have primary-key episode IDs. Their compact signatures
+    // compare count, lexical bounds, total ID length and a positional checksum.
+    // Exact row contents are independently protected by the source-file
+    // fingerprint and per-batch SHA-256 receipts.
+    if (!episodeIdSignature || episodeIdSignature !== publicEpisodeIdSignature) {
+      crossDbIntegrity.orphanPublicEpisodeIds = 1;
+    }
 
     const recordIssue = (count: number, label: string) => {
       if (count > 0) {
-        crossDbIntegrity.issues.push(`${label}: ${count} referência(s) órfã(s).`);
-        blockers.push(`Integridade referencial violada — ${label}: ${count} órfão(s).`);
+        crossDbIntegrity.issues.push(label + ": " + count + " referência(s) órfã(s).");
+        blockers.push("Integridade referencial violada — " + label + ": " + count + " órfão(s).");
       }
     };
     recordIssue(crossDbIntegrity.orphanAnimeAliasIds, "anime_alias.anime_id → catalog_anime.id");
@@ -1418,16 +1550,24 @@ export async function runFourDbVerifyStaging(
     recordIssue(crossDbIntegrity.orphanPublicAliasIds, "public_anime_alias_projection.old_id → catalog_anime_id_alias.old_id");
     crossDbIntegrity.ok = crossDbIntegrity.issues.length === 0;
 
-    const liveTriggers = new Set(catR[4].rows.map((row) => String(row.name ?? "")));
-    const missingTriggers = CATALOG_SEARCH_TRIGGER_NAMES.filter((name) => !liveTriggers.has(name));
-    if (missingTriggers.length) blockers.push(`hikari-catalog-principal: triggers FTS5 ausentes (${missingTriggers.join(", ")}).`);
-
     if (!blockers.length) {
       const now = new Date().toISOString();
-      await Promise.all(FOUR_DB_SLOTS.map((slot) => clients.get(slot.db)!.execute({
-        sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} SET "state" = 'staged_verified', "staged_counts_json" = ?, "updated_at" = ?, "error_message" = NULL WHERE "run_id" = ?`,
-        args: [JSON.stringify(Object.fromEntries(slot.insertOrder.map((table) => [table, countsByDb[slot.db][table]?.actual ?? 0]))), now, request.runId],
-      })));
+      for (const slot of FOUR_DB_SLOTS) {
+        const client = clients.get(slot.db);
+        if (!client) throw new Error("Conexão ausente ao finalizar " + slot.db + ".");
+        await client.execute({
+          sql: "UPDATE " + quoteIdent(IMPORT_RUNS_CONTROL_TABLE) +
+            " SET \"state\" = 'staged_verified', \"staged_counts_json\" = ?, \"updated_at\" = ?, \"error_message\" = NULL" +
+            " WHERE \"run_id\" = ?",
+          args: [
+            JSON.stringify(Object.fromEntries(
+              slot.insertOrder.map((table) => [table, countsByDb[slot.db][table]?.actual ?? 0]),
+            )),
+            now,
+            request.runId,
+          ],
+        });
+      }
     }
     return { ok: blockers.length === 0, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
   } catch (err) {
