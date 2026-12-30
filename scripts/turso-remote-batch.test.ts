@@ -62,6 +62,10 @@ test("Turso identity accepts legacy and regional AWS endpoints for the exact dat
         "libsql://hikari-catalog-principal-2-hikari-catalog-principal-2.edge.aws-sa-east-1.turso.io",
         "hikari-catalog-principal-2",
       ));
+      assert.doesNotThrow(() => assertTursoUrlMatchesDatabase(
+        "libsql://hikari-catalogo-principal-2-hikari-catalog-principal-2.aws-eu-west-1.turso.io",
+        "hikari-catalog-principal-2",
+      ));
     }
   }
 
