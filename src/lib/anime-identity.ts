@@ -4224,6 +4224,7 @@ export async function resolveEquivalentEpisodeIdsFromDb(
   sql: Sql,
   candidateAnimeIds: string[],
   episodeId: string,
+  episodesSql: Sql = sql,
 ): Promise<{ canonicalEpisodeId: string; candidateEpisodeIds: string[] }> {
   const cleanEpId = episodeId.trim();
   const cleanAnimeIds = Array.from(
@@ -4237,7 +4238,7 @@ export async function resolveEquivalentEpisodeIdsFromDb(
   }
 
   const [activeEpisodes, animeHistRows, aliasHistRows, seasonRows] = await Promise.all([
-    sql<{ id: string; animeId: string; seasonNumber: number | null; number: number }>`
+    episodesSql<{ id: string; animeId: string; seasonNumber: number | null; number: number }>`
       SELECT "id", "animeId", "seasonNumber", "number"
       FROM "catalog_episode"
       WHERE "animeId" = ANY(${cleanAnimeIds})
@@ -4253,7 +4254,7 @@ export async function resolveEquivalentEpisodeIdsFromDb(
       WHERE "old_id" = ANY(${cleanAnimeIds})
          OR "current_id" = ANY(${cleanAnimeIds})
     `,
-    sql<{ number: number }>`
+    episodesSql<{ number: number }>`
       SELECT "number"
       FROM "catalog_season"
       WHERE "animeId" = ANY(${cleanAnimeIds})
