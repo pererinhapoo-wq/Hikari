@@ -389,6 +389,56 @@ test("preflight reports real DB metadata and never exposes credentials or URLs",
   }
 });
 
+test("catalog alias schema accepts only the three known stricter destination CHECK constraints", () => {
+  const expected = `CREATE TABLE catalog_anime_id_alias (
+    "old_id" TEXT NOT NULL PRIMARY KEY,
+    "current_id" TEXT,
+    "anilist_id" INTEGER,
+    "mal_id" INTEGER,
+    "kitsu_id" INTEGER,
+    "title_norm" TEXT,
+    "format" TEXT,
+    "year" INTEGER,
+    "is_dubbed" INTEGER NOT NULL DEFAULT 0,
+    "episode_history" TEXT NOT NULL DEFAULT '[]',
+    "archived_at" TEXT,
+    "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  )`;
+  const actual = `CREATE TABLE "catalog_anime_id_alias" (
+    "old_id" TEXT NOT NULL PRIMARY KEY CHECK (trim("old_id") <> ''),
+    "current_id" TEXT CHECK ("current_id" IS NULL OR (trim("current_id") <> '' AND "current_id" <> "old_id")),
+    "anilist_id" INTEGER,
+    "mal_id" INTEGER,
+    "kitsu_id" INTEGER,
+    "title_norm" TEXT,
+    "format" TEXT,
+    "year" INTEGER,
+    "is_dubbed" INTEGER NOT NULL DEFAULT 0 CHECK ("is_dubbed" IN (0, 1)),
+    "episode_history" TEXT NOT NULL DEFAULT '[]',
+    "archived_at" TEXT,
+    "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`;
+  const diff = compareSchemaObjects(
+    "hikari-catalog-principal",
+    [{ type: "table", name: "catalog_anime_id_alias", table: "catalog_anime_id_alias", sql: expected }],
+    [{ type: "table", name: "catalog_anime_id_alias", table: "catalog_anime_id_alias", sql: actual }],
+  );
+  assert.equal(diff.compatible, true);
+
+  const stricterUnexpected = actual.replace(
+    'CHECK ("is_dubbed" IN (0, 1))',
+    'CHECK ("is_dubbed" IN (0, 1)) CHECK ("year" > 1900)',
+  );
+  const unsafe = compareSchemaObjects(
+    "hikari-catalog-principal",
+    [{ type: "table", name: "catalog_anime_id_alias", table: "catalog_anime_id_alias", sql: expected }],
+    [{ type: "table", name: "catalog_anime_id_alias", table: "catalog_anime_id_alias", sql: stricterUnexpected }],
+  );
+  assert.equal(unsafe.compatible, false);
+});
+
 test("schema check ignores internal staging/control tables and fails closed on missing triggers", async () => {
   const h = await createTestHarness();
   try {
