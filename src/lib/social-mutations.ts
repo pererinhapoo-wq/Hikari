@@ -559,7 +559,7 @@ async function readDirectionWatermark(
 
 /**
  * Captura watermark read-only (MVCC sem locks) dos relacionamentos comprometidos
- * antes do commit de um bloqueio no CORE, permitindo compensar apenas vínculos
+ * antes de ativar a cerca do bloqueio no SOCIAL, permitindo compensar apenas vínculos
  * criados na janela de corrida sem afetar seguidores legítimos pré-existentes.
  */
 export async function capturePreBlockFollowWatermark(
@@ -727,166 +727,6 @@ export async function inspectLingeringRacedFollows(
  * Quando fornecido `pendingPreExistingFollows` de um outbox ainda não processado
  * dessa geração, compensa também eventual corrida pendente antes de liberar `active = false`.
  */
-export async function syncSocialBlockFenceOnUnblock(params: {
-  blockerId: string;
-  targetUserId: string;
-  blockGeneration: number;
-  pendingPreExistingFollows?: PreExistingFollowsPairSnapshot;
-  coreSqlOverride?: Sql;
-  socialSqlOverride?: Sql;
-}): Promise<void> {
-  assertTransactionalSocialOverride(params.socialSqlOverride);
-  const blockerId = params.blockerId.trim();
-  const targetId = params.targetUserId.trim();
-  const blockGeneration = params.blockGeneration;
-
-  if (
-    !blockerId ||
-    !targetId ||
-    blockerId === targetId ||
-    !Number.isSafeInteger(blockGeneration) ||
-    blockGeneration < 1
-  ) {
-    return;
-  }
-
-  const agg1 = formatRelationshipAggregateId(blockerId, targetId);
-  const agg2 = formatRelationshipAggregateId(targetId, blockerId);
-  const ledgerOperationId = createSocialOperationId();
-
-  const postCommit = await withSocialTransaction(async (tx) => {
-    await lockSocialAggregatesInTx(tx, [agg1, agg2]);
-    await lockAndReadSocialBlockFencesInTx(tx, [
-      { blockerId, blockedId: targetId },
-    ]);
-
-    const outboxEventIds: string[] = [];
-    const notifDeletes: Array<{
-      userId: string;
-      actorId: string;
-      types: string[];
-    }> = [];
-
-    if (params.pendingPreExistingFollows) {
-      const directions = [
-        {
-          followerId: blockerId,
-          followingId: targetId,
-          aggId: agg1,
-          blockerDirection: "followerToTarget" as const,
-          preSnapshot: params.pendingPreExistingFollows.outgoing,
-        },
-        {
-          followerId: targetId,
-          followingId: blockerId,
-          aggId: agg2,
-          blockerDirection: "targetToFollower" as const,
-          preSnapshot: params.pendingPreExistingFollows.incoming,
-        },
-      ];
-
-      for (const dir of directions) {
-        const candidate = await detectRacedFollowForDirectionInDb(tx, {
-          followerId: dir.followerId,
-          followingId: dir.followingId,
-          blockerDirection: dir.blockerDirection,
-          blockGeneration,
-          preSnapshot: dir.preSnapshot,
-        });
-        if (!candidate) continue;
-
-        const deleted = await tx<{ followerId: string }>`
-          DELETE FROM "user_follow"
-          WHERE "followerId" = ${dir.followerId}
-            AND "followingId" = ${dir.followingId}
-          RETURNING "followerId"
-        `;
-        if (deleted.length > 0) {
-          const version = await reserveAggregateVersionInTx(tx, dir.aggId);
-          await appendSocialLedgerEventInTx(tx, {
-            eventType: "follow_removed",
-            actorId: blockerId,
-            targetUserId: targetId,
-            operationId: ledgerOperationId,
-            aggregateId: dir.aggId,
-            aggregateVersion: version,
-            eventSeq: 0,
-            payload: {
-              source: "block_race_compensation_pre_unblock",
-              followerId: dir.followerId,
-              followingId: dir.followingId,
-              compensatedOperationId: candidate.followOperationId,
-              compensatedAggregateVersion: candidate.followAggregateVersion,
-              observedBlockGeneration: candidate.observedBlockGeneration,
-              blockGeneration,
-            },
-          });
-          const compOutbox = await recordSocialOutboxEvent(tx, {
-            eventType: "unfollow",
-            actorId: dir.followerId,
-            targetUserId: dir.followingId,
-          });
-          outboxEventIds.push(compOutbox.id);
-          notifDeletes.push({
-            userId: dir.followingId,
-            actorId: dir.followerId,
-            types: ["new_follower", "follow_accept"],
-          });
-          notifDeletes.push({
-            userId: dir.followerId,
-            actorId: dir.followingId,
-            types: ["follow_accept"],
-          });
-        }
-      }
-    }
-
-    await tx`
-      UPDATE "social_block_fences"
-      SET
-        "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", ${blockGeneration}),
-        "active" = CASE
-          WHEN "lastProcessedGeneration" <= ${blockGeneration} THEN false
-          ELSE "active"
-        END,
-        "updatedAt" = clock_timestamp()
-      WHERE "blockerId" = ${blockerId}
-        AND "blockedId" = ${targetId}
-    `;
-
-    return { outboxEventIds, notifDeletes };
-  }, params.socialSqlOverride);
-
-  if (postCommit.outboxEventIds.length > 0 || postCommit.notifDeletes.length > 0) {
-    const coreSql = params.coreSqlOverride;
-    const socialSql = params.socialSqlOverride ?? (await getSocialSql());
-    if (coreSql) {
-      for (const id of postCommit.outboxEventIds) {
-        try {
-          await dispatchSocialOutboxEventImmediately(id, {
-            coreSqlOverride: coreSql,
-            socialSqlOverride: socialSql,
-          });
-        } catch {
-          // Non-fatal: cron will retry
-        }
-      }
-      for (const del of postCommit.notifDeletes) {
-        try {
-          await coreSql`
-            DELETE FROM "notification"
-            WHERE "userId" = ${del.userId}
-              AND "actorId" = ${del.actorId}
-              AND "type" = ANY(${del.types}::text[])
-          `;
-        } catch {
-          // Non-fatal
-        }
-      }
-    }
-  }
-}
-
 /**
  * Execute follow user (`follow_public`) or request follow (`follow_private`)
  * with atomic Social Ledger, Aggregate Locking/Versioning, Manifest, `social_operations`,
@@ -946,7 +786,7 @@ export async function socialFollowUser(params: {
   const actorProfile = profileMap.get(viewerId);
   const actorUser = userRows.find((u) => u.id === viewerId);
 
-  // 2. Check blocks in CORE (targetBlockedSet contains all blocks involving targetId)
+  // 2. Bloqueios ativos são lidos do SOCIAL (targetBlockedSet inclui ambos os sentidos).
   if (targetBlockedSet.has(viewerId)) {
     throw new SocialForbiddenError(
       "Não é possível interagir com este perfil devido a um bloqueio.",
@@ -1071,7 +911,7 @@ export async function socialFollowUser(params: {
         }
       }
 
-      // Revalidação autoritativa de bloqueio no CORE após aquisição dos locks no SOCIAL
+      // Validação autoritativa no SOCIAL sob os locks dos dois sentidos do relacionamento.
       const observedGenerations = await assertNoActiveSocialBlockInTx(
         viewerId,
         targetId,
@@ -1927,20 +1767,6 @@ export async function socialAcceptFollowRequest(params: {
   const coreSql = params.coreSqlOverride ?? (await getLegacyCoreSql("Operações sociais (CORE legado)"));
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
-  const blockRows = await coreSql<{ count: string }>`
-    SELECT count(*)::text AS count
-    FROM "user_block"
-    WHERE ("blockerId" = ${ownerId} AND "blockedId" = ${requesterId})
-       OR ("blockerId" = ${requesterId} AND "blockedId" = ${ownerId})
-    LIMIT 1
-  `;
-  if (Number(blockRows[0]?.count ?? "0") > 0) {
-    throw new SocialForbiddenError(
-      "Não é possível aceitar solicitação de um usuário bloqueado.",
-      "BLOCKED_INTERACTION",
-    );
-  }
-
   const [ownerUserRows, ownerProfile] = await Promise.all([
     coreSql<{ name: string | null }>`
       SELECT "name"
@@ -2045,7 +1871,7 @@ export async function socialAcceptFollowRequest(params: {
       }
     }
 
-    // Revalidação autoritativa de bloqueio no CORE sob locks do agregado e da cerca
+    // Validação autoritativa no SOCIAL sob locks do agregado e das duas cercas.
     const observedGenerations = await assertNoActiveSocialBlockInTx(
       ownerId,
       requesterId,
