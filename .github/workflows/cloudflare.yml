@@ -155,11 +155,17 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
+          # Keep cleanup idempotent: absent secrets are already in the desired state.
+          secrets_json="$(npx wrangler secret list --name hikari)"
           for secret_name in \
             TURSO_ENTITIES_DATABASE_URL \
             TURSO_ENTITIES_AUTH_TOKEN \
             TURSO_PUBLIC_READ_DATABASE_URL \
             TURSO_PUBLIC_READ_AUTH_TOKEN; do
-            echo "Removendo ${secret_name} do Worker hikari"
-            yes | npx wrangler secret delete "${secret_name}" --name hikari
+            if printf '%s' "$secrets_json" | jq -e --arg name "$secret_name" '.[] | select(.name == $name)' >/dev/null; then
+              echo "Removendo ${secret_name} do Worker hikari"
+              npx wrangler secret delete "${secret_name}" --name hikari --force
+            else
+              echo "${secret_name} já está ausente no Worker hikari"
+            fi
           done
