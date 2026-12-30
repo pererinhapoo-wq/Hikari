@@ -691,6 +691,7 @@ export async function executeGetEpisodeProgress(
     sql,
     resolved.candidateIds,
     episodeId,
+    episodesSql,
   );
 
   const query = `
