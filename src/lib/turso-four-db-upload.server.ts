@@ -1589,36 +1589,80 @@ async function ensureBackupSnapshot(
   runId: string,
 ): Promise<{ backupCounts: Record<string, number>; episodeSourcesCount: number }> {
   const slot = FOUR_DB_SLOT_BY_NAME[db];
+  const backupTables = slot.insertOrder.map((table) => ({
+    source: table,
+    backup: backupTableName(genSuffix, table),
+  }));
+  const hasEpisodeSources = db === "hikari-episodes";
+  const sourceTables = [
+    ...backupTables.map((entry) => entry.backup),
+    ...(hasEpisodeSources ? ["episode_sources", backupTableName(genSuffix, "episode_sources")] : []),
+  ];
+  const placeholders = sourceTables.map(() => "?").join(", ");
+  const inventory = await client.execute({
+    sql: "SELECT \"name\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"name\" IN (" +
+      placeholders + ")",
+    args: sourceTables,
+  });
+  const existing = new Set(inventory.rows.map((row) => String(row.name ?? "")));
+
+  const createStatements = backupTables
+    .filter((entry) => !existing.has(entry.backup))
+    .map((entry) => ({
+      sql: "CREATE TABLE " + quoteIdent(entry.backup) +
+        " AS SELECT * FROM " + quoteIdent(entry.source),
+    }));
+
+  const episodeSourcesBackup = backupTableName(genSuffix, "episode_sources");
+  if (hasEpisodeSources && existing.has("episode_sources") && !existing.has(episodeSourcesBackup)) {
+    createStatements.push({
+      sql: "CREATE TABLE " + quoteIdent(episodeSourcesBackup) + " AS SELECT * FROM \"episode_sources\"",
+    });
+  }
+
+  // Create all missing snapshots in one libSQL batch. Per-table execute calls
+  // consumed one Cloudflare subrequest each and exhausted the invocation while
+  // backing up hikari-episodes after the first two databases had completed.
+  if (createStatements.length > 0) {
+    const tx = await client.transaction("write");
+    let committed = false;
+    try {
+      await tx.batch(createStatements);
+      await tx.commit();
+      committed = true;
+    } finally {
+      if (!committed) {
+        try {
+          await tx.rollback();
+        } catch {
+          // Preserve the original backup error.
+        }
+      }
+    }
+  }
+
+  const countBranches = backupTables.map((entry) =>
+    "SELECT " + "'" + entry.source.replace(/'/g, "''") + "'" +
+    " AS \"table_name\", CAST(COUNT(*) AS TEXT) AS \"row_count\" FROM " +
+    quoteIdent(entry.backup),
+  );
+  if (hasEpisodeSources && existing.has("episode_sources")) {
+    countBranches.push(
+      "SELECT 'episode_sources' AS \"table_name\", CAST(COUNT(*) AS TEXT) AS \"row_count\" FROM " +
+      quoteIdent(episodeSourcesBackup),
+    );
+  }
+  const countResult = await client.execute({ sql: countBranches.join(" UNION ALL ") });
   const backupCounts: Record<string, number> = {};
-
-  for (const table of slot.insertOrder) {
-    const bkp = backupTableName(genSuffix, table);
-    if (!(await tableExists(client, bkp))) {
-      await client.execute(
-        `CREATE TABLE ${quoteIdent(bkp)} AS SELECT * FROM ${quoteIdent(table)}`,
-      );
-    }
-    const cntRes = await client.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(bkp)}`);
-    backupCounts[table] = Number(cntRes.rows[0]?.cnt ?? 0);
+  for (const row of countResult.rows) {
+    backupCounts[String(row.table_name)] = Number(row.row_count ?? 0);
   }
-
-  let episodeSourcesCount = 0;
-  if (db === "hikari-episodes" && (await tableExists(client, "episode_sources"))) {
-    const srcBkp = backupTableName(genSuffix, "episode_sources");
-    if (!(await tableExists(client, srcBkp))) {
-      await client.execute(
-        `CREATE TABLE ${quoteIdent(srcBkp)} AS SELECT * FROM "episode_sources"`,
-      );
-    }
-    const cntRes = await client.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(srcBkp)}`);
-    episodeSourcesCount = Number(cntRes.rows[0]?.cnt ?? 0);
-    backupCounts.episode_sources = episodeSourcesCount;
-  }
+  const episodeSourcesCount = backupCounts.episode_sources ?? 0;
 
   await client.execute({
-    sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)}
-          SET "backup_counts_json" = COALESCE("backup_counts_json", ?), "updated_at" = ?
-          WHERE "run_id" = ?`,
+    sql: "UPDATE " + quoteIdent(IMPORT_RUNS_CONTROL_TABLE) +
+      " SET \"backup_counts_json\" = COALESCE(\"backup_counts_json\", ?), \"updated_at\" = ? " +
+      "WHERE \"run_id\" = ?",
     args: [JSON.stringify(backupCounts), new Date().toISOString(), runId],
   });
 
