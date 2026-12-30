@@ -102,7 +102,7 @@ describe("Backfill CORE user_block -> SOCIAL social_block_fences", () => {
           ],
           [],
         ),
-      /bloqueio duplicado no CORE/,
+      /par duplicado no CORE/,
     );
   });
 
