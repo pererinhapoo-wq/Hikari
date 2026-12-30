@@ -408,6 +408,11 @@ export async function runSocialBlockFenceBackfill({
       await socialClient.query("SELECT pg_advisory_xact_lock($1::bigint)", [
         SOCIAL_BLOCK_FENCE_LOCK_ID,
       ]);
+      // Runtime mutations do not take the backfill advisory lock, so also block
+      // concurrent fence writes until the source snapshot and reconciliation commit.
+      await socialClient.query(
+        'LOCK TABLE "social_block_fences" IN SHARE ROW EXCLUSIVE MODE',
+      );
     } else {
       await socialClient.query("BEGIN READ ONLY");
       socialTx = true;
