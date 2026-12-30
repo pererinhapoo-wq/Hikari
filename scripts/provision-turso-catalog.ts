@@ -1,178 +1,73 @@
 import {
-  getTursoCatalogConfigStatus,
-  pingTursoCatalog,
-} from "../src/lib/turso-catalog";
-import { getConfiguredCatalogReadSource, isTursoCatalogSyncEnabled } from "../src/lib/turso-catalog-config";
-import {
   ensureTursoCatalogSchema,
   inspectTursoCatalogSchema,
 } from "../src/lib/turso-schema.server";
-import {
-  getTursoCatalogDiagnostics,
-  getTursoConservativeInitialSyncOptions,
-  syncCatalogNeonToTurso,
-} from "../src/lib/turso-sync.server";
 
-function hasFlag(args: readonly string[], flag: string): boolean {
-  return args.includes(flag);
-}
+const envOverride = {
+  TURSO_CATALOG_PRIMARY_DATABASE_URL:
+    process.env.TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL,
+  TURSO_CATALOG_PRIMARY_AUTH_TOKEN:
+    process.env.TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN,
+};
 
-function readIntFlag(args: readonly string[], prefix: string): number | undefined {
-  const match = args.find((a) => a.startsWith(prefix));
-  if (!match) return undefined;
-  const parsed = Number(match.slice(prefix.length));
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined;
-}
-
-async function runCheck(): Promise<void> {
-  const status = getTursoCatalogConfigStatus();
-  const readSource = getConfiguredCatalogReadSource();
-  const syncEnabled = isTursoCatalogSyncEnabled();
-
-  console.log(
-    "[turso-catalog:check] config:",
-    JSON.stringify({
-      ...status,
-      readSource,
-      syncEnabled,
-    }),
-  );
-
-  const ping = await pingTursoCatalog();
-  console.log("[turso-catalog:check] ping:", JSON.stringify(ping));
-
-  if (!ping.ok) {
-    process.exitCode = 1;
-    return;
+function assertNewCatalogCredentials(): void {
+  if (!envOverride.TURSO_CATALOG_PRIMARY_DATABASE_URL?.trim()) {
+    throw new Error("TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL is missing.");
   }
-
-  const inspection = await inspectTursoCatalogSchema();
-  console.log(
-    "[turso-catalog:check] schema:",
-    JSON.stringify({
-      schemaValid: inspection.schemaValid,
-      currentVersion: inspection.currentVersion,
-      expectedVersion: inspection.expectedVersion,
-      missingTables: inspection.missingTables,
-      missingIndexesCount: inspection.missingIndexes.length,
-      pendingMigrations: inspection.pendingMigrations,
-      counts: inspection.counts,
-    }),
-  );
-}
-
-async function runApplySchema(confirmed: boolean): Promise<void> {
-  const status = getTursoCatalogConfigStatus();
-  if (!status.configured) {
-    console.error(
-      `[turso-catalog:apply-schema] Credenciais ausentes ou inválidas (${status.reason}). Defina TURSO_CATALOG_DATABASE_URL e TURSO_CATALOG_AUTH_TOKEN.`,
-    );
-    process.exitCode = 1;
-    return;
-  }
-
-  const before = await inspectTursoCatalogSchema();
-  console.log(
-    "[turso-catalog:apply-schema] estado atual:",
-    JSON.stringify({
-      schemaValid: before.schemaValid,
-      currentVersion: before.currentVersion,
-      expectedVersion: before.expectedVersion,
-      missingTables: before.missingTables,
-      missingIndexesCount: before.missingIndexes.length,
-      pendingMigrations: before.pendingMigrations,
-    }),
-  );
-
-  if (!confirmed) {
-    console.log(
-      "[turso-catalog:apply-schema] DRY-RUN (nenhuma alteração aplicada). Passe --apply-schema --confirm para executar ensureTursoCatalogSchema().",
-    );
-    return;
-  }
-
-  const applied = await ensureTursoCatalogSchema();
-  const after = await inspectTursoCatalogSchema();
-  console.log(
-    "[turso-catalog:apply-schema] concluído:",
-    JSON.stringify({
-      appliedVersions: applied.appliedVersions,
-      currentVersion: applied.currentVersion,
-      alreadyUpToDate: applied.alreadyUpToDate,
-      schemaValid: after.schemaValid,
-      missingTables: after.missingTables,
-      missingIndexesCount: after.missingIndexes.length,
-    }),
-  );
-
-  if (!after.schemaValid) {
-    process.exitCode = 1;
+  if (!envOverride.TURSO_CATALOG_PRIMARY_AUTH_TOKEN?.trim()) {
+    throw new Error("TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN is missing.");
   }
 }
 
-async function runSync(args: readonly string[], confirmed: boolean): Promise<void> {
-  const diagnostics = await getTursoCatalogDiagnostics();
-  console.log(
-    "[turso-catalog:sync] diagnóstico:",
-    JSON.stringify({
-      ok: diagnostics.ok,
-      syncEnabled: diagnostics.syncEnabled,
-      readSource: diagnostics.readSource,
-      tursoConfigured: diagnostics.tursoConfigured,
-      tursoConnected: diagnostics.tursoConnected,
-      schemaValid: diagnostics.schemaValid,
-      redisLockAvailable: diagnostics.redisLockAvailable,
-      tursoCounts: diagnostics.tursoCounts,
-      errors: diagnostics.errors,
-    }),
-  );
+async function inspect(): Promise<void> {
+  assertNewCatalogCredentials();
+  const result = await inspectTursoCatalogSchema({ catalogPrimary: true, envOverride });
+  console.log("[catalog-principal-2] inspection:", JSON.stringify({
+    schemaValid: result.schemaValid,
+    currentVersion: result.currentVersion,
+    expectedVersion: result.expectedVersion,
+    missingTables: result.missingTables,
+    missingIndexes: result.missingIndexes,
+    missingTriggers: result.missingTriggers,
+    pendingMigrations: result.pendingMigrations,
+  }));
+}
 
-  if (!confirmed) {
-    console.log(
-      "[turso-catalog:sync] DRY-RUN (nenhuma sincronização executada). Passe --sync --confirm com TURSO_CATALOG_SYNC_ENABLED=true para executar um lote seguro.",
-    );
-    return;
-  }
+async function applySchema(): Promise<void> {
+  assertNewCatalogCredentials();
+  const before = await inspectTursoCatalogSchema({ catalogPrimary: true, envOverride });
+  console.log("[catalog-principal-2] before:", JSON.stringify({
+    schemaValid: before.schemaValid,
+    currentVersion: before.currentVersion,
+    expectedVersion: before.expectedVersion,
+    pendingMigrations: before.pendingMigrations,
+  }));
 
-  const batchSize = readIntFlag(args, "--batch-size=");
-  const maxBatches = readIntFlag(args, "--max-batches=");
-  const syncOptions = getTursoConservativeInitialSyncOptions({
-    ...(batchSize ? { batchSize } : {}),
-    ...(maxBatches ? { maxBatches } : {}),
-    resetCursor: hasFlag(args, "--reset-cursor"),
-    reconcileUpdates: hasFlag(args, "--reconcile-updates"),
-    reconcileDeletes: hasFlag(args, "--reconcile-deletes"),
-  });
-
-  const result = await syncCatalogNeonToTurso(syncOptions);
-  console.log("[turso-catalog:sync] resultado:", JSON.stringify(result));
-
-  if (!result.ok) {
-    process.exitCode = 1;
-  }
+  const applied = await ensureTursoCatalogSchema({ catalogPrimary: true, envOverride });
+  const after = await inspectTursoCatalogSchema({ catalogPrimary: true, envOverride });
+  console.log("[catalog-principal-2] after:", JSON.stringify({
+    appliedVersions: applied.appliedVersions,
+    currentVersion: applied.currentVersion,
+    alreadyUpToDate: applied.alreadyUpToDate,
+    schemaValid: after.schemaValid,
+    missingTables: after.missingTables,
+    missingIndexes: after.missingIndexes,
+    missingTriggers: after.missingTriggers,
+  }));
+  if (!after.schemaValid) throw new Error("New catalog schema is not valid after migrations.");
 }
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const confirmed = hasFlag(args, "--confirm");
-
-  if (hasFlag(args, "--apply-schema")) {
-    await runApplySchema(confirmed);
+  if (args.includes("--apply-schema")) {
+    if (!args.includes("--confirm")) throw new Error("Schema changes require --apply-schema --confirm.");
+    await applySchema();
     return;
   }
-
-  if (hasFlag(args, "--sync")) {
-    await runSync(args, confirmed);
-    return;
-  }
-
-  await runCheck();
+  await inspect();
 }
 
-main().catch((err) => {
-  console.error(
-    "[turso-catalog] erro inesperado:",
-    err instanceof Error ? err.message : String(err),
-  );
+main().catch((error) => {
+  console.error("[catalog-principal-2] failed:", error instanceof Error ? error.message : String(error));
   process.exit(1);
 });
