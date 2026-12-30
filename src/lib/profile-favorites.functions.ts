@@ -1374,7 +1374,7 @@ export async function executeRemoveProfileFavorite(
       position: number;
     }>(
       `WITH user_lock AS (
-         SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+         SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
        )
        DELETE FROM "user_favorite" uf
        USING user_lock
@@ -1835,7 +1835,7 @@ export const reorderProfileFavorites = createServerFn({
       throw new Error("A lista de reordenação contém IDs duplicados.");
     }
 
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
+    const sql = await (await import("@/lib/profile-db")).getProfileSql();
 
     // 2. Executa bloqueio da linha do usuário (SELECT ... FOR UPDATE), validação da lista
     // e atualização sequencial das posições (de zero em diante) em uma única instrução SQL atômica.
@@ -1850,7 +1850,8 @@ export const reorderProfileFavorites = createServerFn({
       current_favs AS (
         SELECT uf."id"
         FROM "user_favorite" uf
-        JOIN user_lock ul ON uf."userId" = ul."id"
+        CROSS JOIN user_lock ul
+        WHERE uf."userId" = $1
         WHERE uf."targetType" = $3
       ),
       validation AS (
@@ -1881,7 +1882,7 @@ export const reorderProfileFavorites = createServerFn({
           AND v.incoming_count = v.current_count
           AND v.matched_count = v.current_count
           AND uf."id" = inc.id
-          AND uf."userId" = ul."id"
+          AND uf."userId" = $1
           AND uf."targetType" = $3
         RETURNING uf."id", uf."position"
       )
