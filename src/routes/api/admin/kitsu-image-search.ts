@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getRedisClient } from "@/lib/redis";
+import { getRedisPublicClient } from "@/lib/redis";
 
 const querySchema = z.object({
   q: z.string().trim().min(1, "Termo de busca obrigatório").max(128, "Termo muito longo"),
@@ -26,7 +26,7 @@ export const Route = createFileRoute("/api/admin/kitsu-image-search")({
 
           const q = parsed.data.q;
           const cacheKey = `hikari:admin:kitsu-search:v1:${q.toLowerCase()}`;
-          const redis = getRedisClient();
+          const redis = getRedisPublicClient();
 
           if (redis) {
             try {
