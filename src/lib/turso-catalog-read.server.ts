@@ -2730,7 +2730,7 @@ export async function resolveTursoAnimeCandidateIds(
  * e suas fontes `'dub'` ativas em `episode_sources`.
  */
 async function computeEpisodeFlagsByAnimeIds(
-  animeRows: ReadonlyArray<RawTursoAnimeRow>,
+  animeRows: ReadonlyArray<Pick<RawTursoAnimeRow, "id" | "title" | "titleRomaji" | "titleEnglish" | "titleNative">>,
   options?: TursoCatalogReadOptions,
   requirePlayable = false,
 ): Promise<Map<string, { hasEpisode: boolean; hasDubbedEpisode: boolean }>> {
@@ -2740,7 +2740,7 @@ async function computeEpisodeFlagsByAnimeIds(
   >();
   if (animeRows.length === 0) return result;
 
-  const animeById = new Map<string, RawTursoAnimeRow>();
+  const animeById = new Map<string, Pick<RawTursoAnimeRow, "id" | "title" | "titleRomaji" | "titleEnglish" | "titleNative">>();
   for (const a of animeRows) {
     const id = toStringOrEmpty(a.id);
     if (id) {
@@ -2943,6 +2943,17 @@ async function computeEpisodeFlagsByAnimeIds(
   }
 
   return result;
+}
+
+/**
+ * Resolve flags de episódios publicados e dublados no Turso de episódios
+ * usando apenas os IDs e títulos dos animes já carregados pelo catálogo Neon.
+ */
+export async function getTursoEpisodeFlagsByAnime(
+  animeRows: ReadonlyArray<Pick<RawTursoAnimeRow, "id" | "title" | "titleRomaji" | "titleEnglish" | "titleNative">>,
+  options?: TursoCatalogReadOptions,
+): Promise<Map<string, { hasEpisode: boolean; hasDubbedEpisode: boolean }>> {
+  return computeEpisodeFlagsByAnimeIds(animeRows, options, false);
 }
 
 /**
