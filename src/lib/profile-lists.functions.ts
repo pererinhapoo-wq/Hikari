@@ -530,23 +530,13 @@ export async function executeGetProfileListDetails(
   sql: Sql,
   listId: string,
   viewerId: string | null,
-  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql },
+  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql; catalogSql?: Sql },
 ): Promise<ProfileListDetails> {
-  // 1. Consulta metadados da lista e usuário base no CORE
+  // 1. Lista e itens pertencem ao PROFILE; identidade visual vem do perfil.
   const listQuery = `
-    SELECT
-      ucl."id",
-      ucl."userId",
-      ucl."title",
-      ucl."description",
-      ucl."isPublic",
-      ucl."createdAt",
-      ucl."updatedAt",
-      u."name" AS "ownerName",
-      u."image" AS "ownerImage"
-    FROM "user_custom_list" ucl
-    LEFT JOIN "user" u ON u."id" = ucl."userId"
-    WHERE ucl."id" = $1
+    SELECT "id", "userId", "title", "description", "isPublic", "createdAt", "updatedAt"
+    FROM "user_custom_list"
+    WHERE "id" = $1
     LIMIT 1;
   `;
 
@@ -558,8 +548,6 @@ export async function executeGetProfileListDetails(
     isPublic: boolean;
     createdAt: string;
     updatedAt: string;
-    ownerName: string | null;
-    ownerImage: string | null;
   }>(listQuery, [listId]);
 
   const listRow = listRows[0];
@@ -596,28 +584,12 @@ export async function executeGetProfileListDetails(
     throw new Error("As listas deste perfil são privadas.");
   }
 
-  // 2. Consulta itens ordenados com dados canônicos do catálogo ativo (archived_at IS NULL)
+  // 2. Itens são lidos no PROFILE; os metadados são resolvidos separadamente no CATALOG.
   const itemsQuery = `
-    SELECT
-      ucli."listId",
-      ucli."animeId",
-      ucli."position",
-      ucli."animeSnapshot",
-      ucli."addedAt",
-      ca."title" AS "catalogTitle",
-      ca."titleRomaji" AS "catalogTitleRomaji",
-      ca."titleEnglish" AS "catalogTitleEnglish",
-      ca."titleNative" AS "catalogTitleNative",
-      ca."cover" AS "catalogCover",
-      ca."banner" AS "catalogBanner",
-      ca."format" AS "catalogFormat",
-      ca."year" AS "catalogYear",
-      ca."episodesCount" AS "catalogEpisodesCount",
-      ca."status" AS "catalogStatus"
-    FROM "user_custom_list_item" ucli
-    LEFT JOIN "catalog_anime" ca ON ca."id" = ucli."animeId" AND ca."archived_at" IS NULL
-    WHERE ucli."listId" = $1
-    ORDER BY ucli."position" ASC, ucli."addedAt" ASC;
+    SELECT "listId", "animeId", "position", "animeSnapshot", "addedAt"
+    FROM "user_custom_list_item"
+    WHERE "listId" = $1
+    ORDER BY "position" ASC, "addedAt" ASC;
   `;
 
   type RawDetailItemRow = {
@@ -626,16 +598,16 @@ export async function executeGetProfileListDetails(
     position: number;
     animeSnapshot: unknown;
     addedAt: string;
-    catalogTitle: string | null;
-    catalogTitleRomaji: string | null;
-    catalogTitleEnglish: string | null;
-    catalogTitleNative: string | null;
-    catalogCover: string | null;
-    catalogBanner: string | null;
-    catalogFormat: string | null;
-    catalogYear: number | null;
-    catalogEpisodesCount: number | null;
-    catalogStatus: string | null;
+    catalogTitle?: string | null;
+    catalogTitleRomaji?: string | null;
+    catalogTitleEnglish?: string | null;
+    catalogTitleNative?: string | null;
+    catalogCover?: string | null;
+    catalogBanner?: string | null;
+    catalogFormat?: string | null;
+    catalogYear?: number | null;
+    catalogEpisodesCount?: number | null;
+    catalogStatus?: string | null;
   };
 
   const itemRows = await sql.query<RawDetailItemRow>(itemsQuery, [listId]);
@@ -648,7 +620,7 @@ export async function executeGetProfileListDetails(
   );
   const resolvedMetaMap =
     allItemIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, allItemIds, snapshotsById)
+      ? await resolveCatalogMetadataMap(options?.catalogSql ?? (await import("@/lib/catalog-db")).getCatalogSql(), allItemIds, snapshotsById)
       : new Map();
 
   const groups = groupConvergentEntriesByIdentity(itemRows, {
@@ -815,8 +787,14 @@ export const getProfileListDetails = createServerFn({
   .validator(getProfileListDetailsSchema)
   .handler(async ({ context, data }): Promise<ProfileListDetails> => {
     const viewerId = context?.userId ?? null;
-    const sql = await getLegacyCoreSql("Listas do perfil");
-    return executeGetProfileListDetails(sql, data.listId, viewerId);
+    const [profileSql, catalogSql] = await Promise.all([
+      getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeGetProfileListDetails(profileSql, data.listId, viewerId, {
+      profileSql,
+      catalogSql,
+    });
   });
 
 export async function executeAddAnimeToProfileList(
