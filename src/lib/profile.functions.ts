@@ -3757,7 +3757,7 @@ export const getReceivedFollowRequests = createServerFn({
     const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     const socialSql = await getSocialSql();
 
-    const blockedIds = await getBlockedUserIds(sql, ownerId);
+    const blockedIds = await getBlockedUserIds(socialSql, ownerId);
     const requests = await socialGetReceivedFollowRequests(
       socialSql,
       ownerId,
@@ -3798,7 +3798,7 @@ export const getSentFollowRequests = createServerFn({
     const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     const socialSql = await getSocialSql();
 
-    const blockedIds = await getBlockedUserIds(sql, viewerId);
+    const blockedIds = await getBlockedUserIds(socialSql, viewerId);
     const requests = await socialGetSentFollowRequests(
       socialSql,
       viewerId,
@@ -4529,22 +4529,22 @@ export const setUserBadge = createServerFn({
   });
 
 export async function executeGetReceivedFollowRequestsCount(
-  sql: Sql,
+  socialSql: Sql,
   ownerId: string,
   socialSqlOverride?: Sql,
 ): Promise<{ count: number }> {
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
-  const blockedIds = await getBlockedUserIds(sql, ownerId);
+  const socialClient = socialSqlOverride ?? socialSql;
+  const blockedIds = await getBlockedUserIds(socialClient, ownerId);
   const rows =
     blockedIds.size > 0
-      ? await socialSql<{ count: string }>`
+      ? await socialClient<{ count: string }>`
           select count(*)::text as count
           from "user_follow_request" r
           where r."targetId" = ${ownerId}
             and r."status" = 'pending'
             and not (r."requesterId" = any(${Array.from(blockedIds)}::text[]))
         `
-      : await socialSql<{ count: string }>`
+      : await socialClient<{ count: string }>`
           select count(*)::text as count
           from "user_follow_request" r
           where r."targetId" = ${ownerId}
@@ -4562,8 +4562,8 @@ export const getReceivedFollowRequestsCount = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    return executeGetReceivedFollowRequestsCount(sql, context.userId);
+    const socialSql = await getSocialSql();
+    return executeGetReceivedFollowRequestsCount(socialSql, context.userId, socialSql);
   });
 
 
