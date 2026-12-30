@@ -566,7 +566,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       actorId: userB,
       type: "comment_reply",
       message: "Bloqueado não entra",
-    });
+    }, socialSql);
+
     assert.equal(blockedReplyAttempt.success, false);
     assert.equal(blockedReplyAttempt.reason, "blocked_user");
     const notifsDuring = await executeGetNotifications(
@@ -709,7 +710,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       actorId: userB,
       type: "comment_reply",
       message: "Resposta após desbloqueio",
-    });
+    }, socialSql);
+
     assert.equal(postUnblockReply.success, true);
 
     const notifsAfterA = await executeGetNotifications(
@@ -937,7 +939,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       actorId: userC,
       type: "comment_reply",
       message: "Carol respondeu",
-    });
+    }, socialSql);
+
     await executeFollowUser(coreSql, userA, userC, socialSql, undefined, profileSql);
     const notifsAfter = await executeGetNotifications(
       coreSql,
