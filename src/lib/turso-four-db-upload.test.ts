@@ -389,6 +389,29 @@ test("preflight reports real DB metadata and never exposes credentials or URLs",
   }
 });
 
+test("catalog show_in_recent is compatible when ALTER TABLE appends the column", () => {
+  const base = `CREATE TABLE catalog_anime (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "title" TEXT NOT NULL,
+    "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  )`;
+  const expected = base.replace(
+    '"createdAt" TEXT NOT NULL',
+    '"show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0,1)), "createdAt" TEXT NOT NULL',
+  );
+  const actual = base.replace(
+    '\\n  )',
+    ', "show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0, 1))\\n  )',
+  );
+  const diff = compareSchemaObjects(
+    "hikari-catalog-principal",
+    [{ type: "table", name: "catalog_anime", table: "catalog_anime", sql: expected }],
+    [{ type: "table", name: "catalog_anime", table: "catalog_anime", sql: actual }],
+  );
+  assert.equal(diff.compatible, true);
+});
+
 test("catalog alias schema accepts only the three known stricter destination CHECK constraints", () => {
   const expected = `CREATE TABLE catalog_anime_id_alias (
     "old_id" TEXT NOT NULL PRIMARY KEY,
