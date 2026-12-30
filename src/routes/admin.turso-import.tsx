@@ -477,6 +477,11 @@ function AdminTursoImportPage() {
     async (file: File | null) => {
       if (!file || isUploading || catalogOnlyBusy || artifactZipBusy) return;
       catalogManualSourceSelectedRef.current = true;
+      // Selecting this ZIP card is always a catalog-principal-2-only operation.
+      // Clear any stale four-database artifact inspection from an earlier selection.
+      setArtifactInspection(null);
+      setArtifactCountErrors([]);
+      setArtifactStatusMessage(null);
       setCatalogOnlyFile({
         status: "validating",
         fileName: file.name,
@@ -1475,7 +1480,7 @@ function AdminTursoImportPage() {
               Carregar ZIP somente do Catálogo principal 2
             </h2>
             <span className="text-xs text-white/55">
-              Mapeamento fixo automático • Validação local no navegador
+              Somente hikari-catalog-principal-2 • Validação local no navegador
             </span>
           </div>
 
