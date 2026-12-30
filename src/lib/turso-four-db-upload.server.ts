@@ -1216,6 +1216,7 @@ export async function runFourDbVerifyStaging(
     orphanPublicAliasIds: 0, issues: [],
   };
   const clients = new Map<FourDbLogicalName, Client>();
+  const liveTriggers = new Set<string>();
   const catalogAnimeIds = new Set<string>();
   const entityAnimeIds = new Set<string>();
   const publicAnimeIds = new Set<string>();
