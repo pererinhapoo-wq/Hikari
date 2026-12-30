@@ -352,7 +352,7 @@ export function normalizeSqliteObjectSql(sql: string): string {
     .replace(/\s*\(\s*/g, "(")
     .replace(/\s*\)\s*/g, ")")
     .replace(/\s*,\s*/g, ",")
-    .replace(/\\s*=\\s*/g, "=")
+    .replace(/\s*=\s*/g, "=")
     // SQLite identifiers and SQL keywords are case-insensitive. Fold case
     // outside single-quoted literals so equivalent DDL from the offline
     // SQLite builder and Turso migrations compares identically.
