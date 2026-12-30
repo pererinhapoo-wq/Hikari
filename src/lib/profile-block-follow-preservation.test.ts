@@ -582,7 +582,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       false,
     );
 
-    // 4. A desbloqueia B (somente remove de user_block)
+    // 4. A desbloqueia B desativando a cerca no SOCIAL.
     const unblockRes = await executeUnblockUser(coreSql, userA, userB, socialSql);
     assert.equal(unblockRes.success, true);
 
