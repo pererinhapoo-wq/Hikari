@@ -127,6 +127,44 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
     }
   });
 
+  it("bloqueios ativos têm SOCIAL como fonte e o cron não executa mais reconciliação CORE -> SOCIAL", () => {
+    const registry = readFileSync("src/lib/db-registry.ts", "utf8");
+    assert.match(registry, /blocks:\s*"social"/);
+    assert.match(
+      registry,
+      /SOCIAL_DATABASE_SPEC[\s\S]*?"social_block_fences"/,
+      "SOCIAL precisa exigir social_block_fences no registry",
+    );
+
+    const cron = readFileSync("src/routes/api/cron.social-outbox.ts", "utf8");
+    assert.doesNotMatch(
+      cron,
+      /processCoreBlockOutboxBatch|reconcileCoreBlockOutbox|recoverStaleCoreBlockOutboxLocks/,
+      "o cron não pode mais reprocessar o antigo estado de bloqueios do CORE",
+    );
+
+    const socialMutations = readFileSync("src/lib/social-mutations.ts", "utf8");
+    assert.doesNotMatch(
+      socialMutations,
+      /FROM\s+"user_block"|readLiveCoreBlockState|assertNoLiveCoreBlockAndSyncFenceInTx/,
+      "mutations sociais devem autorizar interações usando as cercas do SOCIAL",
+    );
+
+    const profile = readFileSync("src/lib/profile.functions.ts", "utf8");
+    assert.doesNotMatch(
+      profile,
+      /FROM\s+"user_block"/,
+      "privacidade e gestão de bloqueios de perfil não podem consultar user_block no CORE",
+    );
+
+    const notifications = readFileSync("src/lib/notifications.functions.ts", "utf8");
+    assert.doesNotMatch(
+      notifications,
+      /FROM\s+"user_block"/,
+      "notificações devem filtrar atores bloqueados usando SOCIAL",
+    );
+  });
+
   it("catálogo, calendário e episódios de hoje não dependem de getSql()", () => {
     for (const file of [
       "src/lib/core2-calendar.server.ts",
