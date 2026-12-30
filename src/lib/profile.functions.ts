@@ -1401,6 +1401,7 @@ export async function executeGetPublicProfileBundle(
   socialSqlOverride?: Sql,
   profileSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
+  catalogSqlOverride?: Sql,
 ): Promise<PublicProfileBundle> {
   const row = await resolvePublicProfileRow(sql, rawNick, profileSqlOverride);
   const privacy = await evaluateUserPrivacy(
@@ -1476,10 +1477,8 @@ export async function executeGetPublicProfileBundle(
     getMutualBlockedUserIds(sql, row.userId, viewerUserId),
     canFetchTracking
       ? (async () => {
-          const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
-            getProfileSql(),
-            getCatalogSql(),
-          ]);
+          const trackingProfileSql = profileSqlOverride ?? sql;
+          const trackingCatalogSql = catalogSqlOverride ?? sql;
           return executeGetPublicTrackingStatsSummary(
             trackingProfileSql,
             row.userId,
@@ -1592,7 +1591,19 @@ export const getPublicProfileBundle = createServerFn({
     // Nunca aceitar viewerUserId enviado pelo cliente: somente context.userId verificado no servidor
     const viewerUserId = context?.userId ?? null;
     const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    return executeGetPublicProfileBundle(sql, data.nick, viewerUserId);
+    const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
+      getProfileSql(),
+      getCatalogSql(),
+    ]);
+    return executeGetPublicProfileBundle(
+      sql,
+      data.nick,
+      viewerUserId,
+      undefined,
+      trackingProfileSql,
+      undefined,
+      trackingCatalogSql,
+    );
   });
 
 /**
@@ -1607,6 +1618,7 @@ export async function executeGetAccountProfileBundle(
   socialSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
   profileSqlOverride?: Sql,
+  catalogSqlOverride?: Sql,
 ): Promise<AccountProfileBundle> {
   const cleanUserId = (userId || "").trim();
   if (!cleanUserId) {
@@ -1623,17 +1635,11 @@ export async function executeGetAccountProfileBundle(
         profileSqlOverride,
       ),
       executeGetReceivedFollowRequestsCount(sql, cleanUserId, socialSqlOverride),
-      (async () => {
-        const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
-          getProfileSql(),
-          getCatalogSql(),
-        ]);
-        return executeGetMyTrackingStatsSummary(
-          trackingProfileSql,
-          cleanUserId,
-          trackingCatalogSql,
-        );
-      })(),
+      executeGetMyTrackingStatsSummary(
+        profileSqlOverride ?? sql,
+        cleanUserId,
+        catalogSqlOverride ?? sql,
+      ),
       executeGetMyProfileFavorites(sql, cleanUserId, {}),
     ]);
 
@@ -1702,7 +1708,18 @@ export const getAccountProfileBundle = createServerFn({
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<AccountProfileBundle> => {
     const sql = await getLegacyCoreSql("Perfil (CORE legado)");
-    return executeGetAccountProfileBundle(sql, context.userId);
+    const [trackingProfileSql, trackingCatalogSql] = await Promise.all([
+      getProfileSql(),
+      getCatalogSql(),
+    ]);
+    return executeGetAccountProfileBundle(
+      sql,
+      context.userId,
+      undefined,
+      undefined,
+      trackingProfileSql,
+      trackingCatalogSql,
+    );
   });
 
 /* ============================================================ */
