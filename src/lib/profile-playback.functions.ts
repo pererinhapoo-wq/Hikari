@@ -1,6 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { getLegacyCoreSql, isLegacyCoreDisabled } from "@/lib/db";
+import { getProfileSql } from "@/lib/profile-db";
+import { getCatalogSql } from "@/lib/catalog-db";
+import { getEpisodeSql } from "@/lib/episode-db";
 import {
   startEpisodeSessionSchema,
   heartbeatEpisodeProgressSchema,
@@ -32,7 +34,9 @@ export async function executeStartEpisodeSession(
 ): Promise<StartEpisodeSessionResponse> {
   const { animeId, episodeId, episodeNumber, duration, animeSnapshot } = data;
 
-  const sql = await getLegacyCoreSql("Reprodução e progresso");
+  const sql = await getProfileSql();
+  const catalogSql = await getCatalogSql();
+  const episodesSql = await getEpisodeSql();
 
   // Resolve animeId canônico e consolida eventuais duplicatas existentes
   const resolved = await resolveAndConsolidateTrackingTarget(
@@ -40,6 +44,7 @@ export async function executeStartEpisodeSession(
     userId,
     animeId,
     animeSnapshot,
+    catalogSql,
   );
   const targetAnimeId = resolved.canonicalAnimeId;
   const cleanSnapshot = resolved.mergedSnapshot;
@@ -48,6 +53,7 @@ export async function executeStartEpisodeSession(
     sql,
     resolved.candidateIds,
     episodeId,
+    episodesSql,
   );
   const targetEpisodeId = epResolved.canonicalEpisodeId || episodeId;
 
@@ -283,17 +289,22 @@ export async function executeHeartbeatEpisodeProgress(
     isSeeking = false,
   } = data;
 
-  const sql = await getLegacyCoreSql("Reprodução e progresso");
+  const sql = await getProfileSql();
+  const catalogSql = await getCatalogSql();
+  const episodesSql = await getEpisodeSql();
 
   const resolvedTarget = await resolveAndConsolidateTrackingTarget(
     sql,
     userId,
     animeId,
+    undefined,
+    catalogSql,
   );
   const resolvedEpisode = await resolveEquivalentEpisodeIdsFromDb(
     sql,
     resolvedTarget.candidateIds,
     episodeId,
+    episodesSql,
   );
 
   let targetAnimeId = resolvedTarget.canonicalAnimeId;
@@ -672,8 +683,10 @@ export async function executeGetEpisodeProgress(
 ): Promise<EpisodeProgressRecord | null> {
   const { animeId, episodeId } = data;
 
-  const sql = await getLegacyCoreSql("Reprodução e progresso");
-  const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId);
+  const sql = await getProfileSql();
+  const catalogSql = await getCatalogSql();
+  const episodesSql = await getEpisodeSql();
+  const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId, undefined, catalogSql);
   const epResolved = await resolveEquivalentEpisodeIdsFromDb(
     sql,
     resolved.candidateIds,
@@ -766,8 +779,10 @@ export async function executeClearEpisodeProgress(
 ): Promise<ClearEpisodeProgressResponse> {
   const { animeId, episodeId } = data;
 
-  const sql = await getLegacyCoreSql("Reprodução e progresso");
-  const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId);
+  const sql = await getProfileSql();
+  const catalogSql = await getCatalogSql();
+  const episodesSql = await getEpisodeSql();
+  const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId, undefined, catalogSql);
   const epResolved = await resolveEquivalentEpisodeIdsFromDb(
     sql,
     resolved.candidateIds,
@@ -817,10 +832,8 @@ export const getUserWatchedEpisodesCatalog = createServerFn({
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<Record<string, string[]>> => {
     try {
-      if (isLegacyCoreDisabled()) {
-        return {};
-      }
-      const sql = await getLegacyCoreSql("Histórico de reprodução");
+      const sql = await getProfileSql();
+      const catalogSql = await getCatalogSql();
       const rows = await sql.query<{ animeId: string; episodeId: string }>(
         `SELECT "animeId", "episodeId"
          FROM "user_watched_episode"
@@ -830,7 +843,7 @@ export const getUserWatchedEpisodesCatalog = createServerFn({
       );
 
       const metaMap = await resolveCatalogMetadataMap(
-        sql,
+        catalogSql,
         rows.map((r) => r.animeId),
       );
 
@@ -873,13 +886,11 @@ export const getAnimeWatchedEpisodes = createServerFn({
   })
   .handler(async ({ context, data }): Promise<string[]> => {
     try {
-      if (isLegacyCoreDisabled()) {
-        return [];
-      }
-      const sql = await getLegacyCoreSql("Histórico de reprodução");
+      const sql = await getProfileSql();
+      const catalogSql = await getCatalogSql();
       const [resolved, aliasResolution] = await Promise.all([
-        resolveAndConsolidateTrackingTarget(sql, context.userId, data.animeId),
-        resolveAnimeCandidateIdsFromDb(sql, data.animeId),
+        resolveAndConsolidateTrackingTarget(sql, context.userId, data.animeId, undefined, catalogSql),
+        resolveAnimeCandidateIdsFromDb(catalogSql, data.animeId),
       ]);
       const allIds = Array.from(
         new Set([
