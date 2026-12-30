@@ -319,6 +319,9 @@ export async function runCatalogOnlyUploadWorkflow(
             checkpoint.completedTables = checkpoint.completedTables.filter((item) => item !== table);
           }
         }
+        // Remote receipts are authoritative after resume; clear stale local in-flight markers.
+        checkpoint.pendingBatches = [];
+        checkpoint.pendingBatch = null;
         checkpoint.prepared = true;
         persist();
       } else {
