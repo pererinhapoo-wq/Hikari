@@ -1170,7 +1170,7 @@ export async function executeAddProfileFavorite(
     // 4. Executa inserção com bloqueio da linha do usuário, cálculo atômico da próxima posição e verificação estrita de não-existência
     const insertQuery = `
       WITH user_lock AS (
-        SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+        SELECT pg_advisory_xact_lock(hashtextextended($1, 0))
       ),
       next_pos AS (
         SELECT COALESCE(MAX("position"), -1) + 1 AS pos
@@ -1282,6 +1282,7 @@ export async function executeRemoveProfileFavorite(
     targetType?: FavoriteTargetType;
     targetId?: string;
   },
+  catalogSql: Sql = sql,
 ): Promise<{
   success: boolean;
   removedId: string;
@@ -1318,8 +1319,8 @@ export async function executeRemoveProfileFavorite(
       ]),
     );
     const [metaMap, candRes] = await Promise.all([
-      resolveCatalogMetadataMap(sql, allIds, favSnaps),
-      resolveAnimeCandidateIdsFromDb(sql, cleanTargetId),
+      resolveCatalogMetadataMap(catalogSql, allIds, favSnaps),
+      resolveAnimeCandidateIdsFromDb(catalogSql, cleanTargetId),
     ]);
 
     const targetMeta = metaMap.get(cleanTargetId);
@@ -1376,8 +1377,8 @@ export async function executeRemoveProfileFavorite(
          SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
        )
        DELETE FROM "user_favorite" uf
-       USING user_lock ul
-       WHERE uf."userId" = ul."id"
+       USING user_lock
+       WHERE uf."userId" = $1
          AND uf."targetType" = 'anime'
          AND uf."id" = ANY($2::text[])
        RETURNING uf."id", uf."targetType", uf."position";`,
@@ -1397,7 +1398,7 @@ export async function executeRemoveProfileFavorite(
 
   const candidateAnimeIds =
     targetType === "anime" && cleanTargetId
-      ? (await resolveAnimeCandidateIdsFromDb(sql, cleanTargetId)).candidateIds
+      ? (await resolveAnimeCandidateIdsFromDb(catalogSql, cleanTargetId)).candidateIds
       : [];
 
   const deleteQuery = `
@@ -1405,8 +1406,8 @@ export async function executeRemoveProfileFavorite(
       SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
     )
     DELETE FROM "user_favorite" uf
-    USING user_lock ul
-    WHERE uf."userId" = ul."id"
+    USING user_lock
+    WHERE uf."userId" = $1
       AND (
         ($2::text IS NOT NULL AND uf."id" = $2)
         OR (
@@ -1415,10 +1416,10 @@ export async function executeRemoveProfileFavorite(
               uf."animeId" = $4
               OR uf."animeId" = ANY($5::text[])
             )) OR
-            ($3 = 'character' AND (uf."characterId" = $4 OR uf."characterId" IN (SELECT cc."id" FROM "catalog_character" cc WHERE LOWER(TRIM(cc."name")) = LOWER(TRIM($4))))) OR
-            ($3 = 'studio' AND (uf."studioId" = $4 OR uf."studioId" IN (SELECT cs."id" FROM "catalog_studio" cs WHERE LOWER(TRIM(cs."name")) = LOWER(TRIM($4))))) OR
-            ($3 = 'company' AND (uf."companyId" = $4 OR uf."companyId" IN (SELECT cco."id" FROM "catalog_company" cco WHERE LOWER(TRIM(cco."name")) = LOWER(TRIM($4))))) OR
-            ($3 = 'person' AND (uf."personId" = $4 OR uf."personId" IN (SELECT cp."id" FROM "catalog_person" cp WHERE LOWER(TRIM(cp."name")) = LOWER(TRIM($4)))))
+            ($3 = 'character' AND uf."characterId" = $4) OR
+            ($3 = 'studio' AND uf."studioId" = $4) OR
+            ($3 = 'company' AND uf."companyId" = $4) OR
+            ($3 = 'person' AND uf."personId" = $4)
           )
         )
       )
@@ -1460,12 +1461,15 @@ export const removeProfileFavorite = createServerFn({
   .validator(removeFavoriteSchema)
   .handler(async ({ context, data }) => {
     const userId = assertAuthenticatedFavoriteUserId(context?.userId);
-    const sql = await getLegacyCoreSql("Favoritos do perfil");
-    return executeRemoveProfileFavorite(sql, userId, {
+    const [profileSql, catalogSql] = await Promise.all([
+      (await import("@/lib/profile-db")).getProfileSql(),
+      (await import("@/lib/catalog-db")).getCatalogSql(),
+    ]);
+    return executeRemoveProfileFavorite(profileSql, userId, {
       favoriteId: data.favoriteId,
       targetType: data.targetType,
       targetId: data.targetId,
-    });
+    }, catalogSql);
   });
 
 export function createEmptyFavoritesGrouped(): ProfileFavoritesGrouped {
