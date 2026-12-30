@@ -54,6 +54,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       "src/routes/api/comments.ts",
       "src/routes/api/comments.edit.ts",
       "src/routes/api/comments.like.ts",
+      "src/lib/notification-create.server.ts",
       "src/routes/api/comments.moderation.ts",
       "src/routes/api/admin/comments.ts",
       "src/routes/api/admin/comment-reports.ts",
@@ -96,6 +97,22 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
           content,
           /\bfrom\s+"user_block"/i,
           "notification actor filtering must use SOCIAL block fences",
+        );
+      }
+      if (
+        file === "src/routes/api/comments.ts" ||
+        file === "src/routes/api/comments.like.ts" ||
+        file === "src/lib/notification-create.server.ts"
+      ) {
+        assert.doesNotMatch(
+          content,
+          /\bfrom\s+"user_block"/i,
+          "comments and notification creation must use SOCIAL block fences, not CORE user_block",
+        );
+        assert.match(
+          content,
+          /getSocialSql|social-queries/,
+          "the module must explicitly use the SOCIAL database for block checks",
         );
       }
       if (file === "src/lib/social-mutations.ts") {
