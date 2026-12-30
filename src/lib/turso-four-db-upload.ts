@@ -965,9 +965,19 @@ export function compareSchemaObjects(
       ((obj.type === "trigger" && CATALOG_SEARCH_TRIGGER_NAMES.includes(obj.name as (typeof CATALOG_SEARCH_TRIGGER_NAMES)[number])) ||
         (obj.type === "index" && obj.name === "catalog_anime_year_upper_season_active_idx"));
     if (allowedCatalogRemoteExtra) continue;
+    const normalizedActualSql = normalizeSqliteObjectSql(obj.sql);
+    // Keep the three known stricter destination CHECK constraints while comparing
+    // the rest of this table's contract with the offline SQLite.
+    const compatibleAliasSql =
+      db === "hikari-catalog-principal" && obj.type === "table" && obj.name === "catalog_anime_id_alias"
+        ? normalizedActualSql
+            .replace(" check(trim(old_id)<>'')", "")
+            .replace(" check(current_id is null or (trim(current_id)<>'' and current_id<>old_id))", "")
+            .replace(" check(is_dubbed in(0,1))", "")
+        : normalizedActualSql;
     actualMap.set(key, {
       obj,
-      normalizedSql: normalizeSqliteObjectSql(obj.sql),
+      normalizedSql: compatibleAliasSql,
     });
   }
 
