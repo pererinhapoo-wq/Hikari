@@ -1214,214 +1214,177 @@ export async function runFourDbVerifyStaging(
   const targetValidation = validateAllFourDbTargets(deps);
   const blockers: string[] = [...targetValidation.blockers];
   const factory = deps.clientFactory ?? defaultWebClientFactory;
-
   const countsByDb = {
     "hikari-catalog-principal": {},
     "hikari-entities": {},
     "hikari-episodes": {},
     "hikari-public-read": {},
   } as VerifyStagingResponse["countsByDb"];
-
   const crossDbIntegrity: CrossDbIntegritySummary = {
-    ok: true,
-    orphanAnimeAliasIds: 0,
-    orphanIdAliasCurrentIds: 0,
-    orphanEntityAnimeIds: 0,
-    orphanAnimeCharacterIds: 0,
-    orphanVoiceActorRefs: 0,
-    orphanAnimeStudioIds: 0,
-    orphanAnimeCompanyIds: 0,
-    orphanAnimeStaffPersonIds: 0,
-    orphanSeasonAnimeIds: 0,
-    orphanEpisodeAnimeIds: 0,
-    orphanEpisodeSeasonKeys: 0,
-    orphanLiveEpisodeSources: 0,
-    orphanPublicAnimeIds: 0,
-    orphanPublicEpisodeIds: 0,
-    orphanPublicAliasIds: 0,
-    issues: [],
+    ok: true, orphanAnimeAliasIds: 0, orphanIdAliasCurrentIds: 0,
+    orphanEntityAnimeIds: 0, orphanAnimeCharacterIds: 0, orphanVoiceActorRefs: 0,
+    orphanAnimeStudioIds: 0, orphanAnimeCompanyIds: 0, orphanAnimeStaffPersonIds: 0,
+    orphanSeasonAnimeIds: 0, orphanEpisodeAnimeIds: 0, orphanEpisodeSeasonKeys: 0,
+    orphanLiveEpisodeSources: 0, orphanPublicAnimeIds: 0, orphanPublicEpisodeIds: 0,
+    orphanPublicAliasIds: 0, issues: [],
   };
-
   const clients = new Map<FourDbLogicalName, Client>();
+  const st = (table: string) => stagingTableName(genSuffix, table);
+  const readSet = (rows: Array<Record<string, unknown>>, key: string) => {
+    const values = new Set<string>();
+    for (const row of rows) {
+      const value = String(row[key] ?? "").trim();
+      if (value) values.add(value);
+    }
+    return values;
+  };
   try {
     if (!targetValidation.ok) {
       crossDbIntegrity.ok = false;
       return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
     }
 
+    // One HTTP batch per database: run/fingerprint, staged-table inventory and all row counts.
     for (const slot of FOUR_DB_SLOTS) {
-      const creds = targetValidation.validatedTargets[slot.db]!;
-      const client = factory(slot.db, creds);
+      const client = factory(slot.db, targetValidation.validatedTargets[slot.db]!);
       clients.set(slot.db, client);
-
-      // Confirm runId & fingerprint match
-      const hasRuns = await tableExists(client, IMPORT_RUNS_CONTROL_TABLE);
-      if (!hasRuns) {
-        blockers.push(`${slot.db}: tabela de controle ${IMPORT_RUNS_CONTROL_TABLE} ausente.`);
-        continue;
-      }
-      const runRes = await client.execute({
-        sql: `SELECT "source_fingerprint" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`,
-        args: [request.runId],
-      });
-      if (runRes.rows.length === 0) {
+      const tableNames = slot.insertOrder.map(st);
+      const statements: InStatement[] = [
+        { sql: `SELECT "source_fingerprint" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`, args: [request.runId] },
+        { sql: `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN (${tableNames.map(() => "?").join(",")})`, args: tableNames },
+        ...tableNames.map((name) => `SELECT COUNT(*) AS cnt FROM ${quoteIdent(name)}`),
+      ];
+      const results = await client.batch(statements);
+      const runRows = results[0].rows;
+      if (!runRows.length) {
         blockers.push(`${slot.db}: geração "${request.runId}" não encontrada.`);
         continue;
       }
-      const storedFingerprint = String(runRes.rows[0]?.source_fingerprint ?? "");
-      if (storedFingerprint.toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
+      const fingerprint = String(runRows[0]?.source_fingerprint ?? "");
+      if (fingerprint.toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
         blockers.push(`${slot.db}: fingerprint da geração diverge dos arquivos selecionados.`);
         continue;
       }
-
-      for (const table of slot.insertOrder) {
+      const existing = new Set(results[1].rows.map((row) => String(row.name ?? "")));
+      for (let i = 0; i < slot.insertOrder.length; i += 1) {
+        const table = slot.insertOrder[i];
         const expected = request.expectedCounts[slot.db][table] ?? 0;
-        const stageTbl = stagingTableName(genSuffix, table);
-        if (!(await tableExists(client, stageTbl))) {
+        const stageTable = tableNames[i];
+        if (!existing.has(stageTable)) {
           countsByDb[slot.db][table] = { expected, actual: -1, match: false };
-          blockers.push(`${slot.db}: tabela de staging ${stageTbl} ausente.`);
+          blockers.push(`${slot.db}: tabela de staging ${stageTable} ausente.`);
           continue;
         }
-        const cntRes = await client.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(stageTbl)}`);
-        const actual = Number(cntRes.rows[0]?.cnt ?? 0);
+        const actual = Number(results[i + 2].rows[0]?.cnt ?? 0);
         const match = actual === expected;
         countsByDb[slot.db][table] = { expected, actual, match };
-        if (!match) {
-          blockers.push(`${slot.db}.${table} (staging): contagem=${actual}, esperado=${expected}.`);
-        }
+        if (!match) blockers.push(`${slot.db}.${table} (staging): contagem=${actual}, esperado=${expected}.`);
       }
     }
-
-    if (blockers.length > 0) {
+    if (blockers.length) {
       crossDbIntegrity.ok = false;
       crossDbIntegrity.issues.push("Validação cruzada interrompida por pendências de staging/contagem.");
       return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
     }
 
-    const catClient = clients.get("hikari-catalog-principal")!;
-    const entClient = clients.get("hikari-entities")!;
-    const epClient = clients.get("hikari-episodes")!;
-    const pubClient = clients.get("hikari-public-read")!;
+    const cat = clients.get("hikari-catalog-principal")!;
+    const ent = clients.get("hikari-entities")!;
+    const ep = clients.get("hikari-episodes")!;
+    const pub = clients.get("hikari-public-read")!;
 
-    const st = (table: string) => stagingTableName(genSuffix, table);
-
-    // 1. Canonical anime IDs from staged catalog
-    const catalogAnimeIds = await readDistinctSet(catClient, st("catalog_anime"), "id");
-
-    // 2. Catalog internal FK checks
-    const aliasAnimeIds = await readDistinctSet(catClient, st("anime_alias"), "anime_id");
-    for (const id of aliasAnimeIds) {
-      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanAnimeAliasIds += 1;
-    }
-    const idAliasCurrentIds = await readDistinctSet(catClient, st("catalog_anime_id_alias"), "current_id");
-    for (const id of idAliasCurrentIds) {
-      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanIdAliasCurrentIds += 1;
-    }
-    const catalogOldIds = await readDistinctSet(catClient, st("catalog_anime_id_alias"), "old_id");
-
-    // 3. Entities internal + cross-DB FK checks
-    const [charIds, personIds, studioIds, companyIds] = await Promise.all([
-      readDistinctSet(entClient, st("catalog_character"), "id"),
-      readDistinctSet(entClient, st("catalog_person"), "id"),
-      readDistinctSet(entClient, st("catalog_studio"), "id"),
-      readDistinctSet(entClient, st("catalog_company"), "id"),
+    // Read all relationship keysets using four batched HTTP requests, rather than one request per query.
+    const catSql = [
+      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_anime"))}`,
+      `SELECT DISTINCT "anime_id" AS val FROM ${quoteIdent(st("anime_alias"))}`,
+      `SELECT DISTINCT "current_id" AS val FROM ${quoteIdent(st("catalog_anime_id_alias"))}`,
+      `SELECT DISTINCT "old_id" AS val FROM ${quoteIdent(st("catalog_anime_id_alias"))}`,
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'trigger'`,
+    ];
+    const entSql = [
+      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_character"))}`,
+      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_person"))}`,
+      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_studio"))}`,
+      `SELECT DISTINCT "id" AS val FROM ${quoteIdent(st("catalog_company"))}`,
+      `SELECT "animeId", "characterId" FROM ${quoteIdent(st("anime_character"))}`,
+      `SELECT "animeId", "characterId", "personId" FROM ${quoteIdent(st("character_voice_actor"))}`,
+      `SELECT DISTINCT "animeId" AS val FROM ${quoteIdent(st("anime_studio"))}`,
+      `SELECT DISTINCT "studioId" AS val FROM ${quoteIdent(st("anime_studio"))}`,
+      `SELECT DISTINCT "animeId" AS val FROM ${quoteIdent(st("anime_company"))}`,
+      `SELECT DISTINCT "companyId" AS val FROM ${quoteIdent(st("anime_company"))}`,
+      `SELECT DISTINCT "animeId" AS val FROM ${quoteIdent(st("anime_staff"))}`,
+      `SELECT DISTINCT "personId" AS val FROM ${quoteIdent(st("anime_staff"))}`,
+    ];
+    const epSql = [
+      `SELECT "animeId", "number" FROM ${quoteIdent(st("catalog_season"))}`,
+      `SELECT "id", "animeId", "seasonNumber" FROM ${quoteIdent(st("catalog_episode"))}`,
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = 'episode_sources'`,
+    ];
+    const pubSql = [
+      `SELECT DISTINCT "anime_id" AS val FROM ${quoteIdent(st("public_anime_projection"))}`,
+      `SELECT DISTINCT "episode_id" AS val FROM ${quoteIdent(st("public_episode_projection"))}`,
+      `SELECT DISTINCT "old_id" AS val FROM ${quoteIdent(st("public_anime_alias_projection"))}`,
+    ];
+    const [catR, entR, epR, pubR] = await Promise.all([
+      cat.batch(catSql), ent.batch(entSql), ep.batch(epSql), pub.batch(pubSql),
     ]);
+    const catalogAnimeIds = readSet(catR[0].rows, "val");
+    const aliasAnimeIds = readSet(catR[1].rows, "val");
+    const idAliasCurrentIds = readSet(catR[2].rows, "val");
+    const catalogOldIds = readSet(catR[3].rows, "val");
+    for (const id of aliasAnimeIds) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanAnimeAliasIds++;
+    for (const id of idAliasCurrentIds) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanIdAliasCurrentIds++;
 
+    const charIds = readSet(entR[0].rows, "val");
+    const personIds = readSet(entR[1].rows, "val");
+    const studioIds = readSet(entR[2].rows, "val");
+    const companyIds = readSet(entR[3].rows, "val");
     const entAnimeIds = new Set<string>();
     const animeCharKeys = new Set<string>();
-
-    const acRes = await entClient.execute(
-      `SELECT "animeId", "characterId" FROM ${quoteIdent(st("anime_character"))}`,
-    );
-    for (const r of acRes.rows) {
-      const aid = String(r.animeId ?? "");
-      const cid = String(r.characterId ?? "");
+    for (const row of entR[4].rows) {
+      const aid = String(row.animeId ?? ""), cid = String(row.characterId ?? "");
       if (aid) entAnimeIds.add(aid);
       animeCharKeys.add(`${aid}::${cid}`);
-      if (!charIds.has(cid)) crossDbIntegrity.orphanAnimeCharacterIds += 1;
+      if (!charIds.has(cid)) crossDbIntegrity.orphanAnimeCharacterIds++;
     }
-
-    const vaRes = await entClient.execute(
-      `SELECT "animeId", "characterId", "personId" FROM ${quoteIdent(st("character_voice_actor"))}`,
-    );
-    for (const r of vaRes.rows) {
-      const aid = String(r.animeId ?? "");
-      const cid = String(r.characterId ?? "");
-      const pid = String(r.personId ?? "");
+    for (const row of entR[5].rows) {
+      const aid = String(row.animeId ?? ""), cid = String(row.characterId ?? ""), pid = String(row.personId ?? "");
       if (aid) entAnimeIds.add(aid);
-      if (!personIds.has(pid) || !animeCharKeys.has(`${aid}::${cid}`)) {
-        crossDbIntegrity.orphanVoiceActorRefs += 1;
-      }
+      if (!personIds.has(pid) || !animeCharKeys.has(`${aid}::${cid}`)) crossDbIntegrity.orphanVoiceActorRefs++;
     }
+    for (const id of readSet(entR[6].rows, "val")) entAnimeIds.add(id);
+    for (const id of readSet(entR[7].rows, "val")) if (!studioIds.has(id)) crossDbIntegrity.orphanAnimeStudioIds++;
+    for (const id of readSet(entR[8].rows, "val")) entAnimeIds.add(id);
+    for (const id of readSet(entR[9].rows, "val")) if (!companyIds.has(id)) crossDbIntegrity.orphanAnimeCompanyIds++;
+    for (const id of readSet(entR[10].rows, "val")) entAnimeIds.add(id);
+    for (const id of readSet(entR[11].rows, "val")) if (!personIds.has(id)) crossDbIntegrity.orphanAnimeStaffPersonIds++;
+    for (const id of entAnimeIds) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanEntityAnimeIds++;
 
-    for (const id of await readDistinctSet(entClient, st("anime_studio"), "animeId")) entAnimeIds.add(id);
-    for (const id of await readDistinctSet(entClient, st("anime_studio"), "studioId")) {
-      if (!studioIds.has(id)) crossDbIntegrity.orphanAnimeStudioIds += 1;
-    }
-    for (const id of await readDistinctSet(entClient, st("anime_company"), "animeId")) entAnimeIds.add(id);
-    for (const id of await readDistinctSet(entClient, st("anime_company"), "companyId")) {
-      if (!companyIds.has(id)) crossDbIntegrity.orphanAnimeCompanyIds += 1;
-    }
-    for (const id of await readDistinctSet(entClient, st("anime_staff"), "animeId")) entAnimeIds.add(id);
-    for (const id of await readDistinctSet(entClient, st("anime_staff"), "personId")) {
-      if (!personIds.has(id)) crossDbIntegrity.orphanAnimeStaffPersonIds += 1;
-    }
-
-    for (const id of entAnimeIds) {
-      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanEntityAnimeIds += 1;
-    }
-
-    // 4. Episodes internal + cross-DB FK checks + live episode_sources protection
     const seasonKeys = new Set<string>();
-    const sRes = await epClient.execute(
-      `SELECT "animeId", "number" FROM ${quoteIdent(st("catalog_season"))}`,
-    );
-    for (const r of sRes.rows) {
-      const aid = String(r.animeId ?? "");
-      const num = Number(r.number ?? 0);
+    for (const row of epR[0].rows) {
+      const aid = String(row.animeId ?? ""), num = Number(row.number ?? 0);
       seasonKeys.add(`${aid}::${num}`);
-      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanSeasonAnimeIds += 1;
+      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanSeasonAnimeIds++;
     }
-
     const stagedEpisodeIds = new Set<string>();
-    const epRes = await epClient.execute(
-      `SELECT "id", "animeId", "seasonNumber" FROM ${quoteIdent(st("catalog_episode"))}`,
-    );
-    for (const r of epRes.rows) {
-      const eid = String(r.id ?? "");
-      const aid = String(r.animeId ?? "");
-      const sn = Number(r.seasonNumber ?? 0);
+    for (const row of epR[1].rows) {
+      const eid = String(row.id ?? ""), aid = String(row.animeId ?? ""), sn = Number(row.seasonNumber ?? 0);
       if (eid) stagedEpisodeIds.add(eid);
-      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanEpisodeAnimeIds += 1;
-      if (!seasonKeys.has(`${aid}::${sn}`)) crossDbIntegrity.orphanEpisodeSeasonKeys += 1;
+      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanEpisodeAnimeIds++;
+      if (!seasonKeys.has(`${aid}::${sn}`)) crossDbIntegrity.orphanEpisodeSeasonKeys++;
     }
 
-    // Protect existing playback sources in hikari-episodes
-    if (await tableExists(epClient, "episode_sources")) {
-      const cols = await readTableColumns(epClient, "episode_sources");
-      const fkCol = cols.includes("episode_id")
-        ? "episode_id"
-        : cols.includes("episodeId")
-          ? "episodeId"
-          : null;
+    // Existing Player sources are checked read-only and preserved.
+    if (epR[2].rows.length) {
+      const cols = await readTableColumns(ep, "episode_sources");
+      const fkCol = cols.includes("episode_id") ? "episode_id" : cols.includes("episodeId") ? "episodeId" : null;
       if (fkCol) {
-        const srcEpIds = await readDistinctSet(epClient, "episode_sources", fkCol);
-        for (const eid of srcEpIds) {
-          if (!stagedEpisodeIds.has(eid)) crossDbIntegrity.orphanLiveEpisodeSources += 1;
-        }
+        const srcRows = await ep.execute(`SELECT DISTINCT ${quoteIdent(fkCol)} AS val FROM "episode_sources"`);
+        for (const id of readSet(srcRows.rows, "val")) if (!stagedEpisodeIds.has(id)) crossDbIntegrity.orphanLiveEpisodeSources++;
       }
     }
-
-    // 5. Public Read cross-DB FK checks
-    for (const id of await readDistinctSet(pubClient, st("public_anime_projection"), "anime_id")) {
-      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanPublicAnimeIds += 1;
-    }
-    for (const id of await readDistinctSet(pubClient, st("public_episode_projection"), "episode_id")) {
-      if (!stagedEpisodeIds.has(id)) crossDbIntegrity.orphanPublicEpisodeIds += 1;
-    }
-    for (const id of await readDistinctSet(pubClient, st("public_anime_alias_projection"), "old_id")) {
-      if (!catalogOldIds.has(id)) crossDbIntegrity.orphanPublicAliasIds += 1;
-    }
+    for (const id of readSet(pubR[0].rows, "val")) if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanPublicAnimeIds++;
+    for (const id of readSet(pubR[1].rows, "val")) if (!stagedEpisodeIds.has(id)) crossDbIntegrity.orphanPublicEpisodeIds++;
+    for (const id of readSet(pubR[2].rows, "val")) if (!catalogOldIds.has(id)) crossDbIntegrity.orphanPublicAliasIds++;
 
     const recordIssue = (count: number, label: string) => {
       if (count > 0) {
@@ -1429,7 +1392,6 @@ export async function runFourDbVerifyStaging(
         blockers.push(`Integridade referencial violada — ${label}: ${count} órfão(s).`);
       }
     };
-
     recordIssue(crossDbIntegrity.orphanAnimeAliasIds, "anime_alias.anime_id → catalog_anime.id");
     recordIssue(crossDbIntegrity.orphanIdAliasCurrentIds, "catalog_anime_id_alias.current_id → catalog_anime.id");
     recordIssue(crossDbIntegrity.orphanEntityAnimeIds, "entities.animeId → catalog_anime.id");
@@ -1441,55 +1403,29 @@ export async function runFourDbVerifyStaging(
     recordIssue(crossDbIntegrity.orphanSeasonAnimeIds, "catalog_season.animeId → catalog_anime.id");
     recordIssue(crossDbIntegrity.orphanEpisodeAnimeIds, "catalog_episode.animeId → catalog_anime.id");
     recordIssue(crossDbIntegrity.orphanEpisodeSeasonKeys, "catalog_episode → catalog_season");
-    recordIssue(
-      crossDbIntegrity.orphanLiveEpisodeSources,
-      "episode_sources (fontes ao vivo do Player) ficariam órfãs",
-    );
+    recordIssue(crossDbIntegrity.orphanLiveEpisodeSources, "episode_sources (fontes ao vivo do Player) ficariam órfãs");
     recordIssue(crossDbIntegrity.orphanPublicAnimeIds, "public_anime_projection.anime_id → catalog_anime.id");
     recordIssue(crossDbIntegrity.orphanPublicEpisodeIds, "public_episode_projection.episode_id → catalog_episode.id");
     recordIssue(crossDbIntegrity.orphanPublicAliasIds, "public_anime_alias_projection.old_id → catalog_anime_id_alias.old_id");
-
     crossDbIntegrity.ok = crossDbIntegrity.issues.length === 0;
 
-    // Verify catalog still has all 6 search triggers before allowing publish
-    const trgRes = await catClient.execute(
-      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'trigger'`,
-    );
-    const liveTriggers = new Set(trgRes.rows.map((r) => String(r.name ?? "")));
-    const missingTriggers = CATALOG_SEARCH_TRIGGER_NAMES.filter((t) => !liveTriggers.has(t));
-    if (missingTriggers.length > 0) {
-      blockers.push(`hikari-catalog-principal: triggers FTS5 ausentes (${missingTriggers.join(", ")}).`);
-    }
+    const liveTriggers = new Set(catR[4].rows.map((row) => String(row.name ?? "")));
+    const missingTriggers = CATALOG_SEARCH_TRIGGER_NAMES.filter((name) => !liveTriggers.has(name));
+    if (missingTriggers.length) blockers.push(`hikari-catalog-principal: triggers FTS5 ausentes (${missingTriggers.join(", ")}).`);
 
-    if (blockers.length === 0) {
+    if (!blockers.length) {
       const now = new Date().toISOString();
-      for (const slot of FOUR_DB_SLOTS) {
-        const client = clients.get(slot.db)!;
-        const counts = Object.fromEntries(
-          slot.insertOrder.map((t) => [t, countsByDb[slot.db][t]?.actual ?? 0]),
-        );
-        await client.execute({
-          sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)}
-                SET "state" = 'staged_verified', "staged_counts_json" = ?, "updated_at" = ?, "error_message" = NULL
-                WHERE "run_id" = ?`,
-          args: [JSON.stringify(counts), now, request.runId],
-        });
-      }
+      await Promise.all(FOUR_DB_SLOTS.map((slot) => clients.get(slot.db)!.execute({
+        sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} SET "state" = 'staged_verified', "staged_counts_json" = ?, "updated_at" = ?, "error_message" = NULL WHERE "run_id" = ?`,
+        args: [JSON.stringify(Object.fromEntries(slot.insertOrder.map((table) => [table, countsByDb[slot.db][table]?.actual ?? 0]))), now, request.runId],
+      })));
     }
-
-    return {
-      ok: blockers.length === 0,
-      runId: request.runId,
-      checkedAt,
-      countsByDb,
-      crossDbIntegrity,
-      blockers,
-    };
+    return { ok: blockers.length === 0, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Falha na verificação das tabelas de staging.";
-    blockers.push(msg);
+    const message = err instanceof Error ? err.message : "Falha na verificação das tabelas de staging.";
+    blockers.push(message);
     crossDbIntegrity.ok = false;
-    crossDbIntegrity.issues.push(msg);
+    crossDbIntegrity.issues.push(message);
     return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
   } finally {
     for (const client of clients.values()) safeClose(client);
