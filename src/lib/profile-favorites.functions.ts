@@ -232,7 +232,7 @@ export async function assertCatalogEntityExists(
   },
   sqlClient?: Sql,
 ): Promise<{ canonicalId: string }> {
-  const sql = sqlClient ?? (await getLegacyCoreSql("Favoritos do perfil"));
+  const sql = sqlClient ?? (await (await import("@/lib/catalog-db")).getCatalogSql());
   const cleanTargetId = targetId.trim();
 
   let canonicalId = cleanTargetId;
@@ -959,8 +959,11 @@ export async function executeAddProfileFavorite(
     personSnapshot,
   } = data;
 
-  assertLegacyCoreEnabled("Favoritos do perfil");
-  return withTransaction(async (tx) => {
+  const [profileSql, catalogSql] = await Promise.all([
+    (await import("@/lib/profile-db")).getProfileSql(),
+    (await import("@/lib/catalog-db")).getCatalogSql(),
+  ]);
+  return (await import("@/lib/profile-db")).withProfileTransaction(async (tx) => {
     const sql = tx;
 
     // 1. Verifica se a entidade existe no catálogo (com resolução canônica e reativação segura dentro da transação)
@@ -973,19 +976,19 @@ export async function executeAddProfileFavorite(
         studio: studioSnapshot,
         person: personSnapshot,
       },
-      tx,
+      catalogSql,
     );
     const finalTargetId = canonicalId || targetId;
 
     let candidateAnimeIds: string[] = [];
     let animeSnapshotJson: string | null = null;
     if (targetType === "anime") {
-      const resFinal = await resolveAnimeCandidateIdsFromDb(sql, finalTargetId);
+      const resFinal = await resolveAnimeCandidateIdsFromDb(catalogSql, finalTargetId);
       const resOrig =
         targetId !== finalTargetId && !isVolatileCatalogId(targetId)
-          ? await resolveAnimeCandidateIdsFromDb(sql, targetId)
+          ? await resolveAnimeCandidateIdsFromDb(catalogSql, targetId)
           : { canonicalId: null, candidateIds: [] as string[] };
-      const activeCatalogRows = await sql<{
+      const activeCatalogRows = await catalogSql<{
         id: string;
         title: string;
         titleRomaji: string | null;
@@ -1028,50 +1031,18 @@ export async function executeAddProfileFavorite(
     }
 
     // 2. Pré-validação de duplicata rápida e segura (com separação estrita sub/dub e alias)
-    const duplicateCheck = await sql<{ id: string }>`
-      SELECT uf."id" FROM "user_favorite" uf
-      WHERE uf."userId" = ${cleanUserId}
-        AND (
-          (${targetType} = 'anime' AND uf."animeId" = ANY(${candidateAnimeIds})) OR
-          (${targetType} = 'character' AND (
-            uf."characterId" = ${finalTargetId} OR
-            uf."characterId" = ${targetId} OR
-            uf."characterId" IN (
-              SELECT cc."id" FROM "catalog_character" cc
-              WHERE cc."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cc."name")) = (SELECT LOWER(TRIM(cc2."name")) FROM "catalog_character" cc2 WHERE cc2."id" = ${finalTargetId}))
-            )
-          )) OR
-          (${targetType} = 'studio' AND (
-            uf."studioId" = ${finalTargetId} OR
-            uf."studioId" = ${targetId} OR
-            uf."studioId" IN (
-              SELECT cs."id" FROM "catalog_studio" cs
-              WHERE cs."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cs."name")) = (SELECT LOWER(TRIM(cs2."name")) FROM "catalog_studio" cs2 WHERE cs2."id" = ${finalTargetId}))
-            )
-          )) OR
-          (${targetType} = 'company' AND (
-            uf."companyId" = ${finalTargetId} OR
-            uf."companyId" = ${targetId} OR
-            uf."companyId" IN (
-              SELECT cco."id" FROM "catalog_company" cco
-              WHERE cco."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cco."name")) = (SELECT LOWER(TRIM(cco2."name")) FROM "catalog_company" cco2 WHERE cco2."id" = ${finalTargetId}))
-            )
-          )) OR
-          (${targetType} = 'person' AND (
-            uf."personId" = ${finalTargetId} OR
-            uf."personId" = ${targetId} OR
-            uf."personId" IN (
-              SELECT cp."id" FROM "catalog_person" cp
-              WHERE cp."id" = ${finalTargetId}
-                OR (LOWER(TRIM(cp."name")) = (SELECT LOWER(TRIM(cp2."name")) FROM "catalog_person" cp2 WHERE cp2."id" = ${finalTargetId}))
-            )
-          ))
-        )
-      LIMIT 1
-    `;
+    const duplicateCheck = await sql.query<{ id: string }>(
+      `SELECT "id" FROM "user_favorite"
+       WHERE "userId" = $1 AND (
+         ($2 = 'anime' AND "animeId" = ANY($3::text[])) OR
+         ($2 = 'character' AND "characterId" = $4) OR
+         ($2 = 'studio' AND "studioId" = $4) OR
+         ($2 = 'company' AND "companyId" = $4) OR
+         ($2 = 'person' AND "personId" = $4)
+       )
+       LIMIT 1`,
+      [cleanUserId, targetType, candidateAnimeIds.length ? candidateAnimeIds : [finalTargetId], finalTargetId],
+    );
 
     if (duplicateCheck.length > 0) {
       throw new Error("Esse item já está nos seus favoritos.");
@@ -1111,7 +1082,7 @@ export async function executeAddProfileFavorite(
         Boolean(String(personSnapshot?.primaryOccupation ?? "").toLowerCase().includes("dublador")) ||
         Boolean(String(personSnapshot?.primaryOccupation ?? "").toLowerCase().includes("seiyuu"));
 
-      const dbPersonCheck = await sql<{ is_va: boolean }>`
+      const dbPersonCheck = await catalogSql<{ is_va: boolean }>`
         SELECT (
           EXISTS(SELECT 1 FROM "character_voice_actor" cva WHERE cva."personId" = ${finalTargetId}) OR
           EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = ${finalTargetId} AND (
@@ -1124,21 +1095,25 @@ export async function executeAddProfileFavorite(
 
       const isVoiceActor = isVoiceActorCandidate || Boolean(dbPersonCheck[0]?.is_va);
 
-      const existingPersonRows = await sql<{
-        personId: string;
-        is_va: boolean;
-      }>`
-        SELECT uf."personId", (
-          EXISTS(SELECT 1 FROM "character_voice_actor" cva WHERE cva."personId" = uf."personId") OR
-          EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = uf."personId" AND (
-            LOWER(COALESCE(cp."biography", '')) LIKE '%dublador%' OR
-            LOWER(COALESCE(cp."biography", '')) LIKE '%voice actor%' OR
-            LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%'
-          ))
-        ) AS is_va
-        FROM "user_favorite" uf
-        WHERE uf."userId" = ${cleanUserId} AND uf."targetType" = 'person'
-      `;
+      const existingPersonFavorites = await sql.query<{ personId: string }>(
+        `SELECT "personId" FROM "user_favorite"
+         WHERE "userId" = $1 AND "targetType" = 'person' AND "personId" IS NOT NULL`,
+        [cleanUserId],
+      );
+      const existingPersonRows = existingPersonFavorites.length
+        ? await catalogSql.query<{ personId: string; is_va: boolean }>(
+            `SELECT ids.id AS "personId", (
+               EXISTS(SELECT 1 FROM "character_voice_actor" cva WHERE cva."personId" = ids.id) OR
+               EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = ids.id AND (
+                 LOWER(COALESCE(cp."biography", '')) LIKE '%dublador%' OR
+                 LOWER(COALESCE(cp."biography", '')) LIKE '%voice actor%' OR
+                 LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%'
+               ))
+             ) AS is_va
+             FROM unnest($1::text[]) AS ids(id)`,
+            [existingPersonFavorites.map(row => row.personId)],
+          )
+        : [];
 
       let dubladoresCount = 0;
       let peopleCount = 0;
@@ -1182,31 +1157,18 @@ export async function executeAddProfileFavorite(
         "animeId", "characterId", "studioId", "companyId", "personId",
         "animeSnapshot", "position"
       )
-      SELECT $3, ul."id", $2, $4, $5, $6, $7, $8, $9::jsonb, np.pos
+      SELECT $3, $1, $2, $4, $5, $6, $7, $8, $9::jsonb, np.pos
       FROM user_lock ul
       CROSS JOIN next_pos np
       WHERE NOT EXISTS (
         SELECT 1 FROM "user_favorite" uf
-        WHERE uf."userId" = $1
-          AND (
-            ($2 = 'anime' AND uf."animeId" = ANY($10::text[])) OR
-            ($2 = 'character' AND (uf."characterId" = $5 OR uf."characterId" IN (
-              SELECT cc."id" FROM "catalog_character" cc
-              WHERE cc."id" = $5 OR LOWER(TRIM(cc."name")) = (SELECT LOWER(TRIM(cc2."name")) FROM "catalog_character" cc2 WHERE cc2."id" = $5)
-            ))) OR
-            ($2 = 'studio' AND (uf."studioId" = $6 OR uf."studioId" IN (
-              SELECT cs."id" FROM "catalog_studio" cs
-              WHERE cs."id" = $6 OR LOWER(TRIM(cs."name")) = (SELECT LOWER(TRIM(cs2."name")) FROM "catalog_studio" cs2 WHERE cs2."id" = $6)
-            ))) OR
-            ($2 = 'company' AND (uf."companyId" = $7 OR uf."companyId" IN (
-              SELECT cco."id" FROM "catalog_company" cco
-              WHERE cco."id" = $7 OR LOWER(TRIM(cco."name")) = (SELECT LOWER(TRIM(cco2."name")) FROM "catalog_company" cco2 WHERE cco2."id" = $7)
-            ))) OR
-            ($2 = 'person' AND (uf."personId" = $8 OR uf."personId" IN (
-              SELECT cp."id" FROM "catalog_person" cp
-              WHERE cp."id" = $8 OR LOWER(TRIM(cp."name")) = (SELECT LOWER(TRIM(cp2."name")) FROM "catalog_person" cp2 WHERE cp2."id" = $8)
-            )))
-          )
+        WHERE uf."userId" = $1 AND (
+          ($2 = 'anime' AND uf."animeId" = ANY($10::text[])) OR
+          ($2 = 'character' AND uf."characterId" = $5) OR
+          ($2 = 'studio' AND uf."studioId" = $6) OR
+          ($2 = 'company' AND uf."companyId" = $7) OR
+          ($2 = 'person' AND uf."personId" = $8)
+        )
       )
       RETURNING "id", "userId", "targetType", "position", "createdAt";
     `;
@@ -1256,7 +1218,7 @@ export async function executeAddProfileFavorite(
       }
       throw err;
     }
-  });
+  }, profileSql);
 }
 
 /**
