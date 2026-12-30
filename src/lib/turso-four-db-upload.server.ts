@@ -1191,7 +1191,8 @@ export async function runFourDbGenerationStatus(
       const committedBatchesByTable: GenerationDbStatus["committedBatchesByTable"] = {};
       if (await tableExists(client, IMPORT_BATCHES_CONTROL_TABLE)) {
         const batchRes = await client.execute({
-          sql: `SELECT "table_name", MAX("batch_index") AS last_batch, SUM("row_count") AS total_rows, COUNT(*) AS batch_cnt
+          sql: `SELECT "table_name", MAX("batch_index") AS last_batch, SUM("row_count") AS total_rows, COUNT(*) AS batch_cnt,
+                       GROUP_CONCAT("batch_index") AS batch_indexes
                 FROM ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)}
                 WHERE "run_id" = ?
                 GROUP BY "table_name"`,
@@ -1204,6 +1205,11 @@ export async function runFourDbGenerationStatus(
             lastConfirmedBatch: Number(row.last_batch ?? -1),
             confirmedRows: Number(row.total_rows ?? 0),
             batchCount: Number(row.batch_cnt ?? 0),
+            committedBatchIndexes: String(row.batch_indexes ?? "")
+              .split(",")
+              .map((value) => Number(value))
+              .filter((value) => Number.isInteger(value) && value >= 0)
+              .sort((left, right) => left - right),
           };
         }
       }
