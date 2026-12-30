@@ -148,3 +148,18 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
+
+      - name: Remover credenciais dos bancos Turso desativados
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          for secret_name in \
+            TURSO_ENTITIES_DATABASE_URL \
+            TURSO_ENTITIES_AUTH_TOKEN \
+            TURSO_PUBLIC_READ_DATABASE_URL \
+            TURSO_PUBLIC_READ_AUTH_TOKEN; do
+            echo "Removendo ${secret_name} do Worker hikari"
+            yes | npx wrangler secret delete "${secret_name}" --name hikari
+          done
