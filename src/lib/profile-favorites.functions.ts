@@ -959,10 +959,7 @@ export async function executeAddProfileFavorite(
     personSnapshot,
   } = data;
 
-  const [profileSql, catalogSql] = await Promise.all([
-    (await import("@/lib/profile-db")).getProfileSql(),
-    (await import("@/lib/catalog-db")).getCatalogSql(),
-  ]);
+  const catalogSql = await (await import("@/lib/catalog-db")).getCatalogSql();
   const { canonicalId } = await (await import("@/lib/db-registry")).withDatabaseTransaction(
     "catalog",
     (catalogTx) => assertCatalogEntityExists(
@@ -1220,7 +1217,7 @@ export async function executeAddProfileFavorite(
       }
       throw err;
     }
-  }, profileSql);
+  });
 }
 
 /**
@@ -1616,7 +1613,13 @@ async function resolveProfileFavoritesForUser(
   };
 
   const animeResolvedItems: ProfileFavoriteItem[] = [];
-  const animeFavRows = animeRows.filter(r => !targetIdFilter || !targetTypeFilter || targetTypeFilter !== "anime" || r.targetId === targetIdFilter || resolvedMetaMap.get(r.targetId)?.canonicalId === resolvedMetaMap.get(targetIdFilter)?.canonicalId);
+  const filterMeta = targetIdFilter ? resolvedMetaMap.get(targetIdFilter) : undefined;
+  const animeFavRows = animeRows.filter((row) => {
+    if (!targetIdFilter || targetTypeFilter !== "anime") return true;
+    if (row.targetId === targetIdFilter) return true;
+    const rowCanonicalId = resolvedMetaMap.get(row.targetId)?.canonicalId;
+    return Boolean(filterMeta?.canonicalId && rowCanonicalId === filterMeta.canonicalId);
+  });
   const groups = groupConvergentEntriesByIdentity([
     ...animeFavRows.map(row => ({ kind: "fav" as const, animeId: row.targetId, snapshot: row.animeSnapshot, row })),
     ...trackingRows.map(row => ({ kind: "track" as const, animeId: row.animeId, snapshot: row.animeSnapshot, row })),
@@ -1784,7 +1787,7 @@ export const getPublicProfileFavorites = createServerFn({
 /**
  * 4. Reordenar favoritos dentro de uma categoria.
  * Valida que todos os IDs pertencem ao usuário e à categoria sem omissões ou duplicatas,
- * e atualiza de forma atômica utilizando CTE com bloqueio do usuário ("user FOR UPDATE").
+ * e atualiza de forma atômica utilizando advisory lock no banco PROFILE.
  */
 export const reorderProfileFavorites = createServerFn({
   method: "POST",
@@ -1803,7 +1806,7 @@ export const reorderProfileFavorites = createServerFn({
 
     const sql = await (await import("@/lib/profile-db")).getProfileSql();
 
-    // 2. Executa bloqueio da linha do usuário (SELECT ... FOR UPDATE), validação da lista
+    // 2. Serializa a operação no PROFILE, valida a lista
     // e atualização sequencial das posições (de zero em diante) em uma única instrução SQL atômica.
     const atomicReorderQuery = `
       WITH user_lock AS (
