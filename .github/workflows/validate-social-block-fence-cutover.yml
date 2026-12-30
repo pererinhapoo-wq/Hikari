@@ -13,8 +13,15 @@ on:
       - "src/lib/profile.functions.ts"
       - "src/lib/profile-tracking.functions.ts"
       - "src/lib/notifications.functions.ts"
+      - "src/lib/notification-create.server.ts"
+      - "src/lib/social-outbox.ts"
       - "src/lib/db-registry.ts"
+      - "src/routes/api/comments.ts"
+      - "src/routes/api/comments.like.ts"
       - "src/routes/api/cron.social-outbox.ts"
+      - "src/lib/ban-and-episode-notifications.test.ts"
+      - "src/lib/db-registry-comments-cu.test.ts"
+      - "src/lib/comments-maintenance-write-lock.test.ts"
       - "migrations/social/**"
       - ".github/workflows/validate-social-block-fence-cutover.yml"
   workflow_dispatch:
@@ -44,3 +51,6 @@ jobs:
 
       - name: Test block, unblock and privacy integration across isolated databases
         run: npx tsx --test src/lib/profile-block-follow-preservation.test.ts
+
+      - name: Test comments and notification block isolation
+        run: npx tsx --test src/lib/ban-and-episode-notifications.test.ts src/lib/db-registry-comments-cu.test.ts src/lib/comments-maintenance-write-lock.test.ts
