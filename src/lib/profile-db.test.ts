@@ -65,7 +65,15 @@ describe("Etapa 1 — Banco PROFILE: Registry isolado, sem fallback para CORE e 
     assert.equal(PROFILE_DATABASE_SPEC.migrationsDir, "migrations/profile");
     assert.equal(PROFILE_DATABASE_SPEC.migrationsTable, "_profile_migrations");
     assert.equal(PROFILE_DATABASE_SPEC.advisoryLockId, "884192038474");
-    assert.deepEqual(PROFILE_DATABASE_SPEC.requiredTables, ["profile"]);
+    assert.deepEqual(PROFILE_DATABASE_SPEC.requiredTables, [
+      "profile",
+      "user_favorite",
+      "user_anime_tracking",
+      "user_custom_list",
+      "user_custom_list_item",
+      "user_episode_progress",
+      "user_watched_episode",
+    ]);
     assert.equal(PROFILE_DATABASE_SPEC.poolMax, 2);
 
     assert.deepEqual(getDatabaseSpec("profile"), PROFILE_DATABASE_SPEC);
