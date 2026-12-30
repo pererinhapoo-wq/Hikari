@@ -23,7 +23,6 @@ import { getBearerToken } from "@/lib/auth/client";
 import {
   loadArtifactZipForResume,
   saveArtifactZipForResume,
-  loadCatalogSqliteForResume,
   saveCatalogSqliteForResume,
 } from "@/lib/turso-import-source-storage";
 import { useAdminAccess } from "@/lib/auth/use-admin-access";
@@ -189,7 +188,6 @@ function AdminTursoImportPage() {
   const sourceRestoreStartedRef = useRef(false);
   const manualSourceSelectedRef = useRef(false);
   const catalogManualSourceSelectedRef = useRef(false);
-  const catalogSourceRestoreStartedRef = useRef(false);
 
   const appendLog = useCallback((line: string) => {
     const stamp = new Date().toLocaleTimeString("pt-BR");
@@ -753,24 +751,6 @@ function AdminTursoImportPage() {
     },
     [isUploading, artifactZipBusy, sendWorkerRequest, appendLog],
   );
-
-  useEffect(() => {
-    if (!isAuthenticated || !isAdmin || catalogSourceRestoreStartedRef.current) return;
-    catalogSourceRestoreStartedRef.current = true;
-    void loadCatalogSqliteForResume()
-      .then((saved) => {
-        if (!saved || catalogManualSourceSelectedRef.current) return;
-        appendLog(`Arquivo de catálogo salvo encontrado (${formatBytes(saved.fileSizeBytes)}). Restaurando automaticamente para permitir retomar o envio...`);
-        const restoredFile = new File([saved.blob], saved.fileName, {
-          type: saved.fileName.toLowerCase().endsWith(".zip") ? "application/zip" : "application/vnd.sqlite3",
-        });
-        void handleCatalogOnlyFileSelected(restoredFile);
-      })
-      .catch((err) => {
-        appendLog("Não foi possível restaurar automaticamente o arquivo do catálogo: " +
-          (err instanceof Error ? err.message : "erro desconhecido"));
-      });
-  }, [isAuthenticated, isAdmin, handleCatalogOnlyFileSelected, appendLog]);
 
   useEffect(() => {
     if (!isAuthenticated || !isAdmin || sourceRestoreStartedRef.current) return;
@@ -1409,168 +1389,9 @@ function AdminTursoImportPage() {
           )}
         </section>
 
-        {/* Isolated catalog upload: uses only TURSO_CATALOG_PRINCIPAL_2_* credentials. */}
-        <section className="rounded-2xl border border-sky-500/30 bg-[#0e0c15] p-5 sm:p-6 space-y-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-sm font-semibold text-sky-200">
-              <Database className="size-4" />
-              Arquivo individual — hikari-catalog-principal-2
-            </div>
-            <p className="text-xs leading-relaxed text-white/65">
-              Este caminho aceita um único arquivo SQLite de catálogo. Ele usa exclusivamente
-              <code className="mx-1 text-white/85">TURSO_CATALOG_PRINCIPAL_2_*</code>;
-              não consulta o catálogo antigo, entidades, episódios nem leitura pública.
-              Este arquivo usa o mesmo destino de catálogo do primeiro campo do fluxo de quatro bancos.
-            </p>
-          </div>
-          <label className="block space-y-2">
-            <span className="text-xs font-medium text-white/80">Arquivo SQLite do catálogo ou ZIP com um único SQLite de catálogo</span>
-            <input
-              type="file"
-              accept=".db,.sqlite,.sqlite3,.zip,application/x-sqlite3,application/zip"
-              disabled={catalogOnlyBusy || isUploading || artifactZipBusy}
-              onChange={(event) => {
-                const file = event.target.files?.[0] ?? null;
-                void handleCatalogOnlyFileSelected(file);
-                event.target.value = "";
-              }}
-              className="block w-full text-xs text-white/75 file:mr-3 file:rounded-lg file:border-0 file:bg-sky-600 file:px-3.5 file:py-2 file:text-xs file:font-semibold file:text-white hover:file:bg-sky-500 file:cursor-pointer disabled:opacity-50"
-            />
-          </label>
-          {catalogOnlyFile.status !== "empty" && (
-            <div className="rounded-lg border border-white/10 bg-black/25 p-3 space-y-1.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-white">{catalogOnlyFile.fileName}</span>
-                <span className={
-                  catalogOnlyFile.status === "valid" ? "text-emerald-400" :
-                  catalogOnlyFile.status === "invalid" ? "text-rose-400" :
-                  "text-sky-300"
-                }>
-                  {catalogOnlyFile.status === "validating" ? "Validando" :
-                   catalogOnlyFile.status === "valid" ? "SQLite válido" : "Arquivo inválido"}
-                </span>
-              </div>
-              <div className="text-white/50">{formatBytes(catalogOnlyFile.fileSizeBytes)}</div>
-              {catalogOnlyFile.snapshot && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-                  <div className="rounded bg-white/[0.04] p-2">
-                    <div className="text-white/45">Animes</div>
-                    <div className="font-semibold text-white">{formatCount(catalogOnlyFile.snapshot.rowCounts.catalog_anime ?? 0)}</div>
-                  </div>
-                  <div className="rounded bg-white/[0.04] p-2">
-                    <div className="text-white/45">Aliases</div>
-                    <div className="font-semibold text-white">{formatCount(catalogOnlyFile.snapshot.rowCounts.anime_alias ?? 0)}</div>
-                  </div>
-                  <div className="rounded bg-white/[0.04] p-2">
-                    <div className="text-white/45">ID aliases</div>
-                    <div className="font-semibold text-white">{formatCount(catalogOnlyFile.snapshot.rowCounts.catalog_anime_id_alias ?? 0)}</div>
-                  </div>
-                  <div className="rounded bg-white/[0.04] p-2">
-                    <div className="text-white/45">SHA-256</div>
-                    <div className="font-mono text-[10px] text-white/75">{catalogOnlyFile.snapshot.sha256.slice(0, 12)}…</div>
-                  </div>
-                </div>
-              )}
-              {catalogOnlyFile.error && <p className="text-rose-300">{catalogOnlyFile.error}</p>}
-              {catalogOnlyFile.warnings.map((warning, index) => (
-                <p key={index} className="text-amber-200/80">{warning}</p>
-              ))}
-            </div>
-          )}
-          {catalogOnlyFile.snapshot && (
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => void handleStartCatalogOnlyUpload()}
-                disabled={
-                  catalogOnlyBusy ||
-                  isUploading ||
-                  (catalogOnlyCheckpoint?.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() &&
-                    (catalogOnlyCheckpoint.state === "staged_verified" || catalogOnlyCheckpoint.state === "published"))
-                }
-                className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-45 transition"
-              >
-                {catalogOnlyBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-                {catalogOnlyCheckpoint?.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() &&
-                  (catalogOnlyCheckpoint.state === "staging" || catalogOnlyCheckpoint.state === "paused_error")
-                  ? "Retomar envio do catálogo"
-                  : "Enviar somente para staging"}
-              </button>
-            </div>
-          )}
-          {catalogOnlyProgress && (
-            <div className="space-y-2 text-xs">
-              <div className="flex flex-wrap justify-between gap-2 text-white/75">
-                <span>{catalogOnlyProgress.message}</span>
-                <span className="font-mono">
-                  {formatCount(catalogOnlyProgress.uploadedRowsAllDbs)} / {formatCount(catalogOnlyProgress.totalRowsAllDbs)}
-                </span>
-              </div>
-              <div className="h-2 rounded-full bg-white/10 overflow-hidden">
-                <div
-                  className="h-full bg-sky-500 transition-all"
-                  style={{
-                    width: (catalogOnlyProgress.totalRowsAllDbs > 0
-                      ? Math.min(100, Math.round(catalogOnlyProgress.uploadedRowsAllDbs / catalogOnlyProgress.totalRowsAllDbs * 100))
-                      : catalogOnlyProgress.phase === "verified" ? 100 : 0) + "%",
-                  }}
-                />
-              </div>
-            </div>
-          )}
-          {catalogOnlyCheckpoint?.state === "staged_verified" &&
-            catalogOnlyFile.snapshot &&
-            catalogOnlyCheckpoint.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() && (
-              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] p-3 space-y-3">
-                <p className="text-xs text-emerald-200">
-                  Staging aprovado. O conteúdo ainda não foi publicado no catálogo ativo.
-                </p>
-                <label className="flex items-start gap-2 text-xs text-white/80">
-                  <input
-                    type="checkbox"
-                    checked={catalogOnlyPublishConfirmed}
-                    disabled={catalogOnlyBusy || isUploading}
-                    onChange={(event) => setCatalogOnlyPublishConfirmed(event.target.checked)}
-                    className="mt-0.5 rounded border-white/25 bg-black/40"
-                  />
-                  <span>Confirmo publicar somente o catálogo no hikari-catalog-principal-2.</span>
-                </label>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={catalogOnlyPublishConfirmText}
-                    disabled={catalogOnlyBusy || isUploading}
-                    onChange={(event) => setCatalogOnlyPublishConfirmText(event.target.value)}
-                    placeholder={CATALOG_ONLY_CONFIRMATION_TOKEN}
-                    className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/40 px-3 py-2 text-xs font-mono text-white placeholder:text-white/30"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handlePublishCatalogOnly()}
-                    disabled={
-                      catalogOnlyBusy ||
-                      isUploading ||
-                      !catalogOnlyPublishConfirmed ||
-                      catalogOnlyPublishConfirmText.trim() !== CATALOG_ONLY_CONFIRMATION_TOKEN
-                    }
-                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45 transition"
-                  >
-                    {catalogOnlyBusy ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5" />}
-                    Publicar apenas catálogo
-                  </button>
-                </div>
-              </div>
-            )}
-          {catalogOnlyCheckpoint?.state === "published" &&
-            catalogOnlyFile.snapshot &&
-            catalogOnlyCheckpoint.sourceFingerprintSha256 === catalogOnlyFile.snapshot.sha256.toLowerCase() && (
-              <p className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] p-3 text-xs text-emerald-200">
-                Catálogo publicado e verificado no hikari-catalog-principal-2.
-              </p>
-            )}
-          {catalogOnlyFeedback && (
-            <p role="status" aria-live="polite" className="text-xs text-white/75">{catalogOnlyFeedback}</p>
-          )}
+        {/* The catalog-principal-2 destination is integrated into the four-database ZIP flow below. */}
+        <section className="rounded-xl border border-sky-500/25 bg-sky-500/[0.06] p-4 text-xs text-sky-100/90">
+          O catálogo deste envio é direcionado ao <strong>hikari-catalog-principal-2</strong> pelo primeiro campo do ZIP completo. Use o ZIP de quatro bancos; o arquivo isolado de catálogo não participa deste fluxo.
         </section>
 
         {/* Step 2: Artifact ZIP or Individual SQLite Files */}
