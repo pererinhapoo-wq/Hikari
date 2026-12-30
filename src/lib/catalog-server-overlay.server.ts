@@ -1,5 +1,5 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
-import { getSql, isLegacyCoreDisabled } from "@/lib/db";
+import { getCatalogSql, isCatalogDatabaseConfigured } from "@/lib/catalog-db";
 import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
@@ -447,10 +447,10 @@ export async function loadCatalogIndex(options?: {
       let usedTursoSchemaFallback = false;
 
       const queryNeonCatalogIndexRows = async () => {
-        if (!sqlOverride && isLegacyCoreDisabled()) {
+        if (!sqlOverride && !isCatalogDatabaseConfigured()) {
           return [];
         }
-        const sql = sqlOverride ?? (await getSql());
+        const sql = sqlOverride ?? (await getCatalogSql());
         const buildCatalogIndexQuery = (
           includeOriginCols: boolean,
           includeShowInRecent: boolean,
@@ -858,25 +858,25 @@ export async function resolveCatalogDetailAliasesForId(
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_aliases", tursoErr);
-        if (isLegacyCoreDisabled()) {
+        if (!isCatalogDatabaseConfigured()) {
           candidateInfo = {
             canonicalId: lookupCleanId,
             candidateIds: [lookupCleanId],
             row: null,
           };
         } else {
-          const sql = await getSql();
+          const sql = await getCatalogSql();
           candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
         }
       }
-    } else if (isLegacyCoreDisabled()) {
+    } else if (!isCatalogDatabaseConfigured()) {
       candidateInfo = {
         canonicalId: lookupCleanId,
         candidateIds: [lookupCleanId],
         row: null,
       };
     } else {
-      const sql = await getSql();
+      const sql = await getCatalogSql();
       candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
       if (!candidateInfo.row) {
         const refIds = extractOverlayExternalIds(lookupCleanId, null);
@@ -1404,10 +1404,10 @@ export async function buildLocalAnimeFromDb(
       return null;
     }
 
-    if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+    if (!options?.sqlOverride && !isCatalogDatabaseConfigured()) {
       return null;
     }
-    const sql = options?.sqlOverride ?? (await getSql());
+    const sql = options?.sqlOverride ?? (await getCatalogSql());
     let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
     if (!candidateLookup.row) {
       const refIds = extractOverlayExternalIds(animeId, null);
@@ -2479,8 +2479,8 @@ export async function applyDbCatalogOverlayToDetail(
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-        if (options?.sqlOverride || !isLegacyCoreDisabled()) {
-          const sql = options?.sqlOverride ?? (await getSql());
+        if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
+          const sql = options?.sqlOverride ?? (await getCatalogSql());
           const resolved = await resolveNeonRowForDetailOverlay(
             sql,
             requestedId,
@@ -2493,9 +2493,9 @@ export async function applyDbCatalogOverlayToDetail(
           }
         }
       }
-    } else if (options?.sqlOverride || !isLegacyCoreDisabled()) {
+    } else if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
       try {
-        const sql = options?.sqlOverride ?? (await getSql());
+        const sql = options?.sqlOverride ?? (await getCatalogSql());
         const resolved = await resolveNeonRowForDetailOverlay(
           sql,
           requestedId,
@@ -2541,8 +2541,8 @@ export async function applyDbCatalogOverlayToDetail(
             throw tursoErr;
           }
           logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-          if (options?.sqlOverride || !isLegacyCoreDisabled()) {
-            const sql = options?.sqlOverride ?? (await getSql());
+          if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
+            const sql = options?.sqlOverride ?? (await getCatalogSql());
             const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
             resolvedAliasIds = candidateInfo.candidateIds.filter(
               (cid) => cid !== candidateInfo.canonicalId,
@@ -2552,9 +2552,9 @@ export async function applyDbCatalogOverlayToDetail(
             }
           }
         }
-      } else if (options?.sqlOverride || !isLegacyCoreDisabled()) {
+      } else if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
         try {
-          const sql = options?.sqlOverride ?? (await getSql());
+          const sql = options?.sqlOverride ?? (await getCatalogSql());
           const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
           resolvedAliasIds = candidateInfo.candidateIds.filter(
             (cid) => cid !== candidateInfo.canonicalId,
@@ -2575,10 +2575,10 @@ export async function applyDbCatalogOverlayToDetail(
       resolvedAliasIds = getAliasesForCanonicalFromVisibility(visCtx, match.id);
     } else if (
       options?.sqlOverride ||
-      (getConfiguredCatalogReadSource() !== "turso" && !isLegacyCoreDisabled())
+      (getConfiguredCatalogReadSource() !== "turso" && !!isCatalogDatabaseConfigured())
     ) {
       try {
-        const sql = options?.sqlOverride ?? (await getSql());
+        const sql = options?.sqlOverride ?? (await getCatalogSql());
         resolvedAliasIds = await getAllAliasIdsForCanonical(sql, match.id);
       } catch {
         // fail-open
@@ -2869,10 +2869,10 @@ export async function searchLocalCatalogAnime(
       let usedTursoSchemaFallback = false;
 
       const queryNeonSearch = async (): Promise<SlimAnime[]> => {
-        if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+        if (!options?.sqlOverride && !isCatalogDatabaseConfigured()) {
           return [];
         }
-        const sql = options?.sqlOverride ?? (await getSql());
+        const sql = options?.sqlOverride ?? (await getCatalogSql());
         const escaped = clean.replace(/[\\%_]/g, "\\$&");
         const pattern = `%${escaped}%`;
 
