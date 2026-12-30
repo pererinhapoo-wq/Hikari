@@ -1987,43 +1987,58 @@ export async function runFourDbPublishGeneration(
 
       try {
         await tx.execute("PRAGMA foreign_keys = ON");
-        await tx.execute({
+
+        // A transaction.execute call performs a separate HTTP subrequest in
+        // Cloudflare Workers. Queue the complete cutover as one libSQL batch
+        // so databases with many tables cannot exhaust the Worker subrequest cap.
+        const cutoverStatements: InStatement[] = [{
           sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} SET "state" = 'publishing', "updated_at" = ? WHERE "run_id" = ?`,
           args: [now, request.runId],
-        });
-
+        }];
         if (hasEpisodeSources) {
-          await tx.execute(`DELETE FROM "episode_sources"`);
+          cutoverStatements.push({ sql: `DELETE FROM "episode_sources"` });
         }
-
         for (const table of FK_SAFE_DELETE_ORDER[db]) {
-          await tx.execute(`DELETE FROM ${quoteIdent(table)}`);
+          cutoverStatements.push({ sql: `DELETE FROM ${quoteIdent(table)}` });
         }
 
+        const countResultIndexes = new Map<string, number>();
         for (const table of slot.insertOrder) {
           const stTbl = stagingTableName(genSuffix, table);
           const cols = tableCols.get(table)!;
           const quotedCols = cols.map(quoteIdent).join(", ");
-          await tx.execute(
-            `INSERT INTO ${quoteIdent(table)} (${quotedCols}) SELECT ${quotedCols} FROM ${quoteIdent(stTbl)}`,
-          );
+          cutoverStatements.push({
+            sql: `INSERT INTO ${quoteIdent(table)} (${quotedCols}) SELECT ${quotedCols} FROM ${quoteIdent(stTbl)}`,
+          });
+          countResultIndexes.set(table, cutoverStatements.length);
+          cutoverStatements.push({ sql: `SELECT COUNT(*) AS cnt FROM ${quoteIdent(table)}` });
+        }
+
+        let episodeSourcesCountResultIndex: number | undefined;
+        if (hasEpisodeSources && srcCols.length > 0) {
+          const quotedSrcCols = srcCols.map(quoteIdent).join(", ");
+          cutoverStatements.push({
+            sql: `INSERT INTO "episode_sources" (${quotedSrcCols}) SELECT ${quotedSrcCols} FROM ${quoteIdent(srcBkp)}`,
+          });
+          episodeSourcesCountResultIndex = cutoverStatements.length;
+          cutoverStatements.push({ sql: `SELECT COUNT(*) AS cnt FROM "episode_sources"` });
+        }
+
+        const cutoverResults = await tx.batch(cutoverStatements);
+        for (const table of slot.insertOrder) {
+          const resultIndex = countResultIndexes.get(table)!;
+          const actual = Number(cutoverResults[resultIndex]?.rows[0]?.cnt ?? 0);
           const expected = request.expectedCounts[db][table] ?? 0;
-          const cntRes = await tx.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(table)}`);
-          const actual = Number(cntRes.rows[0]?.cnt ?? 0);
           if (actual !== expected) {
             throw new Error(
               `Contagem pós-publicação divergente em ${db}.${table}: real=${actual}, esperado=${expected}.`,
             );
           }
         }
-
-        if (hasEpisodeSources && srcCols.length > 0) {
-          const quotedSrcCols = srcCols.map(quoteIdent).join(", ");
-          await tx.execute(
-            `INSERT INTO "episode_sources" (${quotedSrcCols}) SELECT ${quotedSrcCols} FROM ${quoteIdent(srcBkp)}`,
+        if (episodeSourcesCountResultIndex !== undefined) {
+          episodeSourcesPreserved = Number(
+            cutoverResults[episodeSourcesCountResultIndex]?.rows[0]?.cnt ?? 0,
           );
-          const srcCnt = await tx.execute(`SELECT COUNT(*) AS cnt FROM "episode_sources"`);
-          episodeSourcesPreserved = Number(srcCnt.rows[0]?.cnt ?? 0);
         }
 
         if (db === "hikari-catalog-principal") {
