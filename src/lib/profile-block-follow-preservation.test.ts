@@ -369,6 +369,39 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     const blockRes = await executeBlockUser(coreSql, userA, userB, socialSql);
     assert.equal(blockRes.success, true);
 
+    // A operação nova grava o bloqueio somente no SOCIAL, não no CORE legado.
+    assert.equal(
+      (await coreSql<{ count: string }>`
+        SELECT count(*)::text AS count
+        FROM "user_block"
+        WHERE "blockerId" = ${userA} AND "blockedId" = ${userB}
+      `)[0]?.count,
+      "0",
+    );
+    assert.equal(
+      (await coreSql<{ count: string }>`
+        SELECT count(*)::text AS count
+        FROM "user_block_generations"
+        WHERE "blockerId" = ${userA} AND "blockedId" = ${userB}
+      `)[0]?.count,
+      "0",
+    );
+    assert.equal(
+      (await coreSql<{ count: string }>`
+        SELECT count(*)::text AS count
+        FROM "core_social_outbox_events"
+        WHERE "blockerId" = ${userA} AND "blockedId" = ${userB}
+      `)[0]?.count,
+      "0",
+    );
+    const activeFence = await socialSql<{ lastProcessedGeneration: string | number; active: boolean }>`
+      SELECT "lastProcessedGeneration", "active"
+      FROM "social_block_fences"
+      WHERE "blockerId" = ${userA} AND "blockedId" = ${userB}
+    `;
+    assert.equal(activeFence[0]?.active, true);
+    assert.equal(Number(activeFence[0]?.lastProcessedGeneration), 1);
+
     // Registros em user_follow permanecem intactos no SOCIAL
     assert.equal(await countRawFollows(userA, userB), 1);
     assert.equal(await countRawFollows(userB, userA), 1);
@@ -556,6 +589,21 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     const blockStatusAfter = await executeGetUserBlockStatus(socialSql, userA, userB);
     assert.equal(blockStatusAfter.isBlocked, false);
     assert.equal((await executeGetMyBlockedUsers(socialSql, userA, profileSql)).length, 0);
+    const inactiveFence = await socialSql<{ lastProcessedGeneration: string | number; active: boolean }>`
+      SELECT "lastProcessedGeneration", "active"
+      FROM "social_block_fences"
+      WHERE "blockerId" = ${userA} AND "blockedId" = ${userB}
+    `;
+    assert.equal(inactiveFence[0]?.active, false);
+    assert.equal(Number(inactiveFence[0]?.lastProcessedGeneration), 1);
+    assert.equal(
+      (await coreSql<{ count: string }>`
+        SELECT count(*)::text AS count
+        FROM "user_block"
+        WHERE "blockerId" = ${userA} AND "blockedId" = ${userB}
+      `)[0]?.count,
+      "0",
+    );
 
     // 5. Após desbloqueio: os dois relacionamentos reaparecem automaticamente em TODAS as 10 superfícies
     const profAAfter = await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql);
