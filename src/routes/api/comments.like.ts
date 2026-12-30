@@ -1,6 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { LegacyCoreDisabledError, type Sql } from "@/lib/db";
 import { resolveCommentsAuxClients } from "@/lib/comments-compat.server";
+import { getSocialSql as getSocialSqlClient } from "@/lib/social-db";
+import { isBlockedEitherDirection } from "@/lib/social-queries";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
   fetchProfileIdentityByUserId,
@@ -49,6 +51,7 @@ export async function handlePostCommentLike(
   request: Request,
   deps?: {
     getSql?: () => Promise<Sql>;
+    getSocialSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
@@ -80,6 +83,14 @@ export async function handlePostCommentLike(
     if (activeBan) {
       return buildBannedCommentResponse(activeBan);
     }
+
+    let socialSqlPromise: Promise<Sql> | null = null;
+    const getSocialSqlForRequest = () => {
+      socialSqlPromise ??= deps?.getSocialSql
+        ? deps.getSocialSql()
+        : getSocialSqlClient();
+      return socialSqlPromise;
+    };
 
     let body: any;
     try {
@@ -161,30 +172,23 @@ export async function handlePostCommentLike(
     const existingType = targetComment?.existingReactionType || (hasExisting ? "like" : null);
     const wasLikedBefore = Boolean(hasExisting && existingType === "like");
 
-    // Bloqueio mútuo (CORE legado): verificado apenas quando legacyCoreSql está disponível (dev/testes)
-    if (legacyCoreSql && commentAuthorId && commentAuthorId !== apiUser.id) {
-      const blockCheck = await legacyCoreSql.query(
-        `
-          select 1 from "user_block"
-          where ("blockerId" = $1 and "blockedId" = $2)
-             or ("blockerId" = $2 and "blockedId" = $1)
-          limit 1
-        `,
-        [apiUser.id, commentAuthorId],
+    // A autorização de interação lê o estado ativo do SOCIAL nas duas direções.
+    if (
+      commentAuthorId &&
+      commentAuthorId !== apiUser.id &&
+      (await isBlockedEitherDirection(
+        await getSocialSqlForRequest(),
+        apiUser.id,
+        commentAuthorId,
+      ))
+    ) {
+      return Response.json(
+        {
+          error:
+            "Não é possível reagir a este comentário devido a um bloqueio ativo entre os usuários.",
+        },
+        { status: 403 },
       );
-      const blockRows: any[] = Array.isArray(blockCheck)
-        ? blockCheck
-        : (blockCheck as any)?.rows ?? [];
-
-      if (blockRows.length > 0) {
-        return Response.json(
-          {
-            error:
-              "Não é possível reagir a este comentário devido a um bloqueio ativo entre os usuários.",
-          },
-          { status: 403 },
-        );
-      }
     }
 
     await assertCommentsWritesAllowed(
