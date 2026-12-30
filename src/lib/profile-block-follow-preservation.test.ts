@@ -366,7 +366,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal(await countRawNewFollowerNotifications(userB, userA), 1);
 
     // 2. A bloqueia B
-    const blockRes = await executeBlockUser(coreSql, userA, userB, socialSql);
+    const blockRes = await executeBlockUser(coreSql, userA, userB, socialSql, undefined, profileSql);
     assert.equal(blockRes.success, true);
 
     // A operação nova grava o bloqueio somente no SOCIAL, não no CORE legado.
@@ -754,7 +754,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal(await countRawFollows(userA, userB), 1);
     assert.equal(await countRawFollows(userB, userA), 0);
 
-    await executeBlockUser(coreSql, userA, userB, socialSql);
+    await executeBlockUser(coreSql, userA, userB, socialSql, undefined, profileSql);
     assert.equal((await executeGetProfile(coreSql, userB, socialSql, undefined, profileSql)).followersCount, 0);
     assert.equal((await executeGetProfile(coreSql, userA, socialSql, undefined, profileSql)).followingCount, 0);
 
@@ -782,7 +782,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     await executeUnfollowUser(coreSql, userA, userB, socialSql);
     assert.equal(await countRawFollows(userA, userB), 0);
 
-    await executeBlockUser(coreSql, userA, userB, socialSql);
+    await executeBlockUser(coreSql, userA, userB, socialSql, undefined, profileSql);
     await executeUnblockUser(coreSql, userA, userB, socialSql);
     assert.equal(await countRawFollows(userA, userB), 0);
     assert.equal(
@@ -793,7 +793,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     // Subcaso C2: A↔B mútuo, A bloqueia B, unfollow/removeFollower remove fisicamente user_follow, depois desbloqueia
     await executeFollowUser(coreSql, userA, userB, socialSql, undefined, profileSql);
     await executeFollowUser(coreSql, userB, userA, socialSql, undefined, profileSql);
-    await executeBlockUser(coreSql, userA, userB, socialSql);
+    await executeBlockUser(coreSql, userA, userB, socialSql, undefined, profileSql);
 
     await executeUnfollowUser(coreSql, userA, userB, socialSql);
     await executeRemoveFollower(coreSql, userA, userB, socialSql);
@@ -819,7 +819,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     await executeFollowUser(coreSql, userB, userA, socialSql, undefined, profileSql);
 
     // B bloqueia A
-    await executeBlockUser(coreSql, userB, userA, socialSql);
+    await executeBlockUser(coreSql, userB, userA, socialSql, undefined, profileSql);
 
     // A tenta "desbloquear" B -> não apaga o bloqueio criado por B
     await executeUnblockUser(coreSql, userA, userB, socialSql);
@@ -841,8 +841,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal((await executeGetProfile(coreSql, userB, socialSql, undefined, profileSql)).followingCount, 1);
 
     // Bloqueio mútuo: A bloqueia B e B bloqueia A -> B desbloquear A não libera até A também desbloquear B
-    await executeBlockUser(coreSql, userA, userB, socialSql);
-    await executeBlockUser(coreSql, userB, userA, socialSql);
+    await executeBlockUser(coreSql, userA, userB, socialSql, undefined, profileSql);
+    await executeBlockUser(coreSql, userB, userA, socialSql, undefined, profileSql);
     await executeUnblockUser(coreSql, userB, userA, socialSql);
 
     assert.equal(
@@ -888,7 +888,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     );
 
     // A bloqueia B -> solicitação pendente é removida fisicamente no SOCIAL
-    await executeBlockUser(coreSql, userA, userB, socialSql);
+    await executeBlockUser(coreSql, userA, userB, socialSql, undefined, profileSql);
     assert.equal(
       (await executeGetReceivedFollowRequestsCount(coreSql, userB, socialSql)).count,
       0,
