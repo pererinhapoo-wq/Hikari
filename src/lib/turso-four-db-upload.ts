@@ -936,9 +936,19 @@ export function compareSchemaObjects(
   const expectedMap = new Map<string, { obj: SchemaObjectEntry; normalizedSql: string }>();
   for (const obj of expectedObjects) {
     if (isIgnoredObject(obj)) continue;
+    const normalizedExpectedSql = normalizeSqliteObjectSql(obj.sql);
+    // ALTER TABLE appends this one compatible column to the end of the
+    // existing Turso table; column order is irrelevant because uploads name columns.
+    const compatibleCatalogAnimeSql =
+      db === "hikari-catalog-principal" && obj.type === "table" && obj.name === "catalog_anime"
+        ? normalizedExpectedSql.replace(
+            /,?show_in_recent integer not null default 1 check\\(show_in_recent in\\(0,1\\)\\)/,
+            "",
+          )
+        : normalizedExpectedSql;
     expectedMap.set(`${obj.type}:${obj.name}`, {
       obj,
-      normalizedSql: normalizeSqliteObjectSql(obj.sql),
+      normalizedSql: compatibleCatalogAnimeSql,
     });
   }
 
@@ -966,15 +976,24 @@ export function compareSchemaObjects(
         (obj.type === "index" && obj.name === "catalog_anime_year_upper_season_active_idx"));
     if (allowedCatalogRemoteExtra) continue;
     const normalizedActualSql = normalizeSqliteObjectSql(obj.sql);
-    // Keep the three known stricter destination CHECK constraints while comparing
-    // the rest of this table's contract with the offline SQLite.
+    // The additive show_in_recent column is appended by ALTER TABLE on Turso.
+    // Ignore only its position, not its type, default, or CHECK definition.
+    const compatibleCatalogAnimeSql =
+      db === "hikari-catalog-principal" && obj.type === "table" && obj.name === "catalog_anime"
+        ? normalizedActualSql.replace(
+            /,?show_in_recent integer not null default 1 check\\(show_in_recent in\\(0,1\\)\\)/,
+            "",
+          )
+        : normalizedActualSql;
+    // Keep only the three known stricter destination CHECK constraints while
+    // comparing the remaining alias-table contract with the offline SQLite.
     const compatibleAliasSql =
       db === "hikari-catalog-principal" && obj.type === "table" && obj.name === "catalog_anime_id_alias"
-        ? normalizedActualSql
+        ? compatibleCatalogAnimeSql
             .replace(" check(trim(old_id)<>'')", "")
-            .replace(" check(current_id is null or (trim(current_id)<>'' and current_id<>old_id))", "")
+            .replace(" check(current_id is null or(trim(current_id)<>'' and current_id<>old_id))", "")
             .replace(" check(is_dubbed in(0,1))", "")
-        : normalizedActualSql;
+        : compatibleCatalogAnimeSql;
     actualMap.set(key, {
       obj,
       normalizedSql: compatibleAliasSql,
