@@ -4,7 +4,6 @@ import {
   CALENDAR_GEN_KEY,
   InternalRedisUnavailableError,
   acquireHomeCacheLock,
-  getRedisClient,
   getRedisClientByRole,
   getRedisConventionalEnvelopeWithFence,
   getRedisInternalClient,
@@ -103,12 +102,12 @@ describe("Etapa 1 — Separação de Clientes Upstash Redis (PUBLIC e INTERNAL)"
       async () => {
         const pubClient = getRedisPublicClient();
         const intClient = getRedisInternalClient();
-        const legacyClient = getRedisClient();
+        const publicAlias = getRedisPublicClient();
 
         assert.ok(pubClient, "PUBLIC client deve ser inicializado");
         assert.ok(intClient, "INTERNAL client deve ser inicializado");
         assert.notEqual(pubClient, intClient);
-        assert.equal(legacyClient, pubClient);
+        assert.equal(publicAlias, pubClient);
         assert.equal(getRedisClientByRole("public"), pubClient);
         assert.equal(getRedisClientByRole("internal"), intClient);
         assert.equal(requireRedisInternalClient(), intClient);
