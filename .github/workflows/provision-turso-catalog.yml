@@ -1,10 +1,10 @@
-name: Provision Turso Catalog
+name: Provision Turso Catalog Principal 2
 
 on:
   workflow_dispatch:
     inputs:
       apply_schema:
-        description: "Aplicar migrations somente depois de revisar a inspeção de uma execução anterior"
+        description: "Aplicar migrations depois de revisar a inspeção"
         required: true
         type: boolean
         default: false
@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  provision-catalog:
+  provision-catalog-principal-2:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -23,21 +23,21 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          cache: 'npm'
+          node-version: "22"
+          cache: "npm"
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Inspect Turso schema (read-only)
+      - name: Inspect new catalog schema (read-only)
         env:
-          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
-          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL }}
+          TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN }}
         run: npx tsx scripts/provision-turso-catalog.ts
 
-      - name: Apply existing versioned schema migrations
+      - name: Apply existing versioned schema migrations to catalog principal 2
         if: ${{ inputs.apply_schema }}
         env:
-          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
-          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_DATABASE_URL }}
+          TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_2_AUTH_TOKEN }}
         run: npx tsx scripts/provision-turso-catalog.ts --apply-schema --confirm
