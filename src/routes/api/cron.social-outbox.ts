@@ -8,12 +8,19 @@ import {
   getSocialOutboxMetrics,
   sanitizeSocialErrorMessage,
 } from "@/lib/social-outbox";
-import { tryWithCoreAdvisoryLock } from "@/lib/core-block-outbox";
+import {
+  recoverStaleCoreBlockOutboxLocks,
+  processCoreBlockOutboxBatch,
+  getCoreBlockOutboxMetrics,
+  reconcileCoreBlockOutbox,
+  tryWithCoreAdvisoryLock,
+} from "@/lib/core-block-outbox";
 
 export interface SocialOutboxCronDeps {
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
   verifyCronSecret?: (request: Request) => boolean;
+  reconcileCoreBlockOutboxFn?: typeof reconcileCoreBlockOutbox;
 }
 
 function parseBoundedIntParam(
@@ -53,6 +60,8 @@ export async function handleSocialOutboxCron(
   }
 
   let outboxBatchLimit = 50;
+  let blockScanLimit = 50;
+  let blockScanOffset = 0;
 
   try {
     const url = new URL(request.url);
@@ -61,6 +70,18 @@ export async function handleSocialOutboxCron(
       50,
       1,
       100,
+    );
+    blockScanLimit = parseBoundedIntParam(
+      url.searchParams.get("blockScanLimit"),
+      50,
+      1,
+      200,
+    );
+    blockScanOffset = parseBoundedIntParam(
+      url.searchParams.get("blockScanOffset"),
+      0,
+      0,
+      100_000,
     );
   } catch {
     // Fallback to safe defaults if URL parsing fails
@@ -76,10 +97,43 @@ export async function handleSocialOutboxCron(
       "cron_social_outbox",
       hasCustomCoreOverride,
       async () => {
-        // A autoridade de bloqueios migrou para SOCIAL. O worker antigo
-        // CORE -> SOCIAL fica aposentado; o backfill de user_block ativos
-        // para social_block_fences deve ocorrer antes do deploy deste cutover.
-        const recoveredLocks = await recoverStaleOutboxLocks(5, socialSql);
+        // 1. Recover abandoned locks (older than 5 minutes)
+        const [recoveredLocks, recoveredCoreBlockLocks] = await Promise.all([
+          recoverStaleOutboxLocks(5, socialSql),
+          recoverStaleCoreBlockOutboxLocks(5, coreSql),
+        ]);
+
+        // 2. Drain bounded CORE -> SOCIAL block outbox batch first
+        const coreBlockBatch = await processCoreBlockOutboxBatch({
+          limit: outboxBatchLimit,
+          coreSqlOverride: coreSql,
+          socialSqlOverride: socialSql,
+        });
+
+        // 3. Bounded periodic reconciliation (CORE user_block <-> SOCIAL follow_request / raced follow)
+        let reconciliation: Awaited<
+          ReturnType<typeof reconcileCoreBlockOutbox>
+        > | null = null;
+        let reconciliationError: string | null = null;
+        try {
+          const reconcileFn =
+            deps?.reconcileCoreBlockOutboxFn ?? reconcileCoreBlockOutbox;
+          reconciliation = await reconcileFn({
+            coreSqlOverride: coreSql,
+            socialSqlOverride: socialSql,
+            autoRepair: true,
+            staleLockMinutes: 5,
+            blockScanLimit,
+            blockScanOffset,
+            outboxBatchLimit,
+          });
+        } catch (recErr) {
+          reconciliationError = sanitizeSocialErrorMessage(recErr);
+          console.error(
+            "[cron/social-outbox] Falha isolada na reconciliação CORE -> SOCIAL:",
+            reconciliationError,
+          );
+        }
 
         // 4. Drain bounded SOCIAL -> CORE notification outbox batch (including any unfollow cleanup queued above)
         const batchResult = await processSocialOutboxBatch({
@@ -89,17 +143,27 @@ export async function handleSocialOutboxCron(
         });
 
         // 5. Collect sanitized queue metrics
-        const metrics = await getSocialOutboxMetrics(socialSql);
+        const [metrics, coreBlockMetrics] = await Promise.all([
+          getSocialOutboxMetrics(socialSql),
+          getCoreBlockOutboxMetrics(coreSql),
+        ]);
 
         return {
           success: true,
           skippedConcurrentRun: false,
           limits: {
             outboxBatchLimit,
+            blockScanLimit,
+            blockScanOffset,
           },
           recoveredLocks,
+          recoveredCoreBlockLocks,
           batch: batchResult,
+          coreBlockBatch,
+          reconciliation,
+          ...(reconciliationError ? { reconciliationError } : {}),
           metrics,
+          coreBlockMetrics,
         };
       },
     );
@@ -111,6 +175,8 @@ export async function handleSocialOutboxCron(
           skippedConcurrentRun: true,
           limits: {
             outboxBatchLimit,
+            blockScanLimit,
+            blockScanOffset,
           },
         },
         {
