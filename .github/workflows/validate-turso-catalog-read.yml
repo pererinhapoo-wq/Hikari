@@ -7,6 +7,8 @@ on:
     paths:
       - "src/lib/catalog-episodes.server.ts"
       - "src/lib/turso-catalog-read.test.ts"
+      - "src/lib/turso-catalog-read.server.ts"
+      - "src/lib/turso-catalog-read.server.ts"
       - "src/lib/turso-catalog-config.ts"
       - "src/lib/turso-catalog-search-fts5.test.ts"
       - ".github/workflows/validate-turso-catalog-read.yml"
@@ -49,6 +51,9 @@ jobs:
           npx tsx --test
           --test-name-pattern="Feature flag HIKARI_TURSO_SEARCH_MODE|Full parity between legacy LIKE and fts5_hybrid"
           src/lib/turso-catalog-search-fts5.test.ts
+
+      - name: Run public-read integration tests
+        run: npx tsx --test src/lib/turso-public-read-integration.test.ts
 
       - name: Build application
         run: npm run build
