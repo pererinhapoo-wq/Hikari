@@ -1806,17 +1806,18 @@ async function restoreSingleDbFromBackup(
 async function checkStagedVerificationReceipts(
   request: PublishGenerationRequest,
   deps: TursoServerDependencies,
+  targetDbs: readonly FourDbLogicalName[] = FOUR_DB_TARGET_NAMES,
+  allowRolledBack = false,
 ): Promise<{ ok: boolean; blockers: string[] }> {
-  const targetValidation = validateAllFourDbTargets(deps);
-  const blockers = [...targetValidation.blockers];
-  const factory = deps.clientFactory ?? defaultWebClientFactory;
+  const blockers: string[] = [];
 
-  if (!targetValidation.ok) return { ok: false, blockers };
-
-  for (const slot of FOUR_DB_SLOTS) {
+  for (const db of targetDbs) {
+    const slot = FOUR_DB_SLOT_BY_NAME[db];
     let client: Client | null = null;
     try {
-      client = factory(slot.db, targetValidation.validatedTargets[slot.db]!);
+      // Validate/open only the selected database. In remaining-three mode this
+      // deliberately never resolves or connects to hikari-catalog-principal.
+      client = validateAndOpenSingleClient(slot.db, deps);
       const result = await client.execute({
         sql: "SELECT \"state\", \"source_fingerprint\", \"staged_counts_json\" FROM " +
           quoteIdent(IMPORT_RUNS_CONTROL_TABLE) + " WHERE \"run_id\" = ?",
@@ -1827,8 +1828,9 @@ async function checkStagedVerificationReceipts(
         blockers.push(slot.db + ": recibo de validação da geração não encontrado.");
         continue;
       }
-      if (String(row.state ?? "") !== "staged_verified") {
-        blockers.push(slot.db + ": staging não está marcado como staged_verified.");
+      const receiptState = String(row.state ?? "");
+      if (receiptState !== "staged_verified" && !(allowRolledBack && receiptState === "rolled_back")) {
+        blockers.push(slot.db + ": staging não está marcado como staged_verified nem possui recibo de rollback recuperável.");
         continue;
       }
       if (String(row.source_fingerprint ?? "").toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
@@ -1876,21 +1878,30 @@ export async function runFourDbPublishGeneration(
   deps: TursoServerDependencies = {},
 ): Promise<PublishGenerationResponse> {
   const genSuffix = await deriveGenerationSuffix(request.runId);
-  // The browser workflow already performs the full read-only cross-DB
-  // verification. Reuse its durable staged_verified receipts when unchanged;
-  // only rerun the expensive verifier if any DB is still staging or a receipt
-  // no longer matches this fingerprint/count manifest.
-  const verifiedReceipt = await checkStagedVerificationReceipts(request, deps);
-  const stagingCheck = verifiedReceipt.ok
-    ? { ok: true, blockers: [] as string[] }
-    : await runFourDbVerifyStaging(
-        {
-          runId: request.runId,
-          sourceFingerprintSha256: request.sourceFingerprintSha256,
-          expectedCounts: request.expectedCounts,
-        },
-        deps,
-      );
+  const publishDbs: readonly FourDbLogicalName[] = request.publishOnlyRemaining
+    ? ["hikari-entities", "hikari-episodes", "hikari-public-read"]
+    : PUBLISH_ORDER;
+  // Reuse the durable per-database verification receipts. The scoped mode
+  // must not fall back to the four-database verifier because that would read
+  // hikari-catalog-principal after its read quota has been exhausted.
+  const verifiedReceipt = await checkStagedVerificationReceipts(
+    request,
+    deps,
+    publishDbs,
+    request.publishOnlyRemaining === true,
+  );
+  const stagingCheck = request.publishOnlyRemaining
+    ? verifiedReceipt
+    : verifiedReceipt.ok
+      ? { ok: true, blockers: [] as string[] }
+      : await runFourDbVerifyStaging(
+          {
+            runId: request.runId,
+            sourceFingerprintSha256: request.sourceFingerprintSha256,
+            expectedCounts: request.expectedCounts,
+          },
+          deps,
+        );
 
   if (!stagingCheck.ok) {
     return {
@@ -1910,7 +1921,7 @@ export async function runFourDbPublishGeneration(
   const blockers: string[] = [];
 
   // Phase A: snapshot ALL four live DBs into _hkb_<gen>_* BEFORE modifying any live row
-  for (const db of PUBLISH_ORDER) {
+  for (const db of publishDbs) {
     let client: Client | null = null;
     try {
       client = validateAndOpenSingleClient(db, deps);
@@ -2087,7 +2098,7 @@ export async function runFourDbPublishGeneration(
       // Automatic reverse rollback of previously published DBs in this runId
       const rolledBackDbs: FourDbLogicalName[] = [];
       let allRollbackOk = true;
-      for (const rbDb of ROLLBACK_ORDER) {
+      for (const rbDb of [...publishDbs].reverse()) {
         if (!publishedDbs.includes(rbDb)) continue;
         const rbRes = await restoreSingleDbFromBackup(rbDb, genSuffix, request.runId, deps);
         if (rbRes.ok) {
