@@ -796,12 +796,12 @@ function AdminTursoImportPage() {
     if (!snapshots) return;
     setSchemaCheckLoading(true);
     setVerifyResult(null);
-    appendLog("Comparando os 4 schemas locais com os 4 bancos Turso (somente leitura)...");
+    appendLog("Comparando os 4 schemas locais com os destinos Turso (catálogo principal 2; demais bancos sem alteração), somente leitura...");
     try {
       const result = await requestTursoSchemaCheck(snapshots, getBearerToken);
       setSchemaCheck(result);
       if (result.ok) {
-        appendLog("Todos os 4 schemas são compatíveis. Pronto para envio em staging.");
+        appendLog("Os 4 schemas são compatíveis. Catálogo: hikari-catalog-principal-2. Pronto para envio em staging.");
       } else {
         appendLog(`Incompatibilidade de schema detectada: ${result.blockers.join(" | ")}`);
       }
