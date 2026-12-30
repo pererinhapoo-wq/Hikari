@@ -494,23 +494,27 @@ export function isTursoCatalogReadEnabled(
 }
 
 /**
- * Resolve o modo de busca textual no Turso (`legacy` por padrão; `fts5_hybrid` apenas quando explícito).
+ * Resolve o modo de busca textual no Turso.
+ *
+ * FTS5 trigram é o padrão para evitar buscas contains com LIKE '%termo%',
+ * que podem varrer o catálogo inteiro. O modo legado permanece disponível
+ * apenas por opt-in explícito; a prontidão do schema valida FTS5 antes do uso.
  */
 export function getConfiguredTursoSearchMode(
   envOverride?: CatalogFeatureFlagEnv,
 ): TursoSearchMode {
   if (typeof window !== "undefined" && !envOverride) {
-    return "legacy";
+    return "fts5_hybrid";
   }
   const env = resolveEnv(envOverride);
   const raw =
     typeof env.HIKARI_TURSO_SEARCH_MODE === "string"
       ? env.HIKARI_TURSO_SEARCH_MODE.trim().toLowerCase()
       : "";
-  if (raw === "fts5_hybrid") {
-    return "fts5_hybrid";
+  if (raw === "legacy") {
+    return "legacy";
   }
-  return "legacy";
+  return "fts5_hybrid";
 }
 
 export function getRequiredTursoSchemaVersion(
