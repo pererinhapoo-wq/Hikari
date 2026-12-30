@@ -407,9 +407,6 @@ export function resetRedisClientInstancesForTests(): void {
   lastLoggedInternalConfigIssue = null;
 }
 
-export function getRedisClient(): Redis | null {
-  return getRedisPublicClient();
-}
 
 export type RedisCatalogReadSource = "neon" | "turso";
 export type RedisCatalogSearchMode = "legacy" | "fts5_hybrid";
