@@ -752,24 +752,10 @@ function AdminTursoImportPage() {
     [isUploading, artifactZipBusy, sendWorkerRequest, appendLog],
   );
 
-  useEffect(() => {
-    if (!isAuthenticated || !isAdmin || sourceRestoreStartedRef.current) return;
-    sourceRestoreStartedRef.current = true;
-
-    void loadArtifactZipForResume()
-      .then((saved) => {
-        if (!saved || manualSourceSelectedRef.current) return;
-        appendLog(`ZIP salvo encontrado (${formatBytes(saved.fileSizeBytes)}). Restaurando os SQLite para permitir retomar a geração existente...`);
-        const restoredFile = new File([saved.blob], saved.fileName, {
-          type: "application/zip",
-        });
-        void handleArtifactZipSelected(restoredFile);
-      })
-      .catch((err) => {
-        const message = err instanceof Error ? err.message : "Falha ao recuperar o ZIP salvo.";
-        appendLog(`Não foi possível restaurar automaticamente o ZIP: ${message}`);
-      });
-  }, [isAuthenticated, isAdmin, handleArtifactZipSelected, appendLog]);
+  // O ZIP de quatro bancos não é restaurado automaticamente ao abrir esta tela.
+  // Assim, o fluxo exclusivo do Catálogo 2 não inicia leitura/validação local
+  // dos arquivos de entidades, episódios ou leitura pública. Para retomar o
+  // fluxo de quatro bancos, o administrador seleciona explicitamente o ZIP.
 
   const handleSchemaCheck = useCallback(async () => {
     const snapshots = buildSnapshotsRecord();
