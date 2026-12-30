@@ -163,8 +163,9 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   // Mantido em "core" apenas como referência legada deste registry até migração formal de DatabaseSpec.
   auth: "core",
   profile: "profile",
-  // Pendentes (sem banco separado compatível): notification, user_block e core_social_outbox_events possuem FKs para user(id).
-  blocks: "core",
+  // Bloqueios e relações sociais usam exclusivamente SOCIAL.
+  blocks: "social",
+  // Notificações ainda dependem temporariamente da identidade CORE e da tabela legada.
   notifications: "core",
   // Leituras públicas de catálogo operam via Turso; escrita/admin via HIKARI ADMIN (hikari-admin-db.server.ts).
   catalog: "catalog",
