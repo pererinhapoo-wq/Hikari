@@ -616,13 +616,18 @@ describe("Etapa 2 — Redução de invalidações em cascata sobre Neon CORE (co
       await seedWarmTursoAndCaches(mockRedis, coreCounters);
 
     coreCounters.resetCounts();
+    const playbackDbOverrides = {
+      profileSqlOverride: coreSql,
+      catalogSqlOverride: coreSql,
+      episodesSqlOverride: coreSql,
+    };
 
     const session = await executeStartEpisodeSession(userId, {
       animeId,
       episodeId,
       episodeNumber: 1,
       duration: 1200,
-    });
+    }, playbackDbOverrides);
 
     const hbMid = await executeHeartbeatEpisodeProgress(userId, {
       animeId,
@@ -635,7 +640,7 @@ describe("Etapa 2 — Redução de invalidações em cascata sobre Neon CORE (co
       isBuffering: false,
       isSeeking: false,
       ended: false,
-    });
+    }, playbackDbOverrides);
     assert.equal(hbMid.success, true);
     assert.equal(hbMid.accumulatedTime >= 0, true);
 
@@ -650,7 +655,7 @@ describe("Etapa 2 — Redução de invalidações em cascata sobre Neon CORE (co
       isBuffering: false,
       isSeeking: false,
       ended: false,
-    });
+    }, playbackDbOverrides);
     assert.equal(hbMid2.success, true);
     assert.equal(hbMid2.accumulatedTime >= 0, true);
 
@@ -665,7 +670,7 @@ describe("Etapa 2 — Redução de invalidações em cascata sobre Neon CORE (co
       isBuffering: false,
       isSeeking: false,
       ended: false,
-    });
+    }, playbackDbOverrides);
     assert.equal(hbDone.success, true);
     assert.equal(hbDone.currentTime, 1150);
 
