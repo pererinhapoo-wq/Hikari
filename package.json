@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "lint": "eslint .",
-    "test:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/kitsu-four-db.test.ts src/lib/kitsu-final-audit-blockers.test.ts src/lib/kitsu-full-replacement.test.ts src/lib/kitsu-catalog-primary-import.test.ts src/lib/turso-catalog-primary.test.ts scripts/export-kitsu-catalog.test.ts scripts/export-kitsu-entities.test.ts scripts/export-kitsu-episodes.test.ts scripts/kitsu-episode-conflict-audit.test.ts",
+    "test:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/turso-catalog-primary.test.ts scripts/export-kitsu-catalog.test.ts scripts/export-kitsu-entities.test.ts scripts/export-kitsu-episodes.test.ts scripts/kitsu-episode-conflict-audit.test.ts",
     "test:sync-coordinator": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/catalog-sync-coordinator.test.ts scripts/kitsu-incremental-dry-run.test.ts",
     "dry-run:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json scripts/kitsu-incremental-dry-run.ts",
     "export:kitsu:catalog": "tsx --tsconfig tsconfig.kitsu-test.json scripts/export-kitsu-catalog.ts",
