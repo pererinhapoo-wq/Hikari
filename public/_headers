@@ -1,0 +1,17 @@
+# Cloudflare Workers Static Assets cache policy.
+# Public assets with stable filenames get a short browser cache.
+# Vite-generated JS/CSS bundles use content hashes and can be cached immutably.
+
+/assets/*
+  Cache-Control: public, max-age=86400
+
+/assets/*.js
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/*.css
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
+/__grok/*
+  Cache-Control: public, max-age=86400
