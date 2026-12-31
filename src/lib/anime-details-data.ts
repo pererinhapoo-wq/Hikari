@@ -1,9 +1,5 @@
 import bannerImg from "@/assets/images/hikari_featured_banner_1798701691048.jpg";
 import posterImg from "@/assets/images/hikari_featured_poster_1798701692101.jpg";
-import lyraImg from "@/assets/images/char_portrait_lyra_1798701691662.jpg";
-import kaitoImg from "@/assets/images/char_portrait_kaito_1798701692673.jpg";
-import soraImg from "@/assets/images/char_portrait_sora_1798701693076.jpg";
-import harutoImg from "@/assets/images/char_portrait_haruto_1798701693065.jpg";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import type { Anime, AnimeCharacter, AnimeStaff } from "@/lib/types";
 
@@ -12,7 +8,6 @@ const DEFAULT_CHARACTERS: AnimeCharacter[] = [
     id: 176754,
     role: "MAIN",
     name: { full: "Frieren", native: "フリーレン" },
-    image: lyraImg,
     voiceActors: [
       {
         id: 112641,
@@ -30,7 +25,6 @@ const DEFAULT_CHARACTERS: AnimeCharacter[] = [
     id: 184313,
     role: "MAIN",
     name: { full: "Fern", native: "フェルン" },
-    image: soraImg,
     voiceActors: [
       {
         id: 118829,
@@ -48,7 +42,6 @@ const DEFAULT_CHARACTERS: AnimeCharacter[] = [
     id: 184314,
     role: "MAIN",
     name: { full: "Stark", native: "シュタルク" },
-    image: kaitoImg,
     voiceActors: [
       {
         id: 120714,
@@ -66,7 +59,6 @@ const DEFAULT_CHARACTERS: AnimeCharacter[] = [
     id: 184315,
     role: "SUPPORTING",
     name: { full: "Himmel", native: "ヒンメル" },
-    image: harutoImg,
     voiceActors: [
       {
         id: 95270,
