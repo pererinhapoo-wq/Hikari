@@ -6150,11 +6150,11 @@ const ElencoSection = memo(function ElencoSection({
   };
 
   return (
-    <section className="mt-12 space-y-4">
+    <section className="mt-8 space-y-3">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
           <span className="h-6 w-1 rounded-full bg-purple-500" />
-          <h2 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+          <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-white">
             Personagens
           </h2>
         </div>
@@ -6183,7 +6183,7 @@ const ElencoSection = memo(function ElencoSection({
 
       <div
         ref={railRef}
-        className="rail -mx-4 flex gap-2.5 sm:gap-3 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-2"
+        className="rail -mx-4 flex gap-2 sm:gap-2.5 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-2"
       >
         {validCharacters.slice(0, renderedLimit).map((char, index) => (
           <ElencoCard
@@ -6232,9 +6232,9 @@ const ElencoCard = memo(function ElencoCard({
   }, [canFavoriteEntities, toggleEntityFavorite, charTargetId, charName, char.name?.native, char.image, roleLabel]);
 
   return (
-    <div className="group relative flex w-[110px] sm:w-[126px] md:w-[136px] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)]">
+    <div className="group/photo relative flex w-[248px] sm:w-[270px] shrink-0 flex-row items-center gap-3 overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] p-2 shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)]">
       {/* Imagem retangular do personagem (elemento visual principal, nunca circular) */}
-      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
+      <div className="group/photo relative size-[68px] sm:size-[76px] shrink-0 overflow-hidden rounded-lg bg-[#0d0c16]">
         <HikariImage
           src={stripCatalogImageVersion(char.image)}
           width={160}
@@ -6253,6 +6253,7 @@ const ElencoCard = memo(function ElencoCard({
         {/* Botão de Favorito com animação padronizada */}
         {canFavoriteEntities && (
           <CardFavoriteButton
+            className="opacity-0 group-hover/photo:opacity-100 group-active/photo:opacity-100 focus-visible:opacity-100"
             isFavorite={isFav}
             onToggle={handleToggleFav}
             ariaLabel={
@@ -6277,7 +6278,7 @@ const ElencoCard = memo(function ElencoCard({
       </div>
 
       {/* Textos abaixo da imagem protegidos com min-w-0 e flexbox */}
-      <div className="flex flex-1 flex-col justify-between p-2 sm:p-2.5 min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col justify-center gap-1 p-0.5">
         {/* Nome do personagem */}
         <p
           title={charName}
@@ -6504,7 +6505,7 @@ const DubladoresSection = memo(function DubladoresSection({
 
   if (expandedEntity) {
     return (
-      <section className="mt-12 space-y-4">
+      <section className="mt-8 space-y-3">
         <Suspense fallback={null}>
           <EntityWorksExpansion
             entity={expandedEntity}
@@ -6517,11 +6518,11 @@ const DubladoresSection = memo(function DubladoresSection({
   }
 
   return (
-    <section className="mt-12 space-y-4">
+    <section className="mt-8 space-y-3">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2.5">
               <span className="h-6 w-1 rounded-full bg-purple-500" />
-              <h2 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+              <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-white">
                 Dubladores
               </h2>
             </div>
@@ -6589,7 +6590,7 @@ const DubladoresSection = memo(function DubladoresSection({
 
           <div
             ref={railRef}
-            className="rail -mx-4 flex gap-2.5 sm:gap-3 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-2"
+            className="rail -mx-4 flex gap-2 sm:gap-2.5 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-2"
           >
             {displayVoiceActors.slice(0, renderedLimit).map((item, index) => (
               <DubladorCard
@@ -6652,13 +6653,13 @@ const DubladorCard = memo(function DubladorCard({
         }
       }}
       className={cn(
-        "group relative flex w-[110px] sm:w-[126px] md:w-[136px] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
+        "group/photo relative flex w-[248px] sm:w-[270px] shrink-0 flex-row items-center gap-3 overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] p-2 shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
         isSelected &&
           "border-purple-500/80 ring-2 ring-purple-500/90 shadow-[0_0_20px_rgba(168,85,247,0.35)] bg-[#141026]",
       )}
     >
       {/* Imagem retangular do dublador (foto real da pessoa) */}
-      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
+      <div className="group/photo relative size-[68px] sm:size-[76px] shrink-0 overflow-hidden rounded-lg bg-[#0d0c16]">
         <HikariImage
           src={stripCatalogImageVersion(item.vaImage)}
           width={160}
@@ -6678,6 +6679,7 @@ const DubladorCard = memo(function DubladorCard({
         {canFavoriteEntities && (
           <div onClick={(e) => e.stopPropagation()}>
             <CardFavoriteButton
+              className="opacity-0 group-hover/photo:opacity-100 group-active/photo:opacity-100 focus-visible:opacity-100"
               isFavorite={isFav}
               onToggle={handleToggleFav}
               ariaLabel={
@@ -6705,7 +6707,7 @@ const DubladorCard = memo(function DubladorCard({
       </div>
 
       {/* Textos abaixo da imagem: nome do dublador e associação com o personagem */}
-      <div className="flex flex-1 flex-col justify-between p-2 sm:p-2.5 min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col justify-center gap-1 p-0.5">
         <p
           title={item.vaName}
           className="line-clamp-2 font-display text-[11px] sm:text-xs font-bold text-zinc-100 transition-colors [@media(hover:hover)]:group-hover:text-purple-300 min-w-0 break-words leading-snug"
@@ -6899,7 +6901,7 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
 
   if (expandedEntity) {
     return (
-      <section className="mt-12 space-y-4">
+      <section className="mt-8 space-y-3">
         <Suspense fallback={null}>
           <EntityWorksExpansion
             entity={expandedEntity}
@@ -6912,11 +6914,11 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
   }
 
   return (
-    <section className="mt-12 space-y-4">
+    <section className="mt-8 space-y-3">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
           <span className="h-6 w-1 rounded-full bg-purple-500" />
-          <h2 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+          <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-white">
             Direção e equipe técnica
           </h2>
         </div>
@@ -6945,7 +6947,7 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
 
       <div
         ref={railRef}
-        className="rail -mx-4 flex gap-2.5 sm:gap-3 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-2"
+        className="rail -mx-4 flex gap-2 sm:gap-2.5 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-2"
       >
         {allItems.slice(0, renderedLimit).map((item, index) => (
           <StaffCard
@@ -7065,13 +7067,13 @@ const StaffCard = memo(function StaffCard({
         }
       }}
       className={cn(
-        "group relative flex w-[110px] sm:w-[126px] md:w-[136px] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
+        "group/photo relative flex w-[248px] sm:w-[270px] shrink-0 flex-row items-center gap-3 overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] p-2 shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
         isSelected &&
           "border-purple-500/80 ring-2 ring-purple-500/90 shadow-[0_0_20px_rgba(168,85,247,0.35)] bg-[#141026]",
       )}
     >
       {/* Imagem retangular (perfil oficial quadrado para estúdio quando disponível, retrato para profissional) */}
-      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
+      <div className="group/photo relative size-[68px] sm:size-[76px] shrink-0 overflow-hidden rounded-lg bg-[#0d0c16]">
         {isStudio ? (
           <div
             className={cn(
@@ -7119,6 +7121,7 @@ const StaffCard = memo(function StaffCard({
         {canFavoriteEntities && (
           <div onClick={(e) => e.stopPropagation()}>
             <CardFavoriteButton
+              className="opacity-0 group-hover/photo:opacity-100 group-active/photo:opacity-100 focus-visible:opacity-100"
               isFavorite={isFav}
               onToggle={handleToggleFav}
               ariaLabel={itemAriaLabel}
@@ -7128,7 +7131,7 @@ const StaffCard = memo(function StaffCard({
       </div>
 
       {/* Textos abaixo da imagem protegidos com min-w-0 e flexbox */}
-      <div className="flex flex-1 flex-col justify-between p-2 sm:p-2.5 min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col justify-center gap-1 p-0.5">
         <div className="min-w-0">
           <p
             title={roleText}
