@@ -6130,7 +6130,7 @@ const ElencoSection = memo(function ElencoSection({
   } = useProgressiveRail({
     railRef,
     totalCount: validCharacters.length,
-    itemStridePx: 128,
+    itemStridePx: 166,
     initialRenderCount: 10,
     isMobile,
     resetKey: animeId,
@@ -6152,9 +6152,8 @@ const ElencoSection = memo(function ElencoSection({
   return (
     <section className="mt-12 space-y-4">
       <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <span className="h-6 w-1 rounded-full bg-purple-500" />
-          <h2 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+        <div className="min-w-0">
+          <h2 className="w-fit font-display text-[25px] font-bold tracking-tight text-white sm:text-3xl after:mt-2 after:block after:h-[3px] after:w-12 after:rounded-full after:bg-gradient-to-r after:from-purple-500 after:to-fuchsia-400 after:content-['']">
             Personagens
           </h2>
         </div>
@@ -6232,9 +6231,9 @@ const ElencoCard = memo(function ElencoCard({
   }, [canFavoriteEntities, toggleEntityFavorite, charTargetId, charName, char.name?.native, char.image, roleLabel]);
 
   return (
-    <div className="group relative flex w-[110px] sm:w-[126px] md:w-[136px] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)]">
+    <div className="group relative flex w-[148px] sm:w-[158px] md:w-[170px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%-13px)_0,100%_13px,100%_calc(100%-13px),calc(100%-13px)_100%,13px_100%,0_calc(100%-13px))] [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)]">
       {/* Imagem retangular do personagem (elemento visual principal, nunca circular) */}
-      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
+      <div className="relative aspect-[4/5] w-full overflow-hidden bg-[#0b0912]">
         <HikariImage
           src={stripCatalogImageVersion(char.image)}
           width={160}
@@ -6277,11 +6276,11 @@ const ElencoCard = memo(function ElencoCard({
       </div>
 
       {/* Textos abaixo da imagem protegidos com min-w-0 e flexbox */}
-      <div className="flex flex-1 flex-col justify-between p-2 sm:p-2.5 min-w-0">
+      <div className="flex min-h-[64px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
         {/* Nome do personagem */}
         <p
           title={charName}
-          className="line-clamp-2 font-display text-[11px] sm:text-xs font-bold text-zinc-100 transition-colors [@media(hover:hover)]:group-hover:text-purple-300 min-w-0 break-words leading-snug"
+          className="line-clamp-2 min-w-0 break-words font-display text-[13px] font-bold leading-snug text-white transition-colors [@media(hover:hover)]:group-hover:text-purple-200 sm:text-sm"
         >
           {charName}
         </p>
@@ -6519,9 +6518,8 @@ const DubladoresSection = memo(function DubladoresSection({
   return (
     <section className="mt-12 space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-center gap-2.5">
-              <span className="h-6 w-1 rounded-full bg-purple-500" />
-              <h2 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+            <div className="min-w-0">
+              <h2 className="w-fit font-display text-[25px] font-bold tracking-tight text-white sm:text-3xl after:mt-2 after:block after:h-[3px] after:w-12 after:rounded-full after:bg-gradient-to-r after:from-purple-500 after:to-fuchsia-400 after:content-['']">
                 Dubladores
               </h2>
             </div>
@@ -6914,9 +6912,8 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
   return (
     <section className="mt-12 space-y-4">
       <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <span className="h-6 w-1 rounded-full bg-purple-500" />
-          <h2 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+        <div className="min-w-0">
+          <h2 className="w-fit font-display text-[25px] font-bold tracking-tight text-white sm:text-3xl after:mt-2 after:block after:h-[3px] after:w-12 after:rounded-full after:bg-gradient-to-r after:from-purple-500 after:to-fuchsia-400 after:content-['']">
             Direção e equipe técnica
           </h2>
         </div>
@@ -7132,13 +7129,13 @@ const StaffCard = memo(function StaffCard({
         <div className="min-w-0">
           <p
             title={roleText}
-            className="truncate text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-purple-400 min-w-0"
+            className="mb-1 line-clamp-2 break-words text-[9px] font-bold uppercase tracking-[0.12em] text-purple-300 sm:text-[10px]"
           >
             {roleText}
           </p>
           <p
             title={item.name}
-            className="mt-0.5 line-clamp-2 font-display text-[11px] sm:text-xs font-semibold text-zinc-100 transition-colors [@media(hover:hover)]:group-hover:text-purple-300 min-w-0 break-words leading-snug"
+            className="mt-1 line-clamp-2 min-w-0 break-words font-display text-[13px] font-semibold leading-snug text-white transition-colors [@media(hover:hover)]:group-hover:text-purple-200 sm:text-sm"
           >
             {item.name}
           </p>
