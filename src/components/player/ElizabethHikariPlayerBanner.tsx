@@ -5,8 +5,7 @@ import { cn } from "@/lib/utils";
 
 export const ELIZABETH_PLAYER_BANNER_IMAGE =
   "/assets/hikari-watch-banner-1376.webp" as const;
-export const ELIZABETH_PLAYER_BANNER_WEBP_SRCSET =
-  "/assets/hikari-watch-banner-640.webp 640w, /assets/hikari-watch-banner-1112.webp 1112w, /assets/hikari-watch-banner-1376.webp 1376w" as const;
+export const ELIZABETH_PLAYER_BANNER_WEBP_SRCSET = "" as const;
 
 export interface ElizabethHikariPlayerBannerProps {
   animeTitle: string;
