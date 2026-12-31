@@ -498,29 +498,6 @@ function AdminSettingsPage() {
               </div>
             </div>
 
-            <div className="space-y-4 border-t border-[var(--studio-line)] pt-5">
-              <label className="flex cursor-pointer select-none items-start gap-3 rounded-xl border border-[var(--studio-line)] bg-[var(--studio-panel-alt)] p-4 transition-colors hover:border-[var(--studio-line-strong)]">
-                <input
-                  type="checkbox"
-                  checked={settings.allow_adult_content}
-                  onChange={(e) => updateField("allow_adult_content", e.target.checked)}
-                  className="mt-0.5 size-4 rounded accent-violet-600"
-                />
-                <div>
-                  <div className="flex items-center gap-2">
-                    <p className="text-xs font-semibold text-white">
-                      Habilitar Modo Adulto (18+) no Catálogo
-                    </p>
-                    <span className="studio-mono text-[10px] font-bold text-rose-400">
-                      [18+]
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--color-muted)]">
-                    Permite que usuários maiores de idade alternem para o modo adulto na busca e navegação.
-                  </p>
-                </div>
-              </label>
-            </div>
           </StudioPanel>
         )}
 
@@ -816,61 +793,6 @@ function AdminSettingsPage() {
                     )}
                   >
                     {settings.module_ai_enabled ? "Ativo" : "Desativado"}
-                  </span>
-                </div>
-              </div>
-
-              <div
-                className={cn(
-                  "flex flex-col justify-between rounded-xl border p-5 transition-colors",
-                  settings.module_adult_enabled
-                    ? "border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)]"
-                    : "border-[var(--studio-line)] bg-[var(--studio-panel-alt)] opacity-80",
-                )}
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <div className="grid size-9 place-items-center rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300">
-                        <ShieldAlert className="size-4" />
-                      </div>
-                      <div>
-                        <h3 className="text-sm font-semibold text-white">
-                          Seção Adulto / 18+
-                        </h3>
-                        <span className="studio-mono text-[10px] text-rose-400">
-                          module_adult_enabled
-                        </span>
-                      </div>
-                    </div>
-
-                    <input
-                      type="checkbox"
-                      aria-label="Ativar Seção Adulto 18+"
-                      checked={settings.module_adult_enabled}
-                      onChange={(e) =>
-                        updateField("module_adult_enabled", e.target.checked)
-                      }
-                      className="size-4 cursor-pointer rounded accent-violet-600"
-                    />
-                  </div>
-
-                  <p className="text-xs leading-relaxed text-[var(--color-muted)]">
-                    Disponibiliza o catálogo de animes adultos e o feed de
-                    notícias especializadas. Quando desativado, o acesso 18+ é
-                    omitido das buscas e menus.
-                  </p>
-                </div>
-
-                <div className="mt-4 flex items-center justify-between border-t border-[var(--studio-line)] pt-3 text-[11px]">
-                  <span className="text-[var(--color-subtle)]">Status Atual:</span>
-                  <span
-                    className={cn(
-                      "studio-mono font-semibold",
-                      settings.module_adult_enabled ? "text-emerald-400" : "text-rose-400",
-                    )}
-                  >
-                    {settings.module_adult_enabled ? "Ativo" : "Oculto"}
                   </span>
                 </div>
               </div>
