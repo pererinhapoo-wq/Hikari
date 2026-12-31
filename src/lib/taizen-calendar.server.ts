@@ -1,5 +1,3 @@
-import type { SlimAnime, TodayEpisodeInfo } from "@/lib/types";
-import { getTodayRangeSaoPaulo } from "@/lib/calendar-timezone";
 
 const TAIZEN_GRAPHQL = "https://taizen.moe/api/graphql";
 const PAGE_SIZE = 100;
@@ -636,57 +634,5 @@ export async function fetchWeeklyScheduleFromTaizen(
   const enrichedItems = mappedItems;
   return enrichedItems.sort(
     (a, b) => a.airingAt - b.airingAt || a.episode - b.episode,
-  );
-}
-
-export async function fetchTodayScheduleFromTaizen(): Promise<SlimAnime[]> {
-  const { startTimestamp, endTimestamp } = getTodayRangeSaoPaulo();
-  const entries = await fetchWeeklyScheduleFromTaizen(startTimestamp, endTimestamp);
-  const byAnime = new Map<string, SlimAnime>();
-
-  for (const item of entries) {
-    const animeId = item.media.animeId;
-    const kitsuId = Number(animeId.replace("kitsu-", ""));
-    const episode: TodayEpisodeInfo = {
-      id: String(item.id),
-      number: item.episode,
-      airingAt: item.airingAt,
-    };
-    const existing = byAnime.get(animeId);
-
-    if (existing) {
-      const episodes = [...(existing.todayUpcomingEpisodes ?? []), episode]
-        .sort((a, b) => a.airingAt - b.airingAt || a.number - b.number);
-      existing.todayUpcomingEpisodes = episodes;
-      existing.todayEpisode = episodes[0];
-      continue;
-    }
-
-    byAnime.set(animeId, {
-      id: animeId,
-      kitsuId,
-      anilistId: item.media.id,
-      titles: item.media.title,
-      cover: item.media.coverImage.large || item.media.coverImage.medium || "",
-      banner: "",
-      synopsis: "",
-      score: null,
-      genres: [],
-      format: item.media.format,
-      status: item.media.status,
-      episodesCount: null,
-      season: null,
-      year: null,
-      trailerId: null,
-      source: "taizen",
-      todayEpisode: episode,
-      todayUpcomingEpisodes: [episode],
-    });
-  }
-
-  return [...byAnime.values()].sort(
-    (a, b) =>
-      (a.todayEpisode?.airingAt ?? Number.MAX_SAFE_INTEGER) -
-      (b.todayEpisode?.airingAt ?? Number.MAX_SAFE_INTEGER),
   );
 }
