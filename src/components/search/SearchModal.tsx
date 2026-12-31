@@ -370,14 +370,9 @@ export function SearchModal({
       setAnimePage(1);
 
       try {
-        const isAdultArea =
-          typeof window !== "undefined" &&
-          window.location.pathname.startsWith("/adult");
-
         const searchParams = {
           q: trimmed,
           page: 1,
-          adult: isAdultArea,
         };
 
         let result = getCachedAnimeSearch(searchParams);
@@ -400,9 +395,7 @@ export function SearchModal({
               (genre) => genre.trim().toLowerCase() === "hentai",
             ) ?? false;
 
-          if (isAdultArea ? !isHentai : isHentai) {
-            return false;
-          }
+          if (isHentai) return false;
 
           return searchScore(anime, trimmed) > 0;
         });
@@ -712,14 +705,9 @@ export function SearchModal({
     const nextPage = animePage + 1;
 
     try {
-      const isAdultArea =
-        typeof window !== "undefined" &&
-        window.location.pathname.startsWith("/adult");
-
       const searchParams = {
         q: trimmed,
         page: nextPage,
-        adult: isAdultArea,
       };
 
       let result = getCachedAnimeSearch(searchParams);
@@ -966,10 +954,6 @@ export function SearchModal({
 
   const trimmedQuery = query.trim();
   const userQueryClean = trimmedQuery.replace(/^@/, "").trim();
-  const isAdultArea =
-    typeof window !== "undefined" &&
-    window.location.pathname.startsWith("/adult");
-
   const isCurrentLoading =
     category === "animes"
       ? animeLoading
