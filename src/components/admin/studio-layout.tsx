@@ -262,14 +262,6 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
             to: "/admin/users",
             keywords: "contas usuarios admins permissoes perfis banir",
           },
-          {
-            id: "hikari-ai",
-            label: "Hikari AI",
-            description: "Testes de revisão editorial Gemini e Groq",
-            icon: Sparkles,
-            to: "/admin/hikari-ai",
-            keywords: "ia gemini groq noticias teste",
-          },
         ],
       },
       {
@@ -366,7 +358,6 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
     pathname !== "/admin/new" &&
     pathname !== "/admin/moderation" &&
     pathname !== "/admin/reports" &&
-    pathname !== "/admin/hikari-ai" &&
     pathname !== "/admin/quick-update" &&
     pathname !== "/admin/settings" &&
     !pathname.startsWith("/admin/users") &&
@@ -429,9 +420,6 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
         section: "Comunidade & Moderação",
         current: "Relatos de problemas",
       };
-    }
-    if (pathname.startsWith("/admin/hikari-ai")) {
-      return { section: "Comunidade & Moderação", current: "Hikari AI" };
     }
     if (pathname.startsWith("/admin/health")) {
       return { section: "Sistema & Infra", current: "Saúde do Sistema" };
