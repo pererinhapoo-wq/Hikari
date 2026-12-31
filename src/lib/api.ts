@@ -6676,24 +6676,8 @@ export const fetchHomeCatalog =
       let homeSourceStatus = "l1_hit";
       const visCtxPromise = getSafePublicVisibilityCtx();
 
-      // A Home usa Kitsu diretamente para não depender do ranking ligado aos bancos legados.
-      const kitsuHomePromise = fetchHomeFromKitsu();
-      const emAltaPromise = kitsuHomePromise
-        .then((catalog) =>
-          selectRecentKitsuTrending(
-            catalog.trending,
-            catalog.popular,
-            catalog.seasonYear ?? new Date().getUTCFullYear(),
-          ),
-        )
-        .catch((err) => {
-          console.warn(
-            "[Hikari] Falha ao carregar Em Alta pelo Kitsu:",
-            err instanceof Error ? err.message : err,
-          );
-          return [] as SlimAnime[];
-        });
-
+      // Só consulta Kitsu quando o cache da Home realmente precisa ser reconstruído.
+      // EmAlta é derivado do mesmo catálogo para evitar uma segunda chamada externa.
       const taizenTodayPromise = import("@/lib/taizen-calendar.server")
         .then((m) => m.fetchTodayScheduleFromTaizen())
         .catch((err) => {
@@ -6704,29 +6688,14 @@ export const fetchHomeCatalog =
           return [] as SlimAnime[];
         });
 
-      const heroPromise = Promise.all([emAltaPromise, taizenTodayPromise]).then(
-        ([trendingItems, calendarItems]) =>
-          import("@/lib/home-hero.server")
-            .then((m) =>
-              m.getHomeHeroItems(Date.now(), { trendingItems, calendarItems }),
-            )
-            .catch((err) => {
-              console.warn(
-                "[Hikari] Falha segura ao selecionar destaques do banner Hero (fallback para catálogo):",
-                err instanceof Error ? err.message : err,
-              );
-              return [] as SlimAnime[];
-            }),
-      );
-
-      const [rawCatalog, taizenTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
+      const [rawCatalog, taizenTodaySchedule, sharedVisCtx] = await Promise.all([
         withCache<HomeCatalog>(
           key,
           async () => {
             homeSourceStatus = "miss";
             // Fonte única das prateleiras da Home: Kitsu. Não consultar AniList,
             // Jikan, Redis de catálogo antigo ou ranking dependente de bancos.
-            const kitsuData = await kitsuHomePromise;
+            const kitsuData = await fetchHomeFromKitsu();
             if (kitsuData.trending.length === 0 && kitsuData.season.length === 0) {
               throw new Error("Kitsu não retornou dados para a Home");
             }
@@ -6755,10 +6724,30 @@ export const fetchHomeCatalog =
           },
         ),
         taizenTodayPromise,
-        heroPromise,
-        emAltaPromise,
         visCtxPromise,
       ]);
+
+      const emAltaItems = selectRecentKitsuTrending(
+        rawCatalog.trending,
+        rawCatalog.popular,
+        rawCatalog.seasonYear ?? new Date().getUTCFullYear(),
+      );
+      const heroItems = await Promise.all([
+        import("@/lib/home-hero.server"),
+      ])
+        .then(([m]) =>
+          m.getHomeHeroItems(Date.now(), {
+            trendingItems: emAltaItems,
+            calendarItems: taizenTodaySchedule,
+          }),
+        )
+        .catch((err) => {
+          console.warn(
+            "[Hikari] Falha segura ao selecionar destaques do banner Hero (fallback para catálogo):",
+            err instanceof Error ? err.message : err,
+          );
+          return [] as SlimAnime[];
+        });
 
       // A programação de hoje vem exclusivamente da agenda publicada pela Taizen.
       const resolvedToday = taizenTodaySchedule;
