@@ -921,6 +921,12 @@ async function fetchJsonWithTimeout<T>(
   url: string,
   parentSignal?: AbortSignal,
 ): Promise<T | null> {
+  // O Hikari não consulta mais a API REST do Kitsu; imagens já armazenadas em CDN
+  // continuam válidas e os demais provedores de banner permanecem disponíveis.
+  if (/^https:\/\/kitsu\.io\/api\/edge(?:\/|$)/i.test(url)) {
+    return null;
+  }
+
   if (
     kitsuCooldownForFetch === globalThis.fetch &&
     Date.now() < kitsuCooldownUntil
