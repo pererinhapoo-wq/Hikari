@@ -8,5 +8,8 @@
   "main": "src/server.ts",
   "observability": {
     "enabled": true
+  },
+  "cache": {
+    "enabled": true
   }
 }
