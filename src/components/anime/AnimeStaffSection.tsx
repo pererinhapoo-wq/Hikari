@@ -110,28 +110,33 @@ export const AnimeStaffSection = memo(function AnimeStaffSection({
   return (
     <section
       aria-labelledby="staff-heading"
-      className={cn("space-y-3.5", className)}
+      className={cn("space-y-3", className)}
     >
-      <div className="flex items-baseline gap-2.5 border-b border-white/[0.07] pb-2">
+      <div className="flex items-baseline gap-2 border-b border-white/[0.06] pb-1.5">
         <h2
           id="staff-heading"
-          className="font-display text-base sm:text-lg font-semibold tracking-tight text-fg"
+          className="font-display text-[15px] sm:text-[17px] font-semibold tracking-tight text-fg"
         >
           Direção e equipe técnica
         </h2>
-        <span className="text-xs font-medium tabular-nums text-subtle">
+        <span className="text-[11.5px] font-medium tabular-nums text-subtle">
           {staff.length}
         </span>
       </div>
 
-      <div className="grid grid-cols-1 gap-x-8 gap-y-5 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-x-6 gap-y-4 md:grid-cols-2">
         {groups.map((group) => (
           <div key={group.key} className="min-w-0 space-y-1.5">
-            <h3 className="text-xs font-semibold tracking-wide text-purple-300/90">
-              {group.label}
-            </h3>
+            <div className="flex items-baseline justify-between gap-2 px-0.5">
+              <h3 className="text-[11.5px] font-semibold tracking-[0.02em] text-purple-300/90">
+                {group.label}
+              </h3>
+              <span className="text-[11px] tabular-nums text-subtle/75">
+                {group.members.length}
+              </span>
+            </div>
 
-            <ul className="divide-y divide-white/[0.05] rounded-xl border border-white/[0.07] bg-surface/65">
+            <ul className="divide-y divide-white/[0.045] rounded-lg border border-white/[0.06] bg-gradient-to-br from-[#120f1e]/85 to-[#0c0a14]/85 shadow-[inset_0_1px_0_rgba(255,255,255,0.025)] overflow-hidden">
               {group.members.map((member) => {
                 const interactive = Boolean(onSelectStaff);
                 return (
@@ -140,21 +145,33 @@ export const AnimeStaffSection = memo(function AnimeStaffSection({
                       <button
                         type="button"
                         onClick={() => onSelectStaff?.(member)}
-                        className="group flex w-full items-baseline justify-between gap-4 px-3.5 py-2 text-left transition-colors duration-150 ease-out [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-purple-400 motion-reduce:transition-none"
+                        className="group grid w-full grid-cols-[minmax(0,1fr)_minmax(0,auto)] items-baseline gap-3 px-3 py-1.5 text-left transition-colors duration-150 ease-out [@media(hover:hover)_and_(pointer:fine)]:hover:bg-purple-500/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-purple-400 motion-reduce:transition-none"
                       >
-                        <span className="truncate text-[13px] font-medium text-fg [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200 transition-colors duration-150 motion-reduce:transition-none">
+                        <span
+                          className="truncate text-[12.5px] sm:text-[13px] font-medium leading-snug text-fg/95 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200 transition-colors duration-150 motion-reduce:transition-none"
+                          title={member.name}
+                        >
                           {member.name}
                         </span>
-                        <span className="shrink-0 text-[11.5px] text-subtle text-right">
+                        <span
+                          className="max-w-[160px] sm:max-w-[200px] truncate text-[11px] leading-snug text-subtle/95 text-right"
+                          title={member.rolePt}
+                        >
                           {member.rolePt}
                         </span>
                       </button>
                     ) : (
-                      <div className="flex items-baseline justify-between gap-4 px-3.5 py-2">
-                        <span className="truncate text-[13px] font-medium text-fg">
+                      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,auto)] items-baseline gap-3 px-3 py-1.5">
+                        <span
+                          className="truncate text-[12.5px] sm:text-[13px] font-medium leading-snug text-fg/95"
+                          title={member.name}
+                        >
                           {member.name}
                         </span>
-                        <span className="shrink-0 text-[11.5px] text-subtle text-right">
+                        <span
+                          className="max-w-[160px] sm:max-w-[200px] truncate text-[11px] leading-snug text-subtle/95 text-right"
+                          title={member.rolePt}
+                        >
                           {member.rolePt}
                         </span>
                       </div>

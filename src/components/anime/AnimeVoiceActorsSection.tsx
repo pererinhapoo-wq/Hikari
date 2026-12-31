@@ -84,8 +84,66 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
   className,
 }: AnimeVoiceActorsSectionProps) {
   const { jpEntries, ptEntries } = useMemo(() => {
-    const jp: ResolvedVoiceEntry[] = [];
-    const pt: ResolvedVoiceEntry[] = [];
+    const jpMap = new Map<
+      string,
+      Omit<ResolvedVoiceEntry, "characterName"> & {
+        characters: Set<string>;
+        isMain: boolean;
+      }
+    >();
+    const ptMap = new Map<
+      string,
+      Omit<ResolvedVoiceEntry, "characterName"> & {
+        characters: Set<string>;
+        isMain: boolean;
+      }
+    >();
+
+    const register = (
+      lang: VoiceActorLanguageKey,
+      actor: {
+        id?: string | number | null;
+        name: { full: string; native?: string | null };
+        image?: string;
+      },
+      ch: AnimeCharacter,
+      charRole: string,
+    ) => {
+      const actorName = actor.name.full?.trim();
+      if (!actorName) return;
+      const targetMap = lang === "pt-br" ? ptMap : jpMap;
+      const dedupKey = actor.id
+        ? `id:${String(actor.id).trim()}`
+        : `name:${actorName.toLowerCase()}`;
+      const isMain = (ch.role || "").trim().toUpperCase() === "MAIN";
+      const existing = targetMap.get(dedupKey);
+      if (existing) {
+        if (ch.name.full?.trim()) existing.characters.add(ch.name.full.trim());
+        if (isMain && !existing.isMain) {
+          existing.isMain = true;
+          existing.characterRole = charRole;
+        }
+        if (!existing.actorImage && actor.image) existing.actorImage = actor.image;
+        if (!existing.actorNative && actor.name.native?.trim()) {
+          existing.actorNative = actor.name.native.trim();
+        }
+        return;
+      }
+
+      const actorId = actor.id ?? `${ch.id}-${actorName}`;
+      targetMap.set(dedupKey, {
+        key: `${lang}-${dedupKey}`,
+        actorId,
+        actorName,
+        actorNative: actor.name.native?.trim() || undefined,
+        actorImage: actor.image,
+        languageLabel: lang === "pt-br" ? "Português (BR)" : "Japonês",
+        characterRole: charRole,
+        characterId: ch.id,
+        characters: new Set(ch.name.full?.trim() ? [ch.name.full.trim()] : []),
+        isMain,
+      });
+    };
 
     for (const ch of characters) {
       const charRole = roleLabelPt(ch.role);
@@ -93,51 +151,30 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
 
       for (const va of list) {
         const lang = normalizeLanguage(va.language);
-        const actorId = va.id ?? `${ch.id}-${va.name.full}`;
-        const entry: ResolvedVoiceEntry = {
-          key: `${lang || "other"}-${ch.id}-${actorId}`,
-          actorId,
-          actorName: va.name.full,
-          actorNative: va.name.native?.trim(),
-          actorImage: va.image,
-          languageLabel: lang === "pt-br" ? "Português (BR)" : "Japonês",
-          characterName: ch.name.full,
-          characterRole: charRole,
-          characterId: ch.id,
-        };
-
-        if (lang === "pt-br") {
-          pt.push(entry);
-        } else if (lang === "jp") {
-          jp.push(entry);
+        if (lang === "pt-br" || lang === "jp") {
+          register(lang, va, ch, charRole);
         }
       }
 
       if (ch.voiceActor) {
         const lang = normalizeLanguage(ch.voiceActor.language);
-        const actorId = ch.voiceActor.id;
-        const alreadyAdded = (lang === "pt-br" ? pt : jp).some(
-          (item) => item.characterId === ch.id && item.actorId === actorId,
-        );
-        if (!alreadyAdded && lang) {
-          const fallbackEntry: ResolvedVoiceEntry = {
-            key: `${lang}-primary-${ch.id}-${actorId}`,
-            actorId,
-            actorName: ch.voiceActor.name.full,
-            actorNative: ch.voiceActor.name.native?.trim(),
-            actorImage: ch.voiceActor.image,
-            languageLabel: lang === "pt-br" ? "Português (BR)" : "Japonês",
-            characterName: ch.name.full,
-            characterRole: charRole,
-            characterId: ch.id,
-          };
-          if (lang === "pt-br") pt.push(fallbackEntry);
-          else jp.push(fallbackEntry);
+        if (lang === "pt-br" || lang === "jp") {
+          register(lang, ch.voiceActor, ch, charRole);
         }
       }
     }
 
-    return { jpEntries: jp, ptEntries: pt };
+    const finalize = (
+      map: typeof jpMap,
+    ): ResolvedVoiceEntry[] =>
+      Array.from(map.values())
+        .sort((a, b) => Number(b.isMain) - Number(a.isMain))
+        .map(({ characters: chars, isMain: _isMain, ...rest }) => ({
+          ...rest,
+          characterName: Array.from(chars).join(" · "),
+        }));
+
+    return { jpEntries: finalize(jpMap), ptEntries: finalize(ptMap) };
   }, [characters]);
 
   const hasJp = jpEntries.length > 0;
@@ -157,17 +194,17 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
   return (
     <section
       aria-labelledby="voice-actors-heading"
-      className={cn("space-y-3", className)}
+      className={cn("space-y-2.5", className)}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.07] pb-2">
-        <div className="flex items-baseline gap-2.5 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.06] pb-1.5">
+        <div className="flex items-baseline gap-2 min-w-0">
           <h2
             id="voice-actors-heading"
-            className="font-display text-base sm:text-lg font-semibold tracking-tight text-fg"
+            className="font-display text-[15px] sm:text-[17px] font-semibold tracking-tight text-fg"
           >
             Dubladores
           </h2>
-          <span className="text-xs font-medium tabular-nums text-subtle">
+          <span className="text-[11.5px] font-medium tabular-nums text-subtle">
             {entries.length}
           </span>
         </div>
@@ -176,7 +213,7 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
         <div
           role="tablist"
           aria-label="Idioma dos dubladores"
-          className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-surface p-0.5"
+          className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.07] bg-[#0c0a14] p-0.5"
         >
           <button
             type="button"
@@ -185,11 +222,11 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
             disabled={!hasJp}
             onClick={() => setSelectedLang("jp")}
             className={cn(
-              "rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0",
-              "transition-[background-color,color] duration-160 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
+              "rounded-md px-2.5 py-1 text-[11.5px] font-medium whitespace-nowrap shrink-0",
+              "transition-[background-color,color,box-shadow] duration-160 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
               activeLang === "jp"
-                ? "bg-purple-500/22 text-purple-100 shadow-[inset_0_0_0_1px_rgba(168,85,247,0.35)]"
+                ? "bg-purple-500/18 text-purple-100 shadow-[inset_0_0_0_1px_rgba(168,85,247,0.32)]"
                 : "text-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg disabled:opacity-40 disabled:cursor-not-allowed",
             )}
           >
@@ -202,11 +239,11 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
             disabled={!hasPt}
             onClick={() => setSelectedLang("pt-br")}
             className={cn(
-              "rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0",
-              "transition-[background-color,color] duration-160 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
+              "rounded-md px-2.5 py-1 text-[11.5px] font-medium whitespace-nowrap shrink-0",
+              "transition-[background-color,color,box-shadow] duration-160 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
               activeLang === "pt-br"
-                ? "bg-purple-500/22 text-purple-100 shadow-[inset_0_0_0_1px_rgba(168,85,247,0.35)]"
+                ? "bg-purple-500/18 text-purple-100 shadow-[inset_0_0_0_1px_rgba(168,85,247,0.32)]"
                 : "text-muted [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg disabled:opacity-40 disabled:cursor-not-allowed",
             )}
           >
@@ -218,7 +255,7 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
       <div
         key={activeLang}
         role="tabpanel"
-        className="hikari-soft-fade grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 sm:gap-2.5"
+        className="hikari-soft-fade grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 sm:gap-2"
       >
         {entries.map((entry) => {
           const fav = isVoiceActorFavorite(entry.actorId);
@@ -236,13 +273,14 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
                   : undefined
               }
               className={cn(
-                "group relative flex items-center gap-3 rounded-xl border border-white/[0.07] bg-surface/80 p-2 min-w-0",
-                "transition-[background-color,border-color,transform] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none motion-reduce:transform-none",
-                "[@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-400/35 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated/90",
+                "group relative flex items-center gap-2.5 rounded-lg border border-white/[0.06] bg-gradient-to-br from-[#120f1e]/95 to-[#0c0a14]/90 p-1.5 min-w-0",
+                "shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]",
+                "transition-[background-color,background-image,border-color,box-shadow] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
+                "[@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-400/30 [@media(hover:hover)_and_(pointer:fine)]:hover:from-[#171327] [@media(hover:hover)_and_(pointer:fine)]:hover:to-[#100d1b] [@media(hover:hover)_and_(pointer:fine)]:hover:shadow-[0_4px_16px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(192,132,252,0.08)]",
                 onSelectVoiceActor && "cursor-pointer",
               )}
             >
-              {/* Small compact 1:1 square photo with subtle rounded corners (never circular) */}
+              {/* Compact 1:1 square photo with discreet rounded corners */}
               <FavoritePhotoFrame
                 favoriteId={`va-${entry.actorId}`}
                 isFavorite={fav}
@@ -259,20 +297,20 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
                     language: activeLang,
                   })
                 }
-                className="size-14 sm:size-[60px] rounded-lg border border-white/10 bg-[#141122]"
+                className="size-12 sm:size-[52px] rounded-md border border-white/[0.08] bg-[#141122] ring-1 ring-inset ring-black/20"
               >
                 <HikariImage
                   src={entry.actorImage}
                   alt={entry.actorName}
-                  width={60}
-                  height={60}
+                  width={52}
+                  height={52}
                   loading="lazy"
                   decoding="async"
                   referrerPolicy="no-referrer"
                   className="size-full object-cover object-top transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[1.04] motion-reduce:transition-none motion-reduce:transform-none"
                   fallback={
                     <div className="flex size-full flex-col items-center justify-center bg-gradient-to-br from-[#1f1733] via-[#151126] to-[#0d0a17] select-none">
-                      <span className="text-xs font-semibold tracking-wider text-purple-200/90">
+                      <span className="text-[11px] font-semibold tracking-wider text-purple-200/90">
                         {getInitials(entry.actorName)}
                       </span>
                       <span className="mt-0.5 text-[9px] font-medium tracking-wide text-subtle">
@@ -284,28 +322,31 @@ export const AnimeVoiceActorsSection = memo(function AnimeVoiceActorsSection({
               </FavoritePhotoFrame>
 
               {/* Right-hand voice actor details + character association */}
-              <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 py-0.5">
+              <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 pr-1">
                 <h3
-                  className="truncate text-[13px] sm:text-sm font-semibold leading-tight text-fg [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200 transition-colors duration-150 motion-reduce:transition-none"
+                  className="truncate text-[13px] font-semibold leading-snug tracking-[-0.01em] text-fg/95 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200 transition-colors duration-150 motion-reduce:transition-none"
                   title={entry.actorName}
                 >
                   {entry.actorName}
                 </h3>
 
-                <p className="flex items-center gap-1.5 truncate text-[11.5px] leading-snug text-muted">
-                  <span className="truncate font-medium text-zinc-300">
+                <p className="flex items-center gap-1.5 truncate text-[11px] leading-tight text-muted/90">
+                  <span
+                    className="truncate font-medium text-zinc-300/95"
+                    title={entry.characterName}
+                  >
                     {entry.characterName}
                   </span>
-                  <span aria-hidden="true" className="text-white/20">
+                  <span aria-hidden="true" className="text-white/18">
                     ·
                   </span>
-                  <span className="shrink-0 text-subtle">
+                  <span className="shrink-0 text-subtle/90">
                     {entry.characterRole}
                   </span>
                 </p>
 
                 {entry.actorNative && (
-                  <p className="truncate text-[10.5px] leading-tight text-subtle font-[var(--font-jp)]">
+                  <p className="truncate text-[10.5px] leading-tight text-subtle/85 font-[var(--font-jp)]">
                     {entry.actorNative}
                   </p>
                 )}
