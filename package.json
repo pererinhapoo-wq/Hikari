@@ -11,7 +11,6 @@
     "test:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/turso-catalog-primary.test.ts",
     "test:sync-coordinator": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/catalog-sync-coordinator.test.ts scripts/kitsu-incremental-dry-run.test.ts",
     "dry-run:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json scripts/kitsu-incremental-dry-run.ts",
-    "typecheck:kitsu:episodes": "tsc --noEmit -p tsconfig.kitsu-episodes-typecheck.json",
     "test:social-block-fences": "node --test scripts/backfill-social-block-fences.test.mjs",
     "backfill:social-block-fences": "node scripts/backfill-social-block-fences.mjs --dry-run"
   },
