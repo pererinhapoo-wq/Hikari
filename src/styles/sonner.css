@@ -1,1 +1,3 @@
-@import "sonner/dist/styles.css";
+[data-sonner-toaster] {
+  font-family: var(--font-sans, "Manrope", system-ui, sans-serif);
+}

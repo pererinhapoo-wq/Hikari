@@ -1,21 +1,18 @@
 import { z } from "zod";
-import { animeSnapshotSchema, type AnimeSnapshot } from "./profile-tracking";
-
-export { animeSnapshotSchema };
-export type { AnimeSnapshot };
+import { animeSnapshotSchema } from "@/types/profile-tracking";
 
 export const startEpisodeSessionSchema = z.object({
-  animeId: z.string().min(1, "animeId é obrigatório"),
-  episodeId: z.string().min(1, "episodeId é obrigatório"),
-  episodeNumber: z.number().int().min(0, "episodeNumber deve ser maior ou igual a 0"),
-  duration: z.number().positive().optional().nullable(),
-  animeSnapshot: animeSnapshotSchema.optional().nullable(),
+  animeId: z.string().min(1),
+  episodeId: z.string().min(1),
+  episodeNumber: z.number().int().min(0),
+  duration: z.number().finite().positive().nullable().optional(),
+  animeSnapshot: animeSnapshotSchema.optional(),
 });
 
 export type StartEpisodeSessionInput = z.infer<typeof startEpisodeSessionSchema>;
 
 export interface StartEpisodeSessionResponse {
-  animeId?: string;
+  animeId: string;
   playbackSessionId: string;
   currentTime: number;
   duration: number | null;
@@ -24,24 +21,24 @@ export interface StartEpisodeSessionResponse {
 }
 
 export const heartbeatEpisodeProgressSchema = z.object({
-  animeId: z.string().min(1, "animeId é obrigatório"),
-  episodeId: z.string().min(1, "episodeId é obrigatório"),
-  playbackSessionId: z.string().min(1, "playbackSessionId é obrigatório"),
-  currentTime: z.number().min(0, "currentTime deve ser >= 0"),
-  duration: z.number().positive().optional().nullable(),
-  deltaMs: z.number().min(0).max(60000).optional().nullable(),
-  isPlaying: z.boolean().optional().default(true),
-  isBuffering: z.boolean().optional().default(false),
-  isSeeking: z.boolean().optional().default(false),
-  ended: z.boolean().optional().default(false),
-  animeSnapshot: animeSnapshotSchema.optional().nullable(),
+  animeId: z.string().min(1),
+  episodeId: z.string().min(1),
+  playbackSessionId: z.string().min(1),
+  currentTime: z.number().finite().min(0),
+  duration: z.number().finite().positive().nullable().optional(),
+  deltaMs: z.number().finite().min(0).nullable().optional(),
+  isPlaying: z.boolean().optional(),
+  isBuffering: z.boolean().optional(),
+  isSeeking: z.boolean().optional(),
 });
 
-export type HeartbeatEpisodeProgressInput = z.infer<typeof heartbeatEpisodeProgressSchema>;
+export type HeartbeatEpisodeProgressInput = z.infer<
+  typeof heartbeatEpisodeProgressSchema
+>;
 
 export interface HeartbeatEpisodeProgressResponse {
   success: boolean;
-  animeId?: string;
+  animeId: string;
   currentTime: number;
   duration: number | null;
   accumulatedTime: number;
@@ -50,8 +47,8 @@ export interface HeartbeatEpisodeProgressResponse {
 }
 
 export const getEpisodeProgressSchema = z.object({
-  animeId: z.string().min(1, "animeId é obrigatório"),
-  episodeId: z.string().min(1, "episodeId é obrigatório"),
+  animeId: z.string().min(1),
+  episodeId: z.string().min(1),
 });
 
 export type GetEpisodeProgressInput = z.infer<typeof getEpisodeProgressSchema>;
@@ -72,11 +69,13 @@ export interface EpisodeProgressRecord {
 }
 
 export const clearEpisodeProgressSchema = z.object({
-  animeId: z.string().min(1, "animeId é obrigatório"),
-  episodeId: z.string().min(1, "episodeId é obrigatório"),
+  animeId: z.string().min(1),
+  episodeId: z.string().min(1),
 });
 
-export type ClearEpisodeProgressInput = z.infer<typeof clearEpisodeProgressSchema>;
+export type ClearEpisodeProgressInput = z.infer<
+  typeof clearEpisodeProgressSchema
+>;
 
 export interface ClearEpisodeProgressResponse {
   success: boolean;
