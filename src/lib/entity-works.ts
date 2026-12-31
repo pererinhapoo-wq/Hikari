@@ -449,6 +449,14 @@ function normalizeEntityName(value: string): string {
 }
 
 async function fetchPublicJson(url: string): Promise<any> {
+  const parsedUrl = new URL(url);
+  if (
+    parsedUrl.hostname.toLowerCase() === "kitsu.io" &&
+    parsedUrl.pathname.startsWith("/api/edge")
+  ) {
+    throw new Error("A API pública do Kitsu está desativada no Hikari.");
+  }
+
   const response = await fetch(url, {
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(6000),
