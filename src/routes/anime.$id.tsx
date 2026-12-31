@@ -6467,7 +6467,7 @@ const DubladoresSection = memo(function DubladoresSection({
   } = useProgressiveRail({
     railRef,
     totalCount: displayVoiceActors.length,
-    itemStridePx: 128,
+    itemStridePx: 166,
     initialRenderCount: 10,
     isMobile,
     resetKey: `${animeId}-vas-${activeLang}`,
@@ -6650,13 +6650,13 @@ const DubladorCard = memo(function DubladorCard({
         }
       }}
       className={cn(
-        "group relative flex w-[110px] sm:w-[126px] md:w-[136px] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
+        "group relative flex w-[148px] sm:w-[158px] md:w-[170px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%_-_13px)_0,100%_13px,100%_calc(100%_-_13px),calc(100%_-_13px)_100%,13px_100%,0_calc(100%_-_13px))] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
         isSelected &&
           "border-purple-500/80 ring-2 ring-purple-500/90 shadow-[0_0_20px_rgba(168,85,247,0.35)] bg-[#141026]",
       )}
     >
       {/* Imagem retangular do dublador (foto real da pessoa) */}
-      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
+      <div className="relative aspect-[4/5] w-full overflow-hidden bg-[#0b0912]">
         <HikariImage
           src={stripCatalogImageVersion(item.vaImage)}
           width={160}
@@ -6703,10 +6703,10 @@ const DubladorCard = memo(function DubladorCard({
       </div>
 
       {/* Textos abaixo da imagem: nome do dublador e associação com o personagem */}
-      <div className="flex flex-1 flex-col justify-between p-2 sm:p-2.5 min-w-0">
+      <div className="flex min-h-[64px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
         <p
           title={item.vaName}
-          className="line-clamp-2 font-display text-[11px] sm:text-xs font-bold text-zinc-100 transition-colors [@media(hover:hover)]:group-hover:text-purple-300 min-w-0 break-words leading-snug"
+          className="line-clamp-2 min-w-0 break-words font-display text-[13px] font-bold leading-snug text-white transition-colors [@media(hover:hover)]:group-hover:text-purple-200 sm:text-sm"
         >
           {item.vaName}
         </p>
@@ -6845,7 +6845,7 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
   } = useProgressiveRail({
     railRef,
     totalCount: allItems.length,
-    itemStridePx: 128,
+    itemStridePx: 166,
     isMobile,
     resetKey: `${animeId}-staff`,
   });
@@ -7062,13 +7062,13 @@ const StaffCard = memo(function StaffCard({
         }
       }}
       className={cn(
-        "group relative flex w-[110px] sm:w-[126px] md:w-[136px] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
+        "group relative flex w-[148px] sm:w-[158px] md:w-[170px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%_-_13px)_0,100%_13px,100%_calc(100%_-_13px),calc(100%_-_13px)_100%,13px_100%,0_calc(100%_-_13px))] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
         isSelected &&
           "border-purple-500/80 ring-2 ring-purple-500/90 shadow-[0_0_20px_rgba(168,85,247,0.35)] bg-[#141026]",
       )}
     >
       {/* Imagem retangular (perfil oficial quadrado para estúdio quando disponível, retrato para profissional) */}
-      <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
+      <div className="relative aspect-[4/5] w-full overflow-hidden bg-[#0b0912]">
         {isStudio ? (
           <div
             className={cn(
@@ -7125,7 +7125,7 @@ const StaffCard = memo(function StaffCard({
       </div>
 
       {/* Textos abaixo da imagem protegidos com min-w-0 e flexbox */}
-      <div className="flex flex-1 flex-col justify-between p-2 sm:p-2.5 min-w-0">
+      <div className="flex min-h-[64px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
         <div className="min-w-0">
           <p
             title={roleText}
