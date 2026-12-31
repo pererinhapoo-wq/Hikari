@@ -2587,8 +2587,8 @@ async function seekAndCaptureMultipleFrames(
       const timer = window.setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error("Tempo limite ao carregar metadados do vídeo."));
-      }, 15000);
+        reject(new Error("Tempo limite ao carregar a playlist M3U8. A origem pode estar lenta ou bloqueando a captura."));
+      }, 45000);
 
       const onAbort = () => {
         if (settled) return;
@@ -2630,7 +2630,13 @@ async function seekAndCaptureMultipleFrames(
               return;
             }
             const hls = new Hls({
-              enableWorker: false,
+              enableWorker: true,
+              manifestLoadingTimeOut: 20000,
+              levelLoadingTimeOut: 20000,
+              fragLoadingTimeOut: 30000,
+              manifestLoadingMaxRetry: 2,
+              levelLoadingMaxRetry: 2,
+              fragLoadingMaxRetry: 2,
               xhrSetup: (xhr) => {
                 xhr.withCredentials = sourceUrl.startsWith("/");
               },
