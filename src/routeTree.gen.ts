@@ -613,7 +613,6 @@ export interface FileRoutesByFullPath {
   '/admin/diagnostics': typeof AdminDiagnosticsRoute
   '/admin/feedback': typeof AdminFeedbackRoute
   '/admin/health': typeof AdminHealthRoute
-  '/admin/hikari-ai': typeof AdminHikariAiRoute
   '/admin/images': typeof AdminImagesRoute
   '/admin/maintenance': typeof AdminMaintenanceRoute
   '/admin/moderation': typeof AdminModerationRoute
@@ -709,7 +708,6 @@ export interface FileRoutesByTo {
   '/admin/diagnostics': typeof AdminDiagnosticsRoute
   '/admin/feedback': typeof AdminFeedbackRoute
   '/admin/health': typeof AdminHealthRoute
-  '/admin/hikari-ai': typeof AdminHikariAiRoute
   '/admin/images': typeof AdminImagesRoute
   '/admin/maintenance': typeof AdminMaintenanceRoute
   '/admin/moderation': typeof AdminModerationRoute
@@ -807,7 +805,6 @@ export interface FileRoutesById {
   '/admin/diagnostics': typeof AdminDiagnosticsRoute
   '/admin/feedback': typeof AdminFeedbackRoute
   '/admin/health': typeof AdminHealthRoute
-  '/admin/hikari-ai': typeof AdminHikariAiRoute
   '/admin/images': typeof AdminImagesRoute
   '/admin/maintenance': typeof AdminMaintenanceRoute
   '/admin/moderation': typeof AdminModerationRoute
