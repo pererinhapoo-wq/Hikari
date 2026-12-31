@@ -143,11 +143,6 @@ export const Route =
           ? Math.max(1, Number(raw.page))
           : undefined,
 
-      adult:
-        raw.adult === true || raw.adult === "true"
-          ? true
-          : undefined,
-
       tab:
         raw.tab === "users" || raw.tab === "people" || raw.tab === "characters"
           ? raw.tab
@@ -951,11 +946,7 @@ function SearchPage() {
                 (genre) => genre.trim().toLowerCase() === "hentai",
               ) ?? false;
 
-            if (search.adult) {
-              if (!isHentai) return false;
-            } else if (isHentai) {
-              return false;
-            }
+            if (isHentai) return false;
 
             if (rawQuery && searchScore(anime, rawQuery) <= 0) {
               return false;
@@ -994,7 +985,7 @@ function SearchPage() {
           (genre) => genre.trim().toLowerCase() === "hentai",
         ) ?? false;
 
-      return search.adult ? isHentai : !isHentai;
+      return !isHentai;
     });
 
     if (currentPage === 1 && rawQuery) {
