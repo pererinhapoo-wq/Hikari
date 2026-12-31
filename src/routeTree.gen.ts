@@ -41,7 +41,6 @@ import { Route as AdminCalendarRouteImport } from './routes/admin.calendar'
 import { Route as AdminDiagnosticsRouteImport } from './routes/admin.diagnostics'
 import { Route as AdminFeedbackRouteImport } from './routes/admin.feedback'
 import { Route as AdminHealthRouteImport } from './routes/admin.health'
-import { Route as AdminHikariAiRouteImport } from './routes/admin.hikari-ai'
 import { Route as AdminImagesRouteImport } from './routes/admin.images'
 import { Route as AdminMaintenanceRouteImport } from './routes/admin.maintenance'
 import { Route as AdminModerationRouteImport } from './routes/admin.moderation'
@@ -263,11 +262,6 @@ const AdminFeedbackRoute = AdminFeedbackRouteImport.update({
 const AdminHealthRoute = AdminHealthRouteImport.update({
   id: '/health',
   path: '/health',
-  getParentRoute: () => AdminRoute,
-} as any)
-const AdminHikariAiRoute = AdminHikariAiRouteImport.update({
-  id: '/hikari-ai',
-  path: '/hikari-ai',
   getParentRoute: () => AdminRoute,
 } as any)
 const AdminImagesRoute = AdminImagesRouteImport.update({
@@ -912,7 +906,6 @@ export interface FileRouteTypes {
     | '/admin/diagnostics'
     | '/admin/feedback'
     | '/admin/health'
-    | '/admin/hikari-ai'
     | '/admin/images'
     | '/admin/maintenance'
     | '/admin/moderation'
@@ -1008,7 +1001,6 @@ export interface FileRouteTypes {
     | '/admin/diagnostics'
     | '/admin/feedback'
     | '/admin/health'
-    | '/admin/hikari-ai'
     | '/admin/images'
     | '/admin/maintenance'
     | '/admin/moderation'
@@ -1105,7 +1097,6 @@ export interface FileRouteTypes {
     | '/admin/diagnostics'
     | '/admin/feedback'
     | '/admin/health'
-    | '/admin/hikari-ai'
     | '/admin/images'
     | '/admin/maintenance'
     | '/admin/moderation'
@@ -1472,13 +1463,6 @@ declare module '@tanstack/react-router' {
       path: '/health'
       fullPath: '/admin/health'
       preLoaderRoute: typeof AdminHealthRouteImport
-      parentRoute: typeof AdminRoute
-    }
-    '/admin/hikari-ai': {
-      id: '/admin/hikari-ai'
-      path: '/hikari-ai'
-      fullPath: '/admin/hikari-ai'
-      preLoaderRoute: typeof AdminHikariAiRouteImport
       parentRoute: typeof AdminRoute
     }
     '/admin/images': {
@@ -1925,7 +1909,6 @@ interface AdminRouteChildren {
   AdminDiagnosticsRoute: typeof AdminDiagnosticsRoute
   AdminFeedbackRoute: typeof AdminFeedbackRoute
   AdminHealthRoute: typeof AdminHealthRoute
-  AdminHikariAiRoute: typeof AdminHikariAiRoute
   AdminImagesRoute: typeof AdminImagesRoute
   AdminMaintenanceRoute: typeof AdminMaintenanceRoute
   AdminModerationRoute: typeof AdminModerationRoute
@@ -1944,7 +1927,6 @@ const AdminRouteChildren: AdminRouteChildren = {
   AdminDiagnosticsRoute: AdminDiagnosticsRoute,
   AdminFeedbackRoute: AdminFeedbackRoute,
   AdminHealthRoute: AdminHealthRoute,
-  AdminHikariAiRoute: AdminHikariAiRoute,
   AdminImagesRoute: AdminImagesRoute,
   AdminMaintenanceRoute: AdminMaintenanceRoute,
   AdminModerationRoute: AdminModerationRoute,
