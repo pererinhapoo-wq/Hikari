@@ -6130,7 +6130,7 @@ const ElencoSection = memo(function ElencoSection({
   } = useProgressiveRail({
     railRef,
     totalCount: validCharacters.length,
-    itemStridePx: 166,
+    itemStridePx: 150,
     initialRenderCount: 10,
     isMobile,
     resetKey: animeId,
@@ -6231,7 +6231,7 @@ const ElencoCard = memo(function ElencoCard({
   }, [canFavoriteEntities, toggleEntityFavorite, charTargetId, charName, char.name?.native, char.image, roleLabel]);
 
   return (
-    <div className="group relative flex w-[148px] sm:w-[158px] md:w-[170px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%-13px)_0,100%_13px,100%_calc(100%-13px),calc(100%-13px)_100%,13px_100%,0_calc(100%-13px))] [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)]">
+    <div className="group relative flex w-[132px] sm:w-[142px] md:w-[150px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%-13px)_0,100%_13px,100%_calc(100%-13px),calc(100%-13px)_100%,13px_100%,0_calc(100%-13px))] [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)]">
       {/* Imagem retangular do personagem (elemento visual principal, nunca circular) */}
       <div className="relative aspect-[4/5] w-full overflow-hidden bg-[#0b0912]">
         <HikariImage
@@ -6276,7 +6276,7 @@ const ElencoCard = memo(function ElencoCard({
       </div>
 
       {/* Textos abaixo da imagem protegidos com min-w-0 e flexbox */}
-      <div className="flex min-h-[64px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
+      <div className="flex min-h-[58px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
         {/* Nome do personagem */}
         <p
           title={charName}
@@ -6467,7 +6467,7 @@ const DubladoresSection = memo(function DubladoresSection({
   } = useProgressiveRail({
     railRef,
     totalCount: displayVoiceActors.length,
-    itemStridePx: 166,
+    itemStridePx: 150,
     initialRenderCount: 10,
     isMobile,
     resetKey: `${animeId}-vas-${activeLang}`,
@@ -6650,7 +6650,7 @@ const DubladorCard = memo(function DubladorCard({
         }
       }}
       className={cn(
-        "group relative flex w-[148px] sm:w-[158px] md:w-[170px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%_-_13px)_0,100%_13px,100%_calc(100%_-_13px),calc(100%_-_13px)_100%,13px_100%,0_calc(100%_-_13px))]  [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
+        "group relative flex w-[132px] sm:w-[142px] md:w-[150px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%_-_13px)_0,100%_13px,100%_calc(100%_-_13px),calc(100%_-_13px)_100%,13px_100%,0_calc(100%_-_13px))]  [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
         isSelected &&
           "border-purple-500/80 ring-2 ring-purple-500/90 shadow-[0_0_20px_rgba(168,85,247,0.35)] bg-[#141026]",
       )}
@@ -6703,7 +6703,7 @@ const DubladorCard = memo(function DubladorCard({
       </div>
 
       {/* Textos abaixo da imagem: nome do dublador e associação com o personagem */}
-      <div className="flex min-h-[64px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
+      <div className="flex min-h-[58px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
         <p
           title={item.vaName}
           className="line-clamp-2 min-w-0 break-words font-display text-[13px] font-bold leading-snug text-white transition-colors [@media(hover:hover)]:group-hover:text-purple-200 sm:text-sm"
@@ -6845,7 +6845,7 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
   } = useProgressiveRail({
     railRef,
     totalCount: allItems.length,
-    itemStridePx: 166,
+    itemStridePx: 150,
     isMobile,
     resetKey: `${animeId}-staff`,
   });
@@ -7062,7 +7062,7 @@ const StaffCard = memo(function StaffCard({
         }
       }}
       className={cn(
-        "group relative flex w-[148px] sm:w-[158px] md:w-[170px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%_-_13px)_0,100%_13px,100%_calc(100%_-_13px),calc(100%_-_13px)_100%,13px_100%,0_calc(100%_-_13px))]  [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
+        "group relative flex w-[132px] sm:w-[142px] md:w-[150px] shrink-0 flex-col overflow-hidden border border-purple-500/45 bg-gradient-to-b from-[#171126] via-[#100d1b] to-[#090811] shadow-[0_10px_28px_rgba(0,0,0,0.28)] [clip-path:polygon(0_13px,13px_0,calc(100%_-_13px)_0,100%_13px,100%_calc(100%_-_13px),calc(100%_-_13px)_100%,13px_100%,0_calc(100%_-_13px))]  [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow,background-color] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] cursor-pointer text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
         isSelected &&
           "border-purple-500/80 ring-2 ring-purple-500/90 shadow-[0_0_20px_rgba(168,85,247,0.35)] bg-[#141026]",
       )}
@@ -7125,7 +7125,7 @@ const StaffCard = memo(function StaffCard({
       </div>
 
       {/* Textos abaixo da imagem protegidos com min-w-0 e flexbox */}
-      <div className="flex min-h-[64px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
+      <div className="flex min-h-[58px] flex-1 flex-col justify-between p-2.5 sm:p-3 min-w-0">
         <div className="min-w-0">
           <p
             title={roleText}
