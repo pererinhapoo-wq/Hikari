@@ -143,7 +143,6 @@ import {
 } from "@/lib/public-visibility";
 
 const TENRAI = "https://api.tenrai.org/v1";
-const KITSU = "https://kitsu.io/api/edge";
 
 const loadPublicVisibilityServer = createServerOnlyFn(() =>
   import("@/lib/public-visibility-server"),
@@ -3643,7 +3642,8 @@ async function fetchAniCreditsByTitle(
 async function fetchKitsuMappings(
   kitsuId: number,
 ): Promise<{ anilistId?: number; malId?: number }> {
-  if (!Number.isFinite(kitsuId) || kitsuId <= 0) return {};
+  void kitsuId;
+  return {};
 
   // Direct public Kitsu API request. No shared cache or persistence.
   const json = await kitsuFetch<{
@@ -3966,6 +3966,9 @@ async function fetchKitsuEpisodesForAniMedia(
 async function fetchKitsuCreditsDirect(
   kitsuId: number,
 ): Promise<AnimeCreditsResult | null> {
+  void kitsuId;
+  return null;
+
   if (!Number.isFinite(kitsuId) || kitsuId <= 0) {
     return null;
   }
@@ -6190,14 +6193,14 @@ function filterTodayScheduleByDayKey(
 
 export const fetchTodaySchedule = createServerFn({
   method: "GET",
-}).handler(async (): Promise<SlimAnime[] | null> =>
+}).handler(async (): Promise<SlimAnime[]> =>
   traceServerFn("fetchTodaySchedule", async () => {
     try {
-      const { fetchTodayScheduleFromTaizen } = await import("@/lib/taizen-calendar.server");
-      return await fetchTodayScheduleFromTaizen();
+      const { getTodayScheduleFromDbAndRedis } = await import("@/lib/calendar-schedule.server");
+      return await getTodayScheduleFromDbAndRedis();
     } catch (err) {
-      console.error("[Hikari] Falha ao consultar programação de hoje na Taizen:", err);
-      return null;
+      console.error("[Hikari] Falha ao consultar programação local de hoje:", err);
+      return [];
     }
   }),
 );
@@ -6371,22 +6374,8 @@ async function _fetchHomeFromJikan(): Promise<HomeCatalog> {
   };
 }
 
-async function kitsuFetch<T>(path: string): Promise<T> {
-  const url = path.startsWith("http") ? path : `${KITSU}${path}`;
-  const res = await fetch(url, {
-    headers: {
-      Accept: "application/vnd.api+json",
-      "Content-Type": "application/vnd.api+json",
-      "User-Agent": "Hikari/1.0 (anime catalog)",
-    },
-    signal: AbortSignal.timeout(5000),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Kitsu indisponível (${res.status})`);
-  }
-
-  return (await res.json()) as T;
+async function kitsuFetch<T>(_path: string): Promise<T> {
+  throw new Error("A API pública do Kitsu está desativada no Hikari.");
 }
 
 type KitsuAnimeItem = {
@@ -6678,17 +6667,17 @@ export const fetchHomeCatalog =
 
       // Só consulta Kitsu quando o cache da Home realmente precisa ser reconstruído.
       // EmAlta é derivado do mesmo catálogo para evitar uma segunda chamada externa.
-      const taizenTodayPromise = import("@/lib/taizen-calendar.server")
-        .then((m) => m.fetchTodayScheduleFromTaizen())
+      const localTodayPromise = import("@/lib/calendar-schedule.server")
+        .then((m) => m.getTodayScheduleFromDbAndRedis())
         .catch((err) => {
           console.warn(
-            "[Hikari] Falha ao consultar episódios de hoje na Taizen:",
+            "[Hikari] Falha ao consultar episódios de hoje no banco local:",
             err instanceof Error ? err.message : err,
           );
           return [] as SlimAnime[];
         });
 
-      const [rawCatalog, taizenTodaySchedule, sharedVisCtx] = await Promise.all([
+      const [rawCatalog, localTodaySchedule, sharedVisCtx] = await Promise.all([
         withCache<HomeCatalog>(
           key,
           async () => {
@@ -6723,7 +6712,7 @@ export const fetchHomeCatalog =
             cacheFallback: false,
           },
         ),
-        taizenTodayPromise,
+        localTodayPromise,
         visCtxPromise,
       ]);
 
@@ -6738,7 +6727,7 @@ export const fetchHomeCatalog =
         .then(([m]) =>
           m.getHomeHeroItems(Date.now(), {
             trendingItems: emAltaItems,
-            calendarItems: taizenTodaySchedule,
+            calendarItems: localTodaySchedule,
           }),
         )
         .catch((err) => {
@@ -6749,8 +6738,8 @@ export const fetchHomeCatalog =
           return [] as SlimAnime[];
         });
 
-      // A programação de hoje vem exclusivamente da agenda publicada pela Taizen.
-      const resolvedToday = taizenTodaySchedule;
+      // A programação de hoje vem exclusivamente da agenda local do Hikari.
+      const resolvedToday = localTodaySchedule;
 
       const catalog: HomeCatalog = {
         ...rawCatalog,
@@ -6781,7 +6770,7 @@ export const fetchHomeCatalog =
         });
         return {
           ...overlaid,
-          todaySchedule: taizenTodaySchedule,
+          todaySchedule: localTodaySchedule,
           ...(heroItems.length > 0 ? { heroItems } : {}),
           emAltaItems,
         };
@@ -6797,7 +6786,7 @@ export const fetchHomeCatalog =
         });
         return {
           ...catalog,
-          todaySchedule: taizenTodaySchedule,
+          todaySchedule: localTodaySchedule,
           trending: filterPublicAnimes(catalog.trending, sharedVisCtx),
           popular: filterPublicAnimes(catalog.popular, sharedVisCtx),
           top: filterPublicAnimes(catalog.top, sharedVisCtx),
