@@ -6,7 +6,7 @@ import {
 } from "@/lib/security/adaptive-gate.server";
 
 const MAX_REDIRECTS = 3;
-const UPSTREAM_TIMEOUT_MS = 15000;
+const UPSTREAM_TIMEOUT_MS = 30000;
 const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024; // 2 MB
 
 const PROXY_USER_AGENT =
