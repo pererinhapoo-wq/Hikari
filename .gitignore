@@ -1,5 +1,6 @@
 # Local Netlify folder
 .netlify
 .vercel/
+.wrangler/
 node-compile-cache/
 node_modules
