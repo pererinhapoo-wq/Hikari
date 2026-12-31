@@ -23,9 +23,9 @@ describe("ElizabethHikariPlayerBanner", () => {
     assert.match(html, /rel="noopener noreferrer"/);
     assert.match(
       html,
-      /\/assets\/aistudio\/file_000000006650820e9806dd0a131836b5_fa589477\.png/,
+      /\/assets\/hikari-watch-banner-1376\.webp/,
     );
-    assert.match(html, /width="1672" height="941"/);
+    assert.match(html, /width="1376" height="768"/);
     assert.doesNotMatch(html, /hikari-ep-banner-/);
     assert.doesNotMatch(
       html,
@@ -66,7 +66,7 @@ describe("ElizabethHikariPlayerBanner", () => {
     assert.doesNotMatch(html, /https:\/\/hikari-player-2\.vercel\.app/);
     assert.match(
       html,
-      /\/assets\/aistudio\/file_000000006650820e9806dd0a131836b5_fa589477\.png/,
+      /\/assets\/hikari-watch-banner-1376\.webp/,
     );
     assert.match(
       html,

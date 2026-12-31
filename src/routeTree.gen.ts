@@ -73,6 +73,7 @@ import { Route as ApiAdminCatalogImportRouteImport } from './routes/api/admin/ca
 import { Route as ApiAdminCatalogSeasonRouteImport } from './routes/api/admin/catalog-season'
 import { Route as ApiAdminCommentReportsRouteImport } from './routes/api/admin/comment-reports'
 import { Route as ApiAdminCommentsRouteImport } from './routes/api/admin/comments'
+import { Route as ApiAdminEpisodeDbHealthRouteImport } from './routes/api/admin/episode-db-health'
 import { Route as ApiAdminHealthRouteImport } from './routes/api/admin/health'
 import { Route as ApiAdminImagesRouteImport } from './routes/api/admin/images'
 import { Route as ApiAdminKitsuImageSearchRouteImport } from './routes/api/admin/kitsu-image-search'
@@ -425,6 +426,11 @@ const ApiAdminCommentsRoute = ApiAdminCommentsRouteImport.update({
   path: '/api/admin/comments',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiAdminEpisodeDbHealthRoute = ApiAdminEpisodeDbHealthRouteImport.update({
+  id: '/api/admin/episode-db-health',
+  path: '/api/admin/episode-db-health',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiAdminHealthRoute = ApiAdminHealthRouteImport.update({
   id: '/api/admin/health',
   path: '/api/admin/health',
@@ -646,6 +652,7 @@ export interface FileRoutesByFullPath {
   '/api/admin/catalog-season': typeof ApiAdminCatalogSeasonRoute
   '/api/admin/comment-reports': typeof ApiAdminCommentReportsRoute
   '/api/admin/comments': typeof ApiAdminCommentsRoute
+  '/api/admin/episode-db-health': typeof ApiAdminEpisodeDbHealthRoute
   '/api/admin/health': typeof ApiAdminHealthRoute
   '/api/admin/images': typeof ApiAdminImagesRoute
   '/api/admin/kitsu-image-search': typeof ApiAdminKitsuImageSearchRoute
@@ -741,6 +748,7 @@ export interface FileRoutesByTo {
   '/api/admin/catalog-season': typeof ApiAdminCatalogSeasonRoute
   '/api/admin/comment-reports': typeof ApiAdminCommentReportsRoute
   '/api/admin/comments': typeof ApiAdminCommentsRoute
+  '/api/admin/episode-db-health': typeof ApiAdminEpisodeDbHealthRoute
   '/api/admin/health': typeof ApiAdminHealthRoute
   '/api/admin/images': typeof ApiAdminImagesRoute
   '/api/admin/kitsu-image-search': typeof ApiAdminKitsuImageSearchRoute
@@ -838,6 +846,7 @@ export interface FileRoutesById {
   '/api/admin/catalog-season': typeof ApiAdminCatalogSeasonRoute
   '/api/admin/comment-reports': typeof ApiAdminCommentReportsRoute
   '/api/admin/comments': typeof ApiAdminCommentsRoute
+  '/api/admin/episode-db-health': typeof ApiAdminEpisodeDbHealthRoute
   '/api/admin/health': typeof ApiAdminHealthRoute
   '/api/admin/images': typeof ApiAdminImagesRoute
   '/api/admin/kitsu-image-search': typeof ApiAdminKitsuImageSearchRoute
@@ -936,6 +945,7 @@ export interface FileRouteTypes {
     | '/api/admin/catalog-season'
     | '/api/admin/comment-reports'
     | '/api/admin/comments'
+    | '/api/admin/episode-db-health'
     | '/api/admin/health'
     | '/api/admin/images'
     | '/api/admin/kitsu-image-search'
@@ -1031,6 +1041,7 @@ export interface FileRouteTypes {
     | '/api/admin/catalog-season'
     | '/api/admin/comment-reports'
     | '/api/admin/comments'
+    | '/api/admin/episode-db-health'
     | '/api/admin/health'
     | '/api/admin/images'
     | '/api/admin/kitsu-image-search'
@@ -1127,6 +1138,7 @@ export interface FileRouteTypes {
     | '/api/admin/catalog-season'
     | '/api/admin/comment-reports'
     | '/api/admin/comments'
+    | '/api/admin/episode-db-health'
     | '/api/admin/health'
     | '/api/admin/images'
     | '/api/admin/kitsu-image-search'
@@ -1209,6 +1221,7 @@ export interface RootRouteChildren {
   ApiAdminCatalogSeasonRoute: typeof ApiAdminCatalogSeasonRoute
   ApiAdminCommentReportsRoute: typeof ApiAdminCommentReportsRoute
   ApiAdminCommentsRoute: typeof ApiAdminCommentsRoute
+  ApiAdminEpisodeDbHealthRoute: typeof ApiAdminEpisodeDbHealthRoute
   ApiAdminHealthRoute: typeof ApiAdminHealthRoute
   ApiAdminImagesRoute: typeof ApiAdminImagesRoute
   ApiAdminKitsuImageSearchRoute: typeof ApiAdminKitsuImageSearchRoute
@@ -1686,6 +1699,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAdminCommentsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/admin/episode-db-health': {
+      id: '/api/admin/episode-db-health'
+      path: '/api/admin/episode-db-health'
+      fullPath: '/api/admin/episode-db-health'
+      preLoaderRoute: typeof ApiAdminEpisodeDbHealthRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/admin/health': {
       id: '/api/admin/health'
       path: '/api/admin/health'
@@ -2007,6 +2027,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAdminCatalogSeasonRoute: ApiAdminCatalogSeasonRoute,
   ApiAdminCommentReportsRoute: ApiAdminCommentReportsRoute,
   ApiAdminCommentsRoute: ApiAdminCommentsRoute,
+  ApiAdminEpisodeDbHealthRoute: ApiAdminEpisodeDbHealthRoute,
   ApiAdminHealthRoute: ApiAdminHealthRoute,
   ApiAdminImagesRoute: ApiAdminImagesRoute,
   ApiAdminKitsuImageSearchRoute: ApiAdminKitsuImageSearchRoute,

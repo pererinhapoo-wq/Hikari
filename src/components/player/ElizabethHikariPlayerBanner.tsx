@@ -4,9 +4,9 @@ import { buildHikariPlayerEpisodeUrl } from "@/lib/hikari-player";
 import { cn } from "@/lib/utils";
 
 export const ELIZABETH_PLAYER_BANNER_IMAGE =
-  "/assets/aistudio/file_000000006650820e9806dd0a131836b5_fa589477.png" as const;
+  "/assets/hikari-watch-banner-1376.webp" as const;
 export const ELIZABETH_PLAYER_BANNER_WEBP_SRCSET =
-  "/assets/elizabeth-hikari-player-banner-640.webp 640w, /assets/elizabeth-hikari-player-banner-1112.webp 1112w, /assets/elizabeth-hikari-player-banner-1672.webp 1672w" as const;
+  "/assets/hikari-watch-banner-640.webp 640w, /assets/hikari-watch-banner-1112.webp 1112w, /assets/hikari-watch-banner-1376.webp 1376w" as const;
 
 export interface ElizabethHikariPlayerBannerProps {
   animeTitle: string;
@@ -56,11 +56,11 @@ export function ElizabethHikariPlayerBanner({
     : `Episódio ${episodeNumber}`;
 
   const altText = isClickable
-    ? `Banner promocional da Elizabeth convidando para assistir ${animeTitle} (${episodeLabel}) no Hikari Player`
-    : `Banner promocional da Elizabeth para ${animeTitle} (${episodeLabel}) — episódio ainda não disponível no Hikari Player`;
+    ? `Clique para assistir ${animeTitle} (${episodeLabel}) no Hikari Player`
+    : `${animeTitle} (${episodeLabel}) — episódio ainda não disponível no Hikari Player`;
 
   const bannerStage = (
-    <div className="relative aspect-[1672/941] w-full overflow-hidden bg-[#08070d]">
+    <div className="relative aspect-[1376/768] w-full overflow-hidden bg-[#08070d]">
       {!imageFailed ? (
         <picture>
           {imageWebpSrcSet ? (
@@ -73,14 +73,14 @@ export function ElizabethHikariPlayerBanner({
           <img
             src={imageSrc}
             alt={altText}
-            width={1672}
-            height={941}
+            width={1376}
+            height={768}
             loading="eager"
             fetchPriority="high"
             decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setImageFailed(true)}
-            className="block size-full object-contain select-none"
+            className="block size-full object-cover object-center select-none"
           />
         </picture>
       ) : (
