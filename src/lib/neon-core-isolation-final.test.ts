@@ -138,7 +138,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       if (file === "src/lib/storage/blob-cleanup.server.ts") {
         assert.doesNotMatch(
           content,
-          /\\bgetSql\\b|isLegacyCoreDisabled/,
+          /\bgetSql\b|isLegacyCoreDisabled/,
           "blob cleanup must never connect to legacy CORE",
         );
         for (const source of [
