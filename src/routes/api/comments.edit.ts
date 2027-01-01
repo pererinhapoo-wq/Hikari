@@ -270,7 +270,7 @@ export async function handlePostCommentsEdit(
         await deps.deleteCommentTree(
           commentsSql as Sql,
           commentId,
-          { coreSql: (adminSql ?? undefined) as Sql, del: deps.del, token: deps.token },
+          { adminSql: (adminSql ?? undefined) as Sql, del: deps.del, token: deps.token },
         );
       } else {
         await deleteCommentTreeAndCleanupBlobs(
