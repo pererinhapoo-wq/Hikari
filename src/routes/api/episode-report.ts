@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import {
   assertSameSiteRequest,
@@ -29,7 +30,7 @@ const NO_STORE_HEADERS = {
 export interface EpisodeReportRouteDeps {
   assertSameSite?: () => void;
   evaluateGate?: typeof evaluateAdaptiveGate;
-  getSql?: () => Promise<Sql>;
+  getAdminSql?: () => Promise<Sql>;
   resolveUser?: typeof resolveApiUser;
   generateId?: () => string;
 }
@@ -140,47 +141,8 @@ export async function handlePostEpisodeReport(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const sql = await (deps?.getSql ?? getSql)();
-
-    // Diagnóstico pontual e temporário da conexão real de produção (sem expor credenciais)
-    try {
-      const diagRows = await sql.query<{
-        database_name: string | null;
-        current_schema: string | null;
-        search_path: string | null;
-        qualified_table: string | null;
-        unqualified_table: string | null;
-      }>(`
-        SELECT
-          current_database() AS database_name,
-          current_schema() AS current_schema,
-          current_setting('search_path') AS search_path,
-          to_regclass('public.episode_report')::text AS qualified_table,
-          to_regclass('episode_report')::text AS unqualified_table;
-      `);
-      const diagRow = Array.isArray(diagRows)
-        ? diagRows[0]
-        : (diagRows as { rows?: Array<{
-            database_name: string | null;
-            current_schema: string | null;
-            search_path: string | null;
-            qualified_table: string | null;
-            unqualified_table: string | null;
-          }> })?.rows?.[0];
-
-      console.info("[api/episode-report:diagnostic]", {
-        database_name: diagRow?.database_name ?? null,
-        current_schema: diagRow?.current_schema ?? null,
-        search_path: diagRow?.search_path ?? null,
-        qualified_table: diagRow?.qualified_table ?? null,
-        unqualified_table: diagRow?.unqualified_table ?? null,
-      });
-    } catch (diagErr) {
-      console.warn(
-        "[api/episode-report:diagnostic] Falha ao coletar diagnóstico da conexão:",
-        diagErr instanceof Error ? diagErr.message : String(diagErr),
-      );
-    }
+    // Denúncias pertencem ao HIKARI ADMIN; nunca acessar o CORE legado.
+    const sql = await (deps?.getAdminSql ?? getHikariAdminSql)();
 
     // Só consulta sessão quando há credencial plausível na requisição,
     // evitando consultas desnecessárias para visitantes anônimos.
@@ -189,7 +151,6 @@ export async function handlePostEpisodeReport(
       try {
         const apiUser = await (deps?.resolveUser ?? resolveApiUser)(
           request,
-          sql,
         );
         if (apiUser?.id && apiUser.id !== "dev-user") {
           reporterUserId = apiUser.id;
