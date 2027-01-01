@@ -1,3 +1,4 @@
+import { env as workerEnv } from "cloudflare:workers";
 import { pendingMigrations } from "../../scripts/migration-plan.mjs";
 
 /** Which database backend is active. */
@@ -21,24 +22,32 @@ export class LegacyCoreDisabledError extends DatabaseConfigurationError {
 
 export interface DbRuntimeEnv {
   DATABASE_URL?: string | undefined;
+  HYPERDRIVE?: { connectionString?: string | undefined } | undefined;
   NODE_ENV?: string | undefined;
   VERCEL_ENV?: string | undefined;
 }
 
-/** Lê a conexão PostgreSQL do CORE 1, fornecida em DATABASE_URL. */
+/** Combina variáveis locais com o binding Hyperdrive do Worker Cloudflare. */
+export function getDbRuntimeEnv(): DbRuntimeEnv {
+  const processEnv = typeof process !== "undefined" ? process.env : {};
+  const bindings = workerEnv as unknown as {
+    HYPERDRIVE?: { connectionString?: string };
+  };
+  return { ...processEnv, HYPERDRIVE: bindings.HYPERDRIVE };
+}
+
+/** CORE 1 é acessado pelo binding Hyperdrive; DATABASE_URL fica como fallback local. */
 export function readDatabaseUrl(
-  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
-    ? process.env
-    : {},
+  envObj?: DbRuntimeEnv | NodeJS.ProcessEnv,
 ): string | undefined {
-  const value = envObj.DATABASE_URL?.trim();
+  const runtimeEnv = envObj ?? getDbRuntimeEnv();
+  const hyperdriveUrl = (runtimeEnv as DbRuntimeEnv).HYPERDRIVE?.connectionString?.trim();
+  const value = hyperdriveUrl || runtimeEnv.DATABASE_URL?.trim();
   return value || undefined;
 }
 
 export function isNeonProductionEnvironment(
-  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
-    ? process.env
-    : {},
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = getDbRuntimeEnv(),
 ): boolean {
   const nodeEnv = envObj.NODE_ENV?.trim().toLowerCase();
   const vercelEnv = envObj.VERCEL_ENV?.trim().toLowerCase();
@@ -46,9 +55,7 @@ export function isNeonProductionEnvironment(
 }
 
 export function resolveDbBackend(
-  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
-    ? process.env
-    : {},
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = getDbRuntimeEnv(),
 ): {
   source: DbSource;
   databaseUrl?: string;
@@ -69,9 +76,7 @@ export function resolveDbBackend(
 }
 
 export function isLegacyCoreDisabled(
-  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
-    ? process.env
-    : {},
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = getDbRuntimeEnv(),
 ): boolean {
   return resolveDbBackend(envObj).source === "disabled";
 }
@@ -83,9 +88,7 @@ export function isLegacyCoreDisabled(
  */
 export function assertLegacyCoreEnabled(
   featureLabel?: string,
-  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
-    ? process.env
-    : {},
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = getDbRuntimeEnv(),
 ): void {
   if (isLegacyCoreDisabled(envObj)) {
     const label = featureLabel?.trim();
@@ -144,7 +147,6 @@ export interface Sql {
 const globalRef = globalThis as typeof globalThis & {
   __pgliteInstance__?: Promise<import("@electric-sql/pglite").PGlite>;
   __pgliteMigrateChain__?: Promise<void>;
-  __core1PgPool__?: { url: string; pool: import("pg").Pool };
 };
 
 /**
@@ -326,27 +328,20 @@ async function createSql(
   backend: ReturnType<typeof resolveDbBackend>,
 ): Promise<Sql> {
   if (backend.source === "neon" && backend.databaseUrl) {
-    const current = globalRef.__core1PgPool__;
-    if (!current || current.url !== backend.databaseUrl) {
-      const { Pool, types } = await import("pg");
-      types.setTypeParser(OID_INT8, Number);
-      types.setTypeParser(OID_DATE, identity);
-      types.setTypeParser(OID_INTERVAL, identity);
-      const pool = new Pool({
-        connectionString: backend.databaseUrl,
-        max: 2,
-        connectionTimeoutMillis: 5000,
-        idleTimeoutMillis: 30000,
-      });
-      pool.on("error", (err) => {
-        console.warn("[db:core1] Erro inesperado em cliente PostgreSQL ocioso:", err?.message || err);
-      });
-      globalRef.__core1PgPool__ = { url: backend.databaseUrl, pool };
-    }
-    const pool = globalRef.__core1PgPool__!.pool;
+    const { Client, types } = await import("pg");
+    types.setTypeParser(OID_INT8, Number);
+    types.setTypeParser(OID_DATE, identity);
+    types.setTypeParser(OID_INTERVAL, identity);
+    // Hyperdrive gerencia o pool de origem; cada query usa um Client efêmero no Worker.
     return toSql(async <T>(text: string, params: unknown[]) => {
-      const result = await pool.query(text, params);
-      return result.rows as T[];
+      const client = new Client({ connectionString: backend.databaseUrl });
+      await client.connect();
+      try {
+        const result = await client.query(text, params);
+        return result.rows as T[];
+      } finally {
+        await client.end();
+      }
     });
   }
   if (backend.source === "pglite") return createPgliteSql();
@@ -410,11 +405,13 @@ export async function withTransaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T
     throw new Error("@/lib/db is server-only — call withTransaction() on the server.");
   }
   const backend = resolveDbBackend();
-  if (backend.source === "neon") {
-    await getSql();
-    const pool = globalRef.__core1PgPool__?.pool;
-    if (!pool) throw new Error("Pool PostgreSQL CORE 1 não inicializado.");
-    const client = await pool.connect();
+  if (backend.source === "neon" && backend.databaseUrl) {
+    const { Client, types } = await import("pg");
+    types.setTypeParser(OID_INT8, Number);
+    types.setTypeParser(OID_DATE, identity);
+    types.setTypeParser(OID_INTERVAL, identity);
+    const client = new Client({ connectionString: backend.databaseUrl });
+    await client.connect();
     try {
       await client.query("BEGIN");
       const txSql = toSql(async <R>(text: string, params: unknown[]) => {
@@ -428,7 +425,7 @@ export async function withTransaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T
       try { await client.query("ROLLBACK"); } catch { /* rollback best-effort */ }
       throw err;
     } finally {
-      client.release();
+      await client.end();
     }
   }
   if (backend.source !== "pglite") throw new LegacyCoreDisabledError();
