@@ -361,6 +361,7 @@ function AdminEditor() {
   const dirtyEpisodeIdsRef = useRef<Set<string>>(new Set());
   const explicitUserDirtyEpisodeIdsRef = useRef<Set<string>>(new Set());
   const pendingKitsuEntitiesImportRef = useRef<number | null>(null);
+  const pendingKitsuCatalogImportRef = useRef(false);
   const dirtyMediaRef = useRef<{ cover: boolean; banner: boolean }>({
     cover: false,
     banner: false,
@@ -2173,12 +2174,15 @@ function AdminEditor() {
       };
       const showInRecentSeqAtSubmit = showInRecentEditSeqRef.current;
       const shouldSendShowInRecent = dirtyShowInRecentRef.current;
-      const savePayload = buildAdminCatalogAnimeSavePayload(
-        sanitizedSaveInput,
-        dirtyMediaRef.current,
-        false,
-        shouldSendShowInRecent,
-      );
+      const savePayload = {
+        ...buildAdminCatalogAnimeSavePayload(
+          sanitizedSaveInput,
+          dirtyMediaRef.current,
+          false,
+          shouldSendShowInRecent,
+        ),
+        kitsuCatalogImport: pendingKitsuCatalogImportRef.current,
+      };
       const shouldSendCover = savePayload.coverExplicitlyEdited;
       const shouldSendBanner = savePayload.bannerExplicitlyEdited;
 
@@ -2191,6 +2195,7 @@ function AdminEditor() {
 
       if (res.ok) {
         metadataSavedOnServer = true;
+        pendingKitsuCatalogImportRef.current = false;
         dirtyMediaRef.current = { cover: false, banner: false };
         const showInRecentEditedDuringRequest =
           showInRecentEditSeqRef.current !== showInRecentSeqAtSubmit;
@@ -3420,6 +3425,7 @@ function AdminEditor() {
           onChange={set}
           onImportAnime={(anime) => {
             pendingKitsuEntitiesImportRef.current = anime.kitsuId;
+            pendingKitsuCatalogImportRef.current = id === "new";
             setForm((current) => current ? {
               ...current,
               kitsuId: anime.kitsuId,
