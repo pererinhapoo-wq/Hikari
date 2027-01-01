@@ -207,9 +207,9 @@ async function createPureHikariCatalogDb(): Promise<Client> {
 
 /**
  * Schema fiel a "hikari-episodes" split (conforme scripts/provision-turso-split.ts):
- * - migrations v1..v3 (5 tabelas: _turso_migrations, catalog_season, catalog_episode, episode_sources, turso_sync_state)
+ * - migrations v1..v4 (5 tabelas: _turso_migrations, catalog_season, catalog_episode, episode_sources, turso_sync_state)
  * - 10 índices
- * - SEM colunas thumbnail e hikari_player_episode_id
+ * - COM thumbnail; SEM hikari_player_episode_id
  * - SEM tabela catalog_anime, SEM FK para catalog_anime, SEM FTS5
  * - COM videoUrl..videoUrl5
  */
@@ -542,7 +542,7 @@ test("plano offline aplica migration incremental da thumbnail somente em hikari-
   const thumbnailMigration = plan.episodes.find((migration) => migration.version === 4);
   assert.equal(thumbnailMigration?.name, "0004_turso_episodes_thumbnail");
   assert.deepEqual(thumbnailMigration?.statements, ['ALTER TABLE "catalog_episode" ADD COLUMN "thumbnail" TEXT']);
-  assert.equal(plan.catalog.some((migration) => migration.version === 4), false);
+  assert.equal(plan.catalog.some((migration) => migration.name === "0004_turso_episodes_thumbnail"), false);
 });
 test("hikari-episodes split (v1..v4, com thumbnail e sem hikari_player_episode_id/catalog_anime/FTS5) passa readiness e schema inspect", async () => {
   resetTursoCatalogReadinessCacheForTests();
