@@ -2,9 +2,10 @@ import { del as vercelBlobDel, list as vercelBlobList } from "@vercel/blob";
 import type { Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getProfileSql } from "@/lib/profile-db";
+import { getEpisodeSql } from "@/lib/episode-db";
 import { getCore2Sql } from "@/lib/core2-db";
 import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
-import { executeTursoCatalogPrimaryQuery, executeTursoEpisodesQuery } from "@/lib/turso-catalog";
+import { executeTursoCatalogPrimaryQuery, executeTursoEpisodesQuery, executeTursoPublicReadQuery } from "@/lib/turso-catalog";
 import { executeTursoEntitiesQuery } from "@/lib/turso-entities";
 import {
   assertCommentsWritesAllowed,
@@ -54,6 +55,8 @@ export interface BlobReferenceSourceOptions {
   catalogQuery?: ReferenceQuery;
   episodesQuery?: ReferenceQuery;
   entitiesQuery?: ReferenceQuery;
+  publicReadQuery?: ReferenceQuery;
+  episodeSql?: SqlExecutor;
   /** Compatibilidade para rotas antigas que injetavam o cliente HIKARI ADMIN como coreSql. */
   coreSql?: SqlExecutor;
 }
@@ -292,6 +295,14 @@ const CATALOG_REFERENCE_COLUMNS: ReferenceColumn[] = [
 ];
 const EPISODE_REFERENCE_COLUMNS: ReferenceColumn[] = [
   { source: "catalog_episode.thumbnail", table: "catalog_episode", expression: '"thumbnail"' },
+  { source: "episode_sources.img_url", table: "episode_sources", expression: '"img_url"' },
+];
+const NEON_EPISODE_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "catalog_episode.thumbnail", table: "catalog_episode", expression: '"thumbnail"' },
+];
+const PUBLIC_READ_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "public_anime_projection.cover", table: "public_anime_projection", expression: '"cover"' },
+  { source: "public_anime_projection.banner", table: "public_anime_projection", expression: '"banner"' },
 ];
 const ENTITY_REFERENCE_COLUMNS: ReferenceColumn[] = [
   { source: "catalog_character.imageUrl", table: "catalog_character", expression: '"imageUrl"' },
@@ -369,9 +380,11 @@ async function loadImageReferenceRows(
   const core2Sql = options.core2Sql ?? await getCore2Sql();
   const commentsSql = options.commentsSql ?? await getCommentsSql();
   const profileSql = options.profileSql ?? await getProfileSql();
+  const episodeSql = options.episodeSql ?? await getEpisodeSql();
   const catalogQuery = options.catalogQuery ?? (async (statement, args) => executeTursoCatalogPrimaryQuery(statement, args as never));
   const episodesQuery = options.episodesQuery ?? (async (statement, args) => executeTursoEpisodesQuery(statement, args as never));
   const entitiesQuery = options.entitiesQuery ?? (async (statement, args) => executeTursoEntitiesQuery(statement, args as never));
+  const publicReadQuery = options.publicReadQuery ?? (async (statement, args) => executeTursoPublicReadQuery(statement, args as never));
 
   const results = await Promise.all([
     readPostgresReferences(core2Sql, CORE2_REFERENCE_COLUMNS, candidateUrls),
@@ -379,6 +392,8 @@ async function loadImageReferenceRows(
     readTursoReferences(catalogQuery, CATALOG_REFERENCE_COLUMNS, candidateUrls),
     readTursoReferences(episodesQuery, EPISODE_REFERENCE_COLUMNS, candidateUrls),
     readTursoReferences(entitiesQuery, ENTITY_REFERENCE_COLUMNS, candidateUrls),
+    readTursoReferences(publicReadQuery, PUBLIC_READ_REFERENCE_COLUMNS, candidateUrls),
+    readPostgresReferences(episodeSql, NEON_EPISODE_REFERENCE_COLUMNS, candidateUrls),
     readPostgresReferences(commentsSql, COMMENT_REFERENCE_COLUMNS, candidateUrls),
     readPostgresReferences(profileSql, PROFILE_REFERENCE_COLUMNS, candidateUrls),
   ]);
