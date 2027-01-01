@@ -1,9 +1,10 @@
-import type { Sql } from "@/lib/db";
+import { getDbRuntimeEnv, type Sql } from "@/lib/db";
 
 export interface HikariAdminDatabaseEnv {
   HIKARI_ADMIN_DB_ENABLED?: string;
   HIKARI_ADMIN_DATABASE_URL?: string;
   DATABASE_URL?: string;
+  HYPERDRIVE?: { connectionString?: string };
 }
 
 export class HikariAdminDatabaseConfigurationError extends Error {
@@ -14,7 +15,7 @@ export class HikariAdminDatabaseConfigurationError extends Error {
 }
 
 export function resolveHikariAdminDatabaseUrl(
-  env: HikariAdminDatabaseEnv = typeof process !== "undefined" ? process.env : {},
+  env: HikariAdminDatabaseEnv = getDbRuntimeEnv(),
 ): string {
   if (env.HIKARI_ADMIN_DB_ENABLED?.trim().toLowerCase() !== "true") {
     throw new HikariAdminDatabaseConfigurationError(
@@ -22,10 +23,12 @@ export function resolveHikariAdminDatabaseUrl(
     );
   }
 
-  const url = env.HIKARI_ADMIN_DATABASE_URL?.trim();
+  // In Cloudflare, all administrative PostgreSQL writes share CORE 1 via Hyperdrive.
+  // Keep the explicit admin enablement gate; local development retains its own URL.
+  const url = env.HYPERDRIVE?.connectionString?.trim() || env.HIKARI_ADMIN_DATABASE_URL?.trim();
   if (!url) {
     throw new HikariAdminDatabaseConfigurationError(
-      "HIKARI_ADMIN_DATABASE_URL não está configurada.",
+      "HIKARI_ADMIN_DATABASE_URL/CORE 1 Hyperdrive não está configurado.",
     );
   }
 
