@@ -1561,12 +1561,22 @@ export async function buildLocalAnimeFromDb(
       return null;
     }
 
-    const { getTursoPublishedEpisodesByCanonicalAnimeId } = await import(
-      "@/lib/turso-catalog-read.server"
-    );
-    const episodeData = await getTursoPublishedEpisodesByCanonicalAnimeId(
-      row.id,
-    );
+    // Episódios Turso são opcionais: uma falha nessa leitura não pode
+    // impedir a abertura dos detalhes do anime carregados pelo Neon CORE.
+    const episodeData = await (async () => {
+      try {
+        const { getTursoPublishedEpisodesByCanonicalAnimeId } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        return await getTursoPublishedEpisodesByCanonicalAnimeId(row.id);
+      } catch (episodeErr) {
+        console.warn(
+          "[catalog-server-overlay] Falha opcional ao carregar episódios Turso:",
+          episodeErr,
+        );
+        return { seasons: [], episodes: [] };
+      }
+    })();
     const seasonRows = episodeData.seasons;
     const episodeRows = episodeData.episodes;
 
