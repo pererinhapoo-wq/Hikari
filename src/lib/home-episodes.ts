@@ -351,7 +351,9 @@ async function queryHomePublicEpisodesFromDb(
            LEFT JOIN "catalog_anime" a_alias ON alias_id."current_id" IS NOT NULL AND a_alias."id" = alias_id."current_id"
            LEFT JOIN "catalog_season" s ON s."animeId" = e."animeId" AND s."number" = e."seasonNumber"
            WHERE e."published" = true
-             AND (a."id" IS NULL OR a."archived_at" IS NULL)
+             AND a."id" IS NOT NULL
+             AND a."archived_at" IS NULL
+             AND COALESCE(a."hidden", false) = false
              AND ${PLAYABLE_EPISODE_SQL_CONDITION}
              ${visSql}
          ),
