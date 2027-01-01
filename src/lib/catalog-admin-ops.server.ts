@@ -560,8 +560,7 @@ export async function executeAdminUpsertCatalogAnime(
          END,
          "hidden" = CASE
            WHEN $23::boolean THEN EXCLUDED."hidden"
-           WHEN "catalog_anime"."archived_at" IS NOT NULL THEN false
-           ELSE "catalog_anime"."hidden"
+           ELSE false
          END,
          "score" = CASE
            WHEN $24::boolean THEN EXCLUDED."score"
