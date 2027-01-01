@@ -24,6 +24,7 @@ import {
 } from "@/lib/turso-catalog-config";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
 import {
+  archiveTursoKitsuAnime,
   fetchTursoAdminAnimeDetail,
   saveKitsuAnimeMetadataToTurso,
   searchTursoAdminCatalog,
@@ -1180,6 +1181,65 @@ test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponí
     assert.equal(tableNames.has("catalog_episode"), false);
     assert.equal(tableNames.has("catalog_season"), false);
     assert.equal(tableNames.has("episode_sources"), false);
+  } finally {
+    catalogDb.close();
+  }
+});
+
+
+test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases", async () => {
+  const catalogDb = await createPureHikariCatalogDb();
+  try {
+    await saveKitsuAnimeMetadataToTurso(
+      {
+        id: "kitsu-77",
+        kitsuId: 77,
+        anilistId: 1777,
+        malId: 2777,
+        title: "Anime Kitsu para arquivar",
+        titleRomaji: "Anime Kitsu para arquivar",
+        format: "TV",
+        year: 2026,
+      },
+      { clientOverride: catalogDb },
+    );
+
+    const archived = await archiveTursoKitsuAnime("kitsu-77", {
+      clientOverride: catalogDb,
+    });
+    assert.deepEqual(archived, { found: true, animeId: "kitsu-77" });
+
+    const row = await catalogDb.execute({
+      sql: `SELECT "archived_at", "hidden", "anilistId", "malId", "kitsuId"
+            FROM "catalog_anime" WHERE "id" = ?`,
+      args: ["kitsu-77"],
+    });
+    assert.equal(row.rows.length, 1);
+    assert.ok(row.rows[0]?.archived_at);
+    assert.equal(Number(row.rows[0]?.hidden), 1);
+    assert.equal(row.rows[0]?.anilistId, null);
+    assert.equal(row.rows[0]?.malId, null);
+    assert.equal(row.rows[0]?.kitsuId, null);
+
+    const aliases = await catalogDb.execute({
+      sql: `SELECT "old_id", "current_id", "archived_at"
+            FROM "catalog_anime_id_alias"
+            WHERE "old_id" IN (?, ?)`,
+      args: ["kitsu-77", "77"],
+    });
+    assert.equal(aliases.rows.length, 2);
+    assert.ok(aliases.rows.every((alias) => alias.current_id === null && alias.archived_at));
+
+    const search = await searchTursoAdminCatalog(
+      { q: "anime kitsu para arquivar" },
+      { clientOverride: catalogDb },
+    );
+    assert.equal(search.length, 0);
+
+    const secondDelete = await archiveTursoKitsuAnime("kitsu-77", {
+      clientOverride: catalogDb,
+    });
+    assert.deepEqual(secondDelete, { found: false, animeId: "kitsu-77" });
   } finally {
     catalogDb.close();
   }
