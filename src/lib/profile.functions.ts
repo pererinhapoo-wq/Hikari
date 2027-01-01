@@ -1296,7 +1296,7 @@ export async function executeGetPublicProfile(
       ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ email: string | null }>),
     checkViewerAdmin && viewerUserId
-      ? profileSql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
+      ? sql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
@@ -1441,7 +1441,7 @@ export async function executeGetPublicProfileBundle(
       ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ email: string | null }>),
     checkViewerAdmin && viewerUserId
-      ? profileSql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
+      ? sql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
@@ -4281,7 +4281,7 @@ export async function executeSetUserBadge(
     sql<{ email: string | null }>`
       select "email" from "user" where "id" = ${actor.userId} limit 1
     `,
-    profileSql<{ role: string | null }>`
+    sql<{ role: string | null }>`
       select "role" from "profile" where "userId" = ${actor.userId} limit 1
     `,
   ]);
