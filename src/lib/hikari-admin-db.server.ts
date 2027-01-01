@@ -4,7 +4,6 @@ export interface HikariAdminDatabaseEnv {
   HIKARI_ADMIN_DB_ENABLED?: string;
   HIKARI_ADMIN_DATABASE_URL?: string;
   DATABASE_URL?: string;
-  HYPERDRIVE?: { connectionString?: string };
 }
 
 export class HikariAdminDatabaseConfigurationError extends Error {
@@ -23,12 +22,11 @@ export function resolveHikariAdminDatabaseUrl(
     );
   }
 
-  // In Cloudflare, all administrative PostgreSQL writes share CORE 1 via Hyperdrive.
-  // Keep the explicit admin enablement gate; local development retains its own URL.
-  const url = env.HYPERDRIVE?.connectionString?.trim() || env.HIKARI_ADMIN_DATABASE_URL?.trim();
+  // O Admin usa exclusivamente seu PostgreSQL dedicado. CORE 1/Hyperdrive não participa deste fluxo.
+  const url = env.HIKARI_ADMIN_DATABASE_URL?.trim();
   if (!url) {
     throw new HikariAdminDatabaseConfigurationError(
-      "HIKARI_ADMIN_DATABASE_URL/CORE 1 Hyperdrive não está configurado.",
+      "HIKARI_ADMIN_DATABASE_URL não está configurado.",
     );
   }
 
