@@ -222,7 +222,13 @@ async function queryHomePublicEpisodesFromDb(
   try {
     const dbStart = performance.now();
     if (!options?.sqlOverride && !isCoreCatalogDatabaseConfigured()) {
-      return { status: "empty", episodes: [], total: 0 };
+      return {
+        status: "error",
+        episodes: [],
+        total: 0,
+        errorCode: "CORE_CATALOG_DATABASE_UNCONFIGURED",
+        error: "HIKARI_CORE_CATALOG_DATABASE_URL não está configurada.",
+      };
     }
     const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
     let visCtx = options?.visCtx;
@@ -230,10 +236,13 @@ async function queryHomePublicEpisodesFromDb(
       const { getServerPublicVisibilityContext } = await import(
         "@/lib/public-visibility-server"
       );
-      visCtx = await getServerPublicVisibilityContext(undefined, {
+      const visibilitySource = options?.sqlOverride
+        ? "neon"
+        : getActiveRedisCatalogSource();
+      visCtx = await getServerPublicVisibilityContext(options?.sqlOverride, {
         redisOverride: options?.redisOverride,
-        sourceOverride: "turso",
-        allowNeonFallback: false,
+        sourceOverride: visibilitySource,
+        allowNeonFallback: visibilitySource !== "turso",
       });
     }
 
@@ -482,9 +491,6 @@ export async function executeGetHomePublicEpisodes(options?: {
     ? "neon"
     : getActiveRedisCatalogSource();
 
-  if (!options?.sqlOverride && activeSource !== "turso") {
-    return { status: "error", episodes: [], total: 0, errorCode: "LEGACY_NEON_DISABLED", error: "Episódios recentes estão temporariamente isolados do Neon legado; configure a leitura pelo Turso." };
-  }
   const cacheKey = `${activeSource}:${limit}:${offset}`;
   const redisOverride = options?.redisOverride;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
@@ -552,7 +558,11 @@ export async function executeGetHomePublicEpisodes(options?: {
         activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
+        const visCtx = await getServerPublicVisibilityContext(options?.sqlOverride, {
+          redisOverride,
+          sourceOverride: activeSource,
+          allowNeonFallback: activeSource !== "turso",
+        });
         const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = filterHomeEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: HomeEpisodesResult =
@@ -600,7 +610,11 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
+      const visCtx = await getServerPublicVisibilityContext(options?.sqlOverride, {
+        redisOverride,
+        sourceOverride: activeSource,
+        allowNeonFallback: activeSource !== "turso",
+      });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
@@ -721,7 +735,11 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: "error",
         episodes: [],
         total: 0,
-        errorCode: isTursoSchemaNotReadyError(err) ? "SCHEMA_NOT_READY" : "TURSO_QUERY_ERROR",
+        errorCode: isTursoSchemaNotReadyError(err)
+          ? "SCHEMA_NOT_READY"
+          : activeSource === "turso"
+            ? "TURSO_QUERY_ERROR"
+            : "CORE_CATALOG_QUERY_ERROR",
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {
