@@ -22,8 +22,11 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
             return Response.json({ error: "JSON inválido." }, { status: 400 });
           }
           const kitsuId = Number((body as { kitsuId?: unknown } | null)?.kitsuId);
-          if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0) {
-            return Response.json({ error: "ID Kitsu inválido." }, { status: 400 });
+          const animeId = typeof (body as { animeId?: unknown } | null)?.animeId === "string"
+            ? (body as { animeId: string }).animeId.trim()
+            : "";
+          if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0 || !animeId || animeId.length > 200) {
+            return Response.json({ error: "ID Kitsu ou ID canônico do anime inválido." }, { status: 400 });
           }
 
           const client = getTursoEntitiesClient();
@@ -76,6 +79,12 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
             productionsIncluded: productions.included,
             episodesData: [],
           });
+          // Todas as relações devem apontar para o ID efetivamente salvo no catálogo Admin.
+          bundle.animeCharacters = bundle.animeCharacters.map((relation) => ({ ...relation, animeId }));
+          bundle.voiceActors = bundle.voiceActors.map((relation) => ({ ...relation, animeId }));
+          bundle.animeStudios = bundle.animeStudios.map((relation) => ({ ...relation, animeId }));
+          bundle.animeCompanies = bundle.animeCompanies.map((relation) => ({ ...relation, animeId }));
+          bundle.staff = bundle.staff.map((relation) => ({ ...relation, animeId }));
           const statements = buildKitsuEntityStatements(bundle);
           if (statements.length === 0) {
             return Response.json({
