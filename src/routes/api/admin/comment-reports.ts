@@ -302,7 +302,7 @@ export async function handlePostAdminCommentReports(
     if (action === "delete") {
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(commentsSql, commentId, {
-          coreSql: maintenanceSql,
+          adminSql: maintenanceSql,
           del: deps.del,
           token: deps.token,
         });
