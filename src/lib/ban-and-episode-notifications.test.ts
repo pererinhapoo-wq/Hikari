@@ -79,7 +79,7 @@ async function createIsolatedSocialTestDb(): Promise<{
       const params: unknown[] = [];
       for (let i = 0; i < values.length; i++) {
         params.push(values[i]);
-        query += `${params.length}${strings[i + 1]}`;
+        query += `$${params.length}${strings[i + 1]}`;
       }
       const result = await exec.query<T>(query, params);
       return result.rows;
