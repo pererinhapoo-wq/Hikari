@@ -22,6 +22,7 @@ import {
   verifyTursoEpisodesReadiness,
 } from "@/lib/turso-catalog-config";
 import { inspectTursoCatalogSchema } from "@/lib/turso-schema.server";
+import { createOfflineFourDbSchemaPlan } from "@/lib/turso-four-db-migrations.server";
 import {
   buildTursoLocalAnimeById,
   getTursoAnimeSeasons,
@@ -234,6 +235,7 @@ async function createPureHikariEpisodesDb(): Promise<Client> {
       "seasonNumber" INTEGER NOT NULL DEFAULT 1,
       "number" INTEGER NOT NULL,
       "title" TEXT,
+      "thumbnail" TEXT,
       "duration" TEXT,
       "synopsis" TEXT,
       "videoUrl" TEXT,
@@ -304,6 +306,7 @@ async function createPureHikariEpisodesDb(): Promise<Client> {
     [1, "0001_turso_public_catalog_core"],
     [2, "0002_turso_public_catalog_indexes"],
     [3, "0003_turso_catalog_additional_indexes"],
+    [4, "0004_turso_episodes_thumbnail"],
   ] as const) {
     await db.execute({
       sql: `INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)`,
@@ -534,7 +537,14 @@ test("singleton de hikari-episodes é isolado do legado e do hikari-catalog", ()
   }
 });
 
-test("hikari-episodes split (v1..v3, sem thumbnail/hikari_player_episode_id/catalog_anime/FTS5) passa readiness e schema inspect", async () => {
+test("plano offline aplica migration incremental da thumbnail somente em hikari-episodes", () => {
+  const plan = createOfflineFourDbSchemaPlan();
+  const thumbnailMigration = plan.episodes.find((migration) => migration.version === 4);
+  assert.equal(thumbnailMigration?.name, "0004_turso_episodes_thumbnail");
+  assert.deepEqual(thumbnailMigration?.statements, ['ALTER TABLE "catalog_episode" ADD COLUMN "thumbnail" TEXT']);
+  assert.equal(plan.catalog.some((migration) => migration.version === 4), false);
+});
+test("hikari-episodes split (v1..v4, com thumbnail e sem hikari_player_episode_id/catalog_anime/FTS5) passa readiness e schema inspect", async () => {
   resetTursoCatalogReadinessCacheForTests();
   const episodesDb = await createPureHikariEpisodesDb();
   try {
@@ -543,7 +553,7 @@ test("hikari-episodes split (v1..v3, sem thumbnail/hikari_player_episode_id/cata
       bypassCache: true,
     });
     assert.equal(readiness.ready, true);
-    assert.equal(readiness.currentVersion, 3);
+    assert.equal(readiness.currentVersion, 4);
     assert.equal(readiness.latestVersion, LATEST_TURSO_EPISODES_SCHEMA_VERSION);
     assert.deepEqual(readiness.missingTables, []);
     assert.deepEqual(readiness.missingIndexes, []);
@@ -703,7 +713,7 @@ test("syncCatalogNeonToTurso bloqueia sem fallback quando TURSO_EPISODES_* está
   assert.equal(result.reason, "turso_unconfigured");
 });
 
-test("syncCatalogNeonToTurso grava season/episode/source em hikari-episodes sem thumbnail/hikari_player_episode_id, preserva videoUrl..videoUrl5 e executa delete split e recovery", async () => {
+test("syncCatalogNeonToTurso grava season/episode/source em hikari-episodes com thumbnail nullable, preserva videoUrl..videoUrl5 e executa delete split e recovery", async () => {
   const catalogDb = await createPureHikariCatalogDb();
   const episodesDb = await createPureHikariEpisodesDb();
   try {
@@ -846,7 +856,8 @@ test("syncCatalogNeonToTurso grava season/episode/source em hikari-episodes sem 
     assert.equal(String(epRows.rows[0]?.id), "solo-ep-1");
     assert.equal(String(epRows.rows[0]?.videoUrl), "https://cdn.example.com/solo/1.m3u8");
     assert.equal(String(epRows.rows[0]?.videoUrl5), "https://cdn5.example.com/solo/1.m3u8");
-    assert.equal("thumbnail" in (epRows.rows[0] as Record<string, unknown>), false);
+    assert.equal("thumbnail" in (epRows.rows[0] as Record<string, unknown>), true);
+    assert.equal(epRows.rows[0]?.thumbnail, null);
     assert.equal(
       "hikari_player_episode_id" in (epRows.rows[0] as Record<string, unknown>),
       false,
