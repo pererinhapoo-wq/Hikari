@@ -202,7 +202,7 @@ async function executeCreateNotificationInternal(
 
   try {
     if (shouldIgnoreOnConflict) {
-      const inserted = await notificationSql<{ id: string }>`
+      const inserted = await sql<{ id: string }>`
         insert into "notification" (
           "id",
           "userId",
@@ -239,7 +239,7 @@ async function executeCreateNotificationInternal(
       return { success: true, notificationId: inserted[0].id };
     }
 
-    const inserted = await notificationSql<{ id: string }>`
+    const inserted = await sql<{ id: string }>`
       insert into "notification" (
         "id",
         "userId",
