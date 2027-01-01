@@ -410,7 +410,7 @@ export async function upsertEpisodeMetadataInEpisodeDb(
        $5, $6, $7,
        false, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
      )
-     ON CONFLICT ("animeId", "seasonNumber", "number", (COALESCE("audio", ''))) DO UPDATE
+     ON CONFLICT ("animeId", "seasonNumber", "number") DO UPDATE
      SET
        "audio" = CASE
          WHEN $8::boolean THEN EXCLUDED."audio"
