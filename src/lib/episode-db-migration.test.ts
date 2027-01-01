@@ -179,6 +179,11 @@ describe("Migração para o novo Neon (HIKARI_EPISODE_DATABASE_URL)", () => {
     assert.equal(getDatabaseIdForModule("episodes"), "episodes");
     assert.equal(readEpisodeDatabaseUrl({ DATABASE_URL: "postgres://old-core" }), undefined);
     assert.equal(isEpisodeDatabaseConfigured({ DATABASE_URL: "postgres://old-core" }), false);
+    const hyperdriveEnv = {
+      HYPERDRIVE: { connectionString: "postgres://core1.hyperdrive/db" },
+    };
+    assert.equal(readEpisodeDatabaseUrl(hyperdriveEnv), "postgres://core1.hyperdrive/db");
+    assert.equal(isEpisodeDatabaseConfigured(hyperdriveEnv), true);
   });
 
   it("1. Gravação e leitura de hikariPlayerEpisodeId no novo Neon", async () => {
