@@ -1,3 +1,4 @@
+import "./lib/cloudflare-env.server";
 import handler, { createServerEntry } from "@tanstack/react-start/server-entry";
 
 import { enforceSsrResponseCacheControl } from "./lib/ssr-cache-policy";
