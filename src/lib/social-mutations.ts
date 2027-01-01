@@ -1,5 +1,5 @@
 import type { Sql } from "@/lib/db";
-import { getLegacyCoreSql } from "@/lib/db";
+import { getCore2Sql } from "@/lib/core2-db";
 import { getOperationsSql } from "@/lib/operations-db";
 import {
   assertTransactionalSocialOverride,
@@ -764,7 +764,7 @@ export async function socialFollowUser(params: {
     throw new SocialSemanticError("Você não pode seguir a si próprio.");
   }
 
-  const coreSql = params.coreSqlOverride ?? (await getLegacyCoreSql("Operações sociais (CORE legado)"));
+  const coreSql = params.coreSqlOverride ?? (await getCore2Sql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
   // 1. Fetch user existence, profile privacy/identity, and blocked user IDs concurrently in parallel
@@ -1234,7 +1234,7 @@ export async function socialUnfollowUser(params: {
     throw new SocialSemanticError("Operação inválida.");
   }
 
-  const coreSql = params.coreSqlOverride ?? (await getLegacyCoreSql("Operações sociais (CORE legado)"));
+  const coreSql = params.coreSqlOverride ?? (await getCore2Sql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
   const aggregateId = formatRelationshipAggregateId(viewerId, targetId);
@@ -1521,7 +1521,7 @@ export async function socialCancelFollowRequest(params: {
     throw new SocialSemanticError("Operação inválida.");
   }
 
-  const coreSql = params.coreSqlOverride ?? (await getLegacyCoreSql("Operações sociais (CORE legado)"));
+  const coreSql = params.coreSqlOverride ?? (await getCore2Sql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
   const aggregateId = formatRelationshipAggregateId(viewerId, targetId);
@@ -1765,7 +1765,7 @@ export async function socialAcceptFollowRequest(params: {
     throw new SocialSemanticError("Operação inválida.");
   }
 
-  const coreSql = params.coreSqlOverride ?? (await getLegacyCoreSql("Operações sociais (CORE legado)"));
+  const coreSql = params.coreSqlOverride ?? (await getCore2Sql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
   const [ownerUserRows, ownerProfile] = await Promise.all([
@@ -2043,7 +2043,7 @@ export async function socialRejectFollowRequest(params: {
     throw new SocialSemanticError("Operação inválida.");
   }
 
-  const coreSql = params.coreSqlOverride ?? (await getLegacyCoreSql("Operações sociais (CORE legado)"));
+  const coreSql = params.coreSqlOverride ?? (await getCore2Sql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
   const requesterAggId = formatRelationshipAggregateId(requesterId, ownerId);
@@ -2263,7 +2263,7 @@ export async function socialRemoveFollower(params: {
     throw new SocialSemanticError("Operação inválida.");
   }
 
-  const coreSql = params.coreSqlOverride ?? (await getLegacyCoreSql("Operações sociais (CORE legado)"));
+  const coreSql = params.coreSqlOverride ?? (await getCore2Sql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
   const followerAggId = formatRelationshipAggregateId(followerId, ownerId);
