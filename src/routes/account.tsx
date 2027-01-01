@@ -1499,6 +1499,14 @@ function AccountProfile() {
         },
       });
 
+      if (!updated || typeof updated !== "object" || typeof updated.nick !== "string") {
+        console.error("[profile:save] Server Function returned an invalid profile result", {
+          resultType: updated === null ? "null" : typeof updated,
+          hasNick: Boolean(updated && typeof updated === "object" && "nick" in updated),
+        });
+        throw new Error("O servidor não confirmou o salvamento do perfil. Tente novamente.");
+      }
+
       setProfile((prev) =>
         prev
           ? {
