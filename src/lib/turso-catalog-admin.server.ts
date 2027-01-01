@@ -128,11 +128,14 @@ export async function saveKitsuAnimeMetadataToTurso(
       : `kitsu-${kitsuId}`;
 
   const matches = await executeTursoCatalogPrimaryQuery(
-    `SELECT "id" FROM "catalog_anime"
-     WHERE "id" = ?
-        OR "kitsuId" = ?
-        OR (? IS NOT NULL AND "anilistId" = ?)
-        OR (? IS NOT NULL AND "malId" = ?)
+    `SELECT DISTINCT a."id"
+     FROM "catalog_anime" a
+     LEFT JOIN "catalog_anime_id_alias" ia ON ia."current_id" = a."id"
+     WHERE a."id" = ?
+        OR a."kitsuId" = ?
+        OR (? IS NOT NULL AND a."anilistId" = ?)
+        OR (? IS NOT NULL AND a."malId" = ?)
+        OR ia."old_id" = ?
      LIMIT 3`,
     [
       preferredId,
@@ -141,6 +144,7 @@ export async function saveKitsuAnimeMetadataToTurso(
       data.anilistId ?? null,
       data.malId ?? null,
       data.malId ?? null,
+      String(kitsuId),
     ],
     { clientOverride: client },
   );
@@ -251,6 +255,34 @@ export async function saveKitsuAnimeMetadataToTurso(
         data.score ?? null,
         countryOfOrigin,
         duplicateOfId,
+        now,
+      ],
+    });
+
+    await tx.execute({
+      sql: `INSERT INTO "catalog_anime_id_alias" (
+        "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
+        "title_norm", "format", "year", "is_dubbed", "archived_at", "updated_at"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+      ON CONFLICT("old_id") DO UPDATE SET
+        "current_id" = excluded."current_id",
+        "anilist_id" = excluded."anilist_id",
+        "mal_id" = excluded."mal_id",
+        "kitsu_id" = excluded."kitsu_id",
+        "title_norm" = excluded."title_norm",
+        "format" = excluded."format",
+        "year" = excluded."year",
+        "archived_at" = NULL,
+        "updated_at" = excluded."updated_at"`,
+      args: [
+        String(kitsuId),
+        animeId,
+        data.anilistId ?? null,
+        data.malId ?? null,
+        kitsuId,
+        titleNorm,
+        data.format?.trim() || null,
+        data.year ?? null,
         now,
       ],
     });
