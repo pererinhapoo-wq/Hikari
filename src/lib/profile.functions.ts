@@ -1351,11 +1351,6 @@ export async function executeGetPublicProfile(
       ? getMutualBlockedUserIds(socialSql, row.userId, viewerUserId).catch(() => new Set<string>())
       : Promise.resolve(new Set<string>()),
   ]);
-  const coreMetaRows = [{
-    viewerEmail: viewerUserRows[0]?.email ?? null,
-    viewerRole: undefined,
-  }];
-
   let followersCount = 0;
   let followingCount = 0;
   let hasPendingRequest = false;
@@ -1388,7 +1383,6 @@ export async function executeGetPublicProfile(
 
   const meta = {
     viewerEmail: viewerUserRows[0]?.email ?? null,
-    viewerRole: undefined,
   };
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
@@ -1396,7 +1390,6 @@ export async function executeGetPublicProfile(
     canManageBadges = await isAuthorizedAdminAccount({
       userId: viewerUserId,
       email: meta?.viewerEmail ?? null,
-      profileRole: undefined,
     });
   }
 
@@ -1569,7 +1562,6 @@ export async function executeGetPublicProfileBundle(
 
   const meta = {
     viewerEmail: viewerUserRows[0]?.email ?? null,
-    viewerRole: undefined,
   };
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
