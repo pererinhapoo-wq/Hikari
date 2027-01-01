@@ -475,13 +475,6 @@ function getClientForTarget(
     return options.clientOverride;
   }
 
-  // Temporary production shutdown: the exhausted hikari-catalog-principal
-  // must not receive any site-runtime requests while a replacement is prepared.
-  // Explicit env overrides remain available to isolated scripts/tests.
-  if (target.id === "primary" && !options?.envOverride) {
-    return null;
-  }
-
   const cfg = readTursoConfigForTarget(target, options?.envOverride);
   if (!cfg.configured || !cfg.url || !cfg.authToken) {
     return null;
