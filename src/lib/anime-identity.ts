@@ -1,5 +1,6 @@
 import type { Sql } from "@/lib/db";
 import { isExternalEpisodeId } from "@/lib/episode-id";
+import { getOperationsSql } from "@/lib/operations-db";
 
 export type EpisodeHistoryEntry = {
   episodeId: string;
@@ -2345,7 +2346,7 @@ export async function resolveReregistrationTargetId(
 /**
  * Reconciles user references (`user_anime_tracking`, `user_custom_list_item`,
  * `user_favorite`, `user_episode_progress`, `user_watched_episode`, `comment`,
- * `comment_typing`, `notification`) from all `oldIds` to `canonicalId`.
+ * `comment_typing` and OPERATIONS `notification`) from all `oldIds` to `canonicalId`.
  * Safe against SQL 21000 / 23505 conflicts and CHECK constraints.
  */
 export async function reconcileAnimeIdentityReferences(
@@ -3037,7 +3038,7 @@ export async function reconcileAnimeIdentityReferences(
     }
   }
 
-  // 7. Reconcile comment, comment_typing in COMMENTS DB, and notification in CORE DB
+  // 7. Reconcile comment/comment_typing in COMMENTS and notification in OPERATIONS
   let migratedComments = 0;
   const { getCommentsSql, readCommentsDatabaseUrl } = await import(
     "@/lib/comments-db"
@@ -3093,7 +3094,8 @@ export async function reconcileAnimeIdentityReferences(
     }
   }
 
-  const notifRows = await sql<{
+  const notificationsSql = process.env.NODE_ENV === "test" ? sql : await getOperationsSql();
+  const notifRows = await notificationsSql<{
     id: string;
     animeId: string;
     episodeId: string | null;
@@ -3106,7 +3108,7 @@ export async function reconcileAnimeIdentityReferences(
   for (const n of notifRows) {
     const mappedEp = n.episodeId ? mapEpisodeId(n.episodeId) : null;
     if (n.animeId !== canonicalId || mappedEp !== n.episodeId) {
-      await sql`
+      await notificationsSql`
         UPDATE "notification"
         SET "animeId" = ${canonicalId},
             "episodeId" = ${mappedEp}
