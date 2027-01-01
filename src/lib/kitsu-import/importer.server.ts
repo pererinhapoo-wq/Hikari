@@ -453,7 +453,29 @@ function buildCatalogStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         "hidden" = "catalog_anime"."hidden",
         "score" = COALESCE("catalog_anime"."score", excluded."score"),
         "popularity" = COALESCE("catalog_anime"."popularity", excluded."popularity"),
-        "updatedAt" = excluded."updatedAt"`,
+        "updatedAt" = excluded."updatedAt"
+      WHERE
+        (NULLIF(trim("catalog_anime"."title"), '') IS NULL AND NULLIF(trim(excluded."title"), '') IS NOT NULL)
+        OR ("catalog_anime"."anilistId" IS NULL AND excluded."anilistId" IS NOT NULL)
+        OR ("catalog_anime"."malId" IS NULL AND excluded."malId" IS NOT NULL)
+        OR ("catalog_anime"."kitsuId" IS NULL AND excluded."kitsuId" IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."titleRomaji"), '') IS NULL AND NULLIF(trim(excluded."titleRomaji"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."titleEnglish"), '') IS NULL AND NULLIF(trim(excluded."titleEnglish"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."titleNative"), '') IS NULL AND NULLIF(trim(excluded."titleNative"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."cover"), '') IS NULL AND NULLIF(trim(excluded."cover"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."banner"), '') IS NULL AND NULLIF(trim(excluded."banner"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."synopsis"), '') IS NULL AND NULLIF(trim(excluded."synopsis"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."format"), '') IS NULL AND NULLIF(trim(excluded."format"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."status"), '') IS NULL AND NULLIF(trim(excluded."status"), '') IS NOT NULL)
+        OR ("catalog_anime"."episodesCount" IS NULL AND excluded."episodesCount" IS NOT NULL)
+        OR ("catalog_anime"."year" IS NULL AND excluded."year" IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."season"), '') IS NULL AND NULLIF(trim(excluded."season"), '') IS NOT NULL)
+        OR ("catalog_anime"."genres" IS NULL OR trim("catalog_anime"."genres") IN ('', '[]'))
+        OR (NULLIF(trim("catalog_anime"."trailerId"), '') IS NULL AND NULLIF(trim(excluded."trailerId"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."title_norm"), '') IS NULL AND NULLIF(trim(excluded."title_norm"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_anime"."search_blob"), '') IS NULL AND NULLIF(trim(excluded."search_blob"), '') IS NOT NULL)
+        OR ("catalog_anime"."score" IS NULL AND excluded."score" IS NOT NULL)
+        OR ("catalog_anime"."popularity" IS NULL AND excluded."popularity" IS NOT NULL)`,
       args: [
         a.id,
         a.title,
@@ -543,7 +565,12 @@ export function buildKitsuEntityStatements(bundle: MappedAnimeBundle, nowIso = n
         "nativeName" = COALESCE(NULLIF(trim("catalog_character"."nativeName"), ''), excluded."nativeName"),
         "imageUrl" = COALESCE(NULLIF(trim("catalog_character"."imageUrl"), ''), excluded."imageUrl"),
         "description" = COALESCE(NULLIF(trim("catalog_character"."description"), ''), excluded."description"),
-        "updatedAt" = excluded."updatedAt"`,
+        "updatedAt" = excluded."updatedAt"
+      WHERE
+        (NULLIF(trim("catalog_character"."name"), '') IS NULL AND NULLIF(trim(excluded."name"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_character"."nativeName"), '') IS NULL AND NULLIF(trim(excluded."nativeName"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_character"."imageUrl"), '') IS NULL AND NULLIF(trim(excluded."imageUrl"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_character"."description"), '') IS NULL AND NULLIF(trim(excluded."description"), '') IS NOT NULL)`,
       args: [ch.id, ch.name, ch.nativeName, ch.imageUrl, ch.description, nowIso, nowIso],
     });
   }
@@ -558,7 +585,12 @@ export function buildKitsuEntityStatements(bundle: MappedAnimeBundle, nowIso = n
         "nativeName" = COALESCE(NULLIF(trim("catalog_person"."nativeName"), ''), excluded."nativeName"),
         "imageUrl" = COALESCE(NULLIF(trim("catalog_person"."imageUrl"), ''), excluded."imageUrl"),
         "biography" = COALESCE(NULLIF(trim("catalog_person"."biography"), ''), excluded."biography"),
-        "updatedAt" = excluded."updatedAt"`,
+        "updatedAt" = excluded."updatedAt"
+      WHERE
+        (NULLIF(trim("catalog_person"."name"), '') IS NULL AND NULLIF(trim(excluded."name"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_person"."nativeName"), '') IS NULL AND NULLIF(trim(excluded."nativeName"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_person"."imageUrl"), '') IS NULL AND NULLIF(trim(excluded."imageUrl"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_person"."biography"), '') IS NULL AND NULLIF(trim(excluded."biography"), '') IS NOT NULL)`,
       args: [p.id, p.name, p.nativeName, p.imageUrl, p.biography, nowIso, nowIso],
     });
   }
@@ -574,7 +606,11 @@ export function buildKitsuEntityStatements(bundle: MappedAnimeBundle, nowIso = n
         "logoUrl" = COALESCE("catalog_studio"."logoUrl", excluded."logoUrl"),
         "establishedYear" = COALESCE("catalog_studio"."establishedYear", excluded."establishedYear"),
         "description" = COALESCE("catalog_studio"."description", excluded."description"),
-        "updatedAt" = excluded."updatedAt"`,
+        "updatedAt" = excluded."updatedAt"
+      WHERE
+        ("catalog_studio"."logoUrl" IS NULL AND excluded."logoUrl" IS NOT NULL)
+        OR ("catalog_studio"."establishedYear" IS NULL AND excluded."establishedYear" IS NOT NULL)
+        OR ("catalog_studio"."description" IS NULL AND excluded."description" IS NOT NULL)`,
       args: [st.id, st.name, st.logoUrl, st.establishedYear, st.description, nowIso, nowIso],
     });
   }
@@ -587,7 +623,10 @@ export function buildKitsuEntityStatements(bundle: MappedAnimeBundle, nowIso = n
       ON CONFLICT("name") DO UPDATE SET
         "logoUrl" = COALESCE("catalog_company"."logoUrl", excluded."logoUrl"),
         "website" = COALESCE("catalog_company"."website", excluded."website"),
-        "updatedAt" = excluded."updatedAt"`,
+        "updatedAt" = excluded."updatedAt"
+      WHERE
+        ("catalog_company"."logoUrl" IS NULL AND excluded."logoUrl" IS NOT NULL)
+        OR ("catalog_company"."website" IS NULL AND excluded."website" IS NOT NULL)`,
       args: [comp.id, comp.name, comp.logoUrl, comp.website, nowIso, nowIso],
     });
   }
@@ -668,7 +707,10 @@ function buildEpisodeStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT("animeId", "number") DO UPDATE SET
           "title" = COALESCE(NULLIF(trim("catalog_season"."title"), ''), excluded."title"),
-          "position" = COALESCE("catalog_season"."position", excluded."position")`,
+          "position" = COALESCE("catalog_season"."position", excluded."position")
+        WHERE
+          (NULLIF(trim("catalog_season"."title"), '') IS NULL AND NULLIF(trim(excluded."title"), '') IS NOT NULL)
+          OR ("catalog_season"."position" IS NULL AND excluded."position" IS NOT NULL)`,
       args: [season.animeId, season.number, season.title, season.position, nowIso],
     });
   }
@@ -687,7 +729,13 @@ function buildEpisodeStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         "duration" = COALESCE(NULLIF(trim("catalog_episode"."duration"), ''), excluded."duration"),
         "synopsis" = COALESCE(NULLIF(trim("catalog_episode"."synopsis"), ''), excluded."synopsis"),
         "publishedAt" = COALESCE("catalog_episode"."publishedAt", excluded."publishedAt"),
-        "updatedAt" = excluded."updatedAt"`,
+        "updatedAt" = excluded."updatedAt"
+      WHERE
+        (NULLIF(trim("catalog_episode"."thumbnail"), '') IS NULL AND NULLIF(trim(excluded."thumbnail"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_episode"."title"), '') IS NULL AND NULLIF(trim(excluded."title"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_episode"."duration"), '') IS NULL AND NULLIF(trim(excluded."duration"), '') IS NOT NULL)
+        OR (NULLIF(trim("catalog_episode"."synopsis"), '') IS NULL AND NULLIF(trim(excluded."synopsis"), '') IS NOT NULL)
+        OR ("catalog_episode"."publishedAt" IS NULL AND excluded."publishedAt" IS NOT NULL)`,
       args: [
         ep.id,
         ep.animeId,
