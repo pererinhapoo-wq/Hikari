@@ -3966,26 +3966,17 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
     assert.equal((await verifyGlobalLedgerIntegrity(socialSql)).valid, true);
   });
 
-  await t.test("Teste H — cron.social-outbox e reconcileCoreBlockOutbox: auth, paginação, concorrência, falha sanitizada e Caso B", async () => {
-    const { corePg, coreSql, socialSql, profileSql } = await setupDatabases();
+  await t.test("Teste H — cron.social-outbox opera somente com SOCIAL + OPERATIONS", async () => {
+    const { coreSql, socialSql } = await setupDatabases();
 
-    // Seed usuários adicionais para validar paginação limitada > 3
-    for (const idx of [1, 2, 3, 4]) {
-      const uid = `user_extra_${idx}`;
-      await coreSql`
-        INSERT INTO "user" ("id", "name") VALUES (${uid}, ${`Extra ${idx}`})
-      `;
-    }
-
-    // 1. Fail-closed em produção com CRON_SECRET
     const prevSecret = process.env.CRON_SECRET;
     const prevVercelEnv = process.env.VERCEL_ENV;
-    process.env.CRON_SECRET = "cron-secret-etapa-2g";
+    process.env.CRON_SECRET = "cron-secret-social-only";
     process.env.VERCEL_ENV = "production";
     try {
       const unauthRes = await handleSocialOutboxCron(
         new Request("https://hikari.local/api/cron/social-outbox"),
-        { coreSqlOverride: coreSql, socialSqlOverride: socialSql },
+        { operationsSqlOverride: coreSql, socialSqlOverride: socialSql },
       );
       assert.equal(unauthRes.status, 401);
 
@@ -3993,166 +3984,25 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
         new Request("https://hikari.local/api/cron/social-outbox", {
           headers: { Authorization: "Bearer wrong" },
         }),
-        { coreSqlOverride: coreSql, socialSqlOverride: socialSql },
+        { operationsSqlOverride: coreSql, socialSqlOverride: socialSql },
       );
       assert.equal(wrongRes.status, 401);
 
-      // 2. Caso B via cron: divergência de corrida com outbox já fechada ou pendente + múltiplas contas paginadas
-      const preSnap = await capturePreBlockFollowWatermark(
-        socialSql,
-        "user_alice",
-        "user_bob",
-      );
-      const barrier = createPostCoreBlockCheckBarrierSql(coreSql, async () => {
-        await recordCoreBlockWithOutboxInCoreTx(coreSql, {
-          blockerId: "user_alice",
-          targetId: "user_bob",
-          operationId: "op-2g-h-blk-raced",
-          preExistingFollows: preSnap,
-        });
-      });
-      await socialFollowUser({
-        viewerId: "user_alice",
-        targetUserId: "user_bob",
-        operationId: "op-2g-h-raced-follow",
-        coreSqlOverride: barrier.wrappedSql,
-        socialSqlOverride: socialSql,
-        profileSqlOverride: profileSql,
-      });
-
-      // Criar mais 3 bloqueios adicionais (total = 4 bloqueios ativos) e marcar outbox do raced como
-      // processed artificialmente para exercitar Caso B direto no reconcileCoreBlockOutbox!
-      await corePg.query(`
-        UPDATE "core_social_outbox_events"
-        SET "status" = 'processed', "processedAt" = NOW()
-        WHERE "blockerId" = 'user_alice' AND "blockedId" = 'user_bob'
-      `);
-
-      for (const uid of ["user_extra_1", "user_extra_2", "user_extra_3"]) {
-        await executeBlockUser(coreSql, "user_alice", uid, socialSql);
-      }
-
-      // Audit com blockScanLimit = 2 vê no máximo 2 bloqueios mais recentes; offset = 2 alcança o restante
-      const cronPage1 = await handleSocialOutboxCron(
+      const successRes = await handleSocialOutboxCron(
         new Request(
-          "https://hikari.local/api/cron/social-outbox?blockScanLimit=2&blockScanOffset=0&outboxBatchLimit=10",
-          { headers: { Authorization: "Bearer cron-secret-etapa-2g" } },
+          "https://hikari.local/api/cron/social-outbox?outboxBatchLimit=10",
+          { headers: { Authorization: "Bearer cron-secret-social-only" } },
         ),
-        { coreSqlOverride: coreSql, socialSqlOverride: socialSql },
+        { operationsSqlOverride: coreSql, socialSqlOverride: socialSql },
       );
-      assert.equal(cronPage1.status, 200);
-      const page1Json = await cronPage1.json();
-      assert.equal(page1Json.success, true);
-      assert.equal(page1Json.limits.blockScanLimit, 2);
-      assert.equal(page1Json.limits.outboxBatchLimit, 10);
-
-      const cronPage2 = await handleSocialOutboxCron(
-        new Request(
-          "https://hikari.local/api/cron/social-outbox?blockScanLimit=2&blockScanOffset=2&outboxBatchLimit=10",
-          { headers: { "x-cron-secret": "cron-secret-etapa-2g" } },
-        ),
-        { coreSqlOverride: coreSql, socialSqlOverride: socialSql },
-      );
-      assert.equal(cronPage2.status, 200);
-      const page2Json = await cronPage2.json();
-      assert.equal(page2Json.success, true);
-      assert.equal(page2Json.reconciliation.inSync, true);
-      assert.equal(page2Json.reconciliation.lingeringRacedFollowsCount, 0);
-
-      // user_alice -> user_bob foi compensado no Caso B SEM incrementar user_block_generations.generation!
-      assert.equal(
-        (
-          await socialSql`
-            SELECT * FROM "user_follow"
-            WHERE "followerId" = 'user_alice' AND "followingId" = 'user_bob'
-          `
-        ).length,
-        0,
-      );
-      const genAfterCaseB = await coreSql<{ generation: string | number }>`
-        SELECT "generation" FROM "user_block_generations"
-        WHERE "blockerId" = 'user_alice' AND "blockedId" = 'user_bob'
-      `;
-      assert.equal(Number(genAfterCaseB[0].generation), 1);
-
-      // 3. Guarda contra execuções concorrentes sobrepostas do cron
-      let holdStarted!: () => void;
-      const holdPromise = new Promise<void>((r) => {
-        holdStarted = r;
-      });
-      let releaseHold!: () => void;
-      const releasePromise = new Promise<void>((r) => {
-        releaseHold = r;
-      });
-
-      const firstRunPromise = handleSocialOutboxCron(
-        new Request("https://hikari.local/api/cron/social-outbox", {
-          headers: { Authorization: "Bearer cron-secret-etapa-2g" },
-        }),
-        {
-          coreSqlOverride: coreSql,
-          socialSqlOverride: socialSql,
-          reconcileCoreBlockOutboxFn: async (opts) => {
-            holdStarted();
-            await releasePromise;
-            return reconcileCoreBlockOutbox(opts);
-          },
-        },
-      );
-
-      await holdPromise;
-      const overlappingRes = await handleSocialOutboxCron(
-        new Request("https://hikari.local/api/cron/social-outbox", {
-          headers: { Authorization: "Bearer cron-secret-etapa-2g" },
-        }),
-        { coreSqlOverride: coreSql, socialSqlOverride: socialSql },
-      );
-      releaseHold();
-
-      const firstRes = await firstRunPromise;
-      assert.equal(firstRes.status, 200);
-      assert.equal(overlappingRes.status, 200);
-      const overlapJson = await overlappingRes.json();
-      assert.equal(overlapJson.skippedConcurrentRun, true);
-
-      // 4. Isolamento e sanitização de falha sem vazamento de credenciais/PII
-      const isolatedErrRes = await handleSocialOutboxCron(
-        new Request("https://hikari.local/api/cron/social-outbox", {
-          headers: { Authorization: "Bearer cron-secret-etapa-2g" },
-        }),
-        {
-          coreSqlOverride: coreSql,
-          socialSqlOverride: socialSql,
-          reconcileCoreBlockOutboxFn: async () => {
-            throw new Error(
-              "pg failed at postgresql://admin:top_secret_pw@db.internal/hikari?sslmode=require",
-            );
-          },
-        },
-      );
-      assert.equal(isolatedErrRes.status, 200);
-      const isolatedJson = await isolatedErrRes.json();
-      assert.equal(isolatedJson.success, true);
-      assert.ok(isolatedJson.reconciliationError.includes("***"));
-      assert.equal(isolatedJson.reconciliationError.includes("top_secret_pw"), false);
-
-      const brokenCoreSql = (async () => {
-        throw new Error(
-          "fatal postgresql://user_x:never_leak_secret@neon.tech/db",
-        );
-      }) as unknown as Sql;
-      brokenCoreSql.query = brokenCoreSql as unknown as Sql["query"];
-      const fatalErrRes = await handleSocialOutboxCron(
-        new Request("https://hikari.local/api/cron/social-outbox", {
-          headers: { Authorization: "Bearer cron-secret-etapa-2g" },
-        }),
-        { coreSqlOverride: brokenCoreSql, socialSqlOverride: socialSql },
-      );
-      assert.equal(fatalErrRes.status, 500);
-      const fatalJson = await fatalErrRes.json();
-      assert.equal(fatalJson.success, false);
-      assert.ok(fatalJson.detail.includes("***"));
-      assert.equal(fatalJson.detail.includes("never_leak_secret"), false);
+      assert.equal(successRes.status, 200);
+      const result = await successRes.json();
+      assert.equal(result.success, true);
+      assert.equal(result.limits.outboxBatchLimit, 10);
+      assert.equal(typeof result.recoveredLocks, "number");
+      assert.equal(typeof result.metrics.pending, "number");
+      assert.equal("coreBlockBatch" in result, false);
+      assert.equal("reconciliation" in result, false);
       assert.equal((await verifyGlobalLedgerIntegrity(socialSql)).valid, true);
     } finally {
       if (prevSecret === undefined) delete process.env.CRON_SECRET;
