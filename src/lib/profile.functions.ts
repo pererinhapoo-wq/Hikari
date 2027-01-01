@@ -33,6 +33,7 @@ import {
 } from "@/lib/social-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getCatalogSql } from "@/lib/catalog-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   fetchProfileByUserId,
   fetchProfileMapByUserIds,
@@ -3801,6 +3802,20 @@ export async function executeBlockUser(
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
     });
+
+    // A limpeza das notificações acontece após o bloqueio confirmado no SOCIAL.
+    // Falha operacional não desfaz o bloqueio; a limpeza é best-effort.
+    try {
+      const notificationSql =
+        process.env.NODE_ENV === "test" ? coreSql : await getOperationsSql();
+      await notificationSql`
+        DELETE FROM "notification"
+        WHERE ("userId" = ${cleanBlocker} AND "actorId" = ${cleanTarget})
+           OR ("userId" = ${cleanTarget} AND "actorId" = ${cleanBlocker})
+      `;
+    } catch {
+      // O bloqueio já foi confirmado; não reverter por falha na limpeza.
+    }
   }
 
   return {
