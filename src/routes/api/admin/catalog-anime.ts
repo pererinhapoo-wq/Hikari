@@ -203,10 +203,21 @@ export async function handlePostCatalogAnime(
         try {
           const { saveKitsuAnimeMetadataToTurso } = await import("@/lib/turso-catalog-admin.server");
           const result = await saveKitsuAnimeMetadataToTurso(data);
-          const cacheInvalidation = await invalidateCatalogIndexAsync(
-            deps?.redisOverride,
-            "turso",
-          );
+          // A gravação já foi confirmada no hikari-catalog. Falha de cache não
+          // pode transformar um commit concluído em HTTP 500 e induzir reenvio.
+          let cacheInvalidation;
+          try {
+            cacheInvalidation = await invalidateCatalogIndexAsync(
+              deps?.redisOverride,
+              "turso",
+            );
+          } catch (cacheError) {
+            console.warn(
+              "[api/admin/catalog-anime] Anime Kitsu salvo; invalidação de cache pendente:",
+              cacheError instanceof Error ? cacheError.message : cacheError,
+            );
+            cacheInvalidation = { ok: false, pending: true };
+          }
           return Response.json({
             ok: true,
             neonCommitted: false,
