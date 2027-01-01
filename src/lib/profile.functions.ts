@@ -1515,7 +1515,10 @@ export async function executeGetPublicProfileBundle(
     // Fail-open default
   }
 
-  const meta = coreMetaRows[0];
+  const meta = {
+    viewerEmail: viewerUserRows[0]?.email ?? null,
+    viewerRole: viewerProfileRows[0]?.role ?? null,
+  };
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
