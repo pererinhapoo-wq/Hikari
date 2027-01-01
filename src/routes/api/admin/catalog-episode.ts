@@ -180,6 +180,7 @@ export async function handlePostCatalogEpisode(
   deps?: CatalogEpisodePostDeps,
 ): Promise<Response> {
   try {
+    let failurePhase = "request_validation";
     // 1. Validar same-site
     (deps?.assertSameSite ?? assertSameSiteRequest)();
 
@@ -245,10 +246,12 @@ export async function handlePostCatalogEpisode(
       );
     }
 
+    failurePhase = "admin_database_connection";
     const sql = await (deps?.getSql ?? getHikariAdminSql)();
 
     // Persistência autoritativa do escopo no HIKARI EPISODE STORAGE.
     // Nunca faz fallback silencioso para DATABASE_URL quando a nova variável estiver ausente.
+    failurePhase = "episode_storage_transaction";
     const episodeDbResult = await (deps?.withEpisodeTransaction ?? withEpisodeTransaction)(
       async (epTx) =>
         upsertEpisodeMetadataInEpisodeDb(epTx, {
@@ -289,6 +292,7 @@ export async function handlePostCatalogEpisode(
 
     let txOutcome;
     try {
+      failurePhase = "core_catalog_transaction";
       txOutcome = await (deps?.withTransaction ?? withHikariAdminTransaction)(async (tx) => {
       const rawAnimeId = data.animeId.trim();
       const extractedExt = parseExternalIdsFromAnimeId(rawAnimeId);
@@ -1183,6 +1187,7 @@ export async function handlePostCatalogEpisode(
       ? hasAnitubeInResolvedSlots || hadExistingAnitubeSlot
       : hasAnitubeInIncomingSlots;
 
+    failurePhase = "post_commit_side_effects";
     if (shouldSyncSlotsToSources) {
       await syncCatalogEpisodeSlotsToSources(effectiveId, resolvedSlots, {
         replaceAnitube22: Boolean(data.replaceSources),
@@ -1337,7 +1342,29 @@ export async function handlePostCatalogEpisode(
       return Response.json(err.payload, { status: err.status });
     }
 
-    console.error("[api/admin/catalog-episode] Erro ao salvar episódio:", err);
+    const diagnosticError = err as {
+      name?: unknown;
+      message?: unknown;
+      code?: unknown;
+      detail?: unknown;
+      constraint?: unknown;
+      table?: unknown;
+      column?: unknown;
+      where?: unknown;
+      stack?: unknown;
+    };
+    console.error("[api/admin/catalog-episode] Erro ao salvar episódio:", {
+      phase: failurePhase,
+      name: typeof diagnosticError?.name === "string" ? diagnosticError.name : "UnknownError",
+      message: typeof diagnosticError?.message === "string" ? diagnosticError.message : String(err),
+      code: typeof diagnosticError?.code === "string" ? diagnosticError.code : undefined,
+      detail: typeof diagnosticError?.detail === "string" ? diagnosticError.detail : undefined,
+      constraint: typeof diagnosticError?.constraint === "string" ? diagnosticError.constraint : undefined,
+      table: typeof diagnosticError?.table === "string" ? diagnosticError.table : undefined,
+      column: typeof diagnosticError?.column === "string" ? diagnosticError.column : undefined,
+      where: typeof diagnosticError?.where === "string" ? diagnosticError.where : undefined,
+      stack: typeof diagnosticError?.stack === "string" ? diagnosticError.stack : undefined,
+    });
     return Response.json(
       { error: "Erro interno ao salvar episódio.", details: String(err) },
       { status: 500 },
