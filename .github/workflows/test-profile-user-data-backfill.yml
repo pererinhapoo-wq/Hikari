@@ -1,0 +1,25 @@
+name: Validate PROFILE User Data Backfill
+
+on:
+  pull_request:
+    paths:
+      - "scripts/backfill-profile-user-data.mjs"
+      - "scripts/backfill-profile-user-data.test.mjs"
+      - ".github/workflows/backfill-profile-user-data.yml"
+      - ".github/workflows/test-profile-user-data-backfill.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: node --test scripts/backfill-profile-user-data.test.mjs
