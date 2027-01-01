@@ -153,6 +153,13 @@ export function createOfflineFourDbSchemaPlan(): OfflineFourDbSchemaPlan {
     const statements = migration.statements.filter(belongsToEpisodeStore).map(sanitizeEpisodeStatement);
     if (statements.length > 0) episodes.push({ ...migration, statements });
   }
+  episodes.push({
+    version: 4,
+    name: "0004_turso_episodes_thumbnail",
+    statements: [
+      `ALTER TABLE "catalog_episode" ADD COLUMN "thumbnail" TEXT`,
+    ],
+  });
 
   return {
     catalog: TURSO_CATALOG_PRIMARY_MIGRATIONS.map((migration) => ({ ...migration, statements: [...migration.statements] })),
