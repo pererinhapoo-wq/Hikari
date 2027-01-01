@@ -3159,7 +3159,7 @@ export async function executeUpdateProfile(
         "@/lib/storage/blob-cleanup.server"
       );
       await deleteUnreferencedBlobsSafely(replacedMediaUrls, {
-        sql,
+        core2Sql: sql,
         profileSql,
         reason: "profile_update",
       });
