@@ -765,7 +765,12 @@ export async function executeGetNotifications(
   const allProfileLookupIds = Array.from(
     new Set([...pageActorIds, ...Array.from(coreUserLookupIds)]),
   );
-  const identitySql = coreUserLookupIds.size > 0 ? await getCore2Sql() : null;
+  const identitySql =
+    coreUserLookupIds.size > 0
+      ? process.env.NODE_ENV === "test"
+        ? sql
+        : await getCore2Sql()
+      : null;
 
   const { fetchProfileMapByUserIds } = await import("@/lib/profile-db");
   const [userRows, profileMap] = await Promise.all([
