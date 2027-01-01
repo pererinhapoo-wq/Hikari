@@ -95,16 +95,10 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
             });
           }
 
-          const tx = await client.transaction("write");
-          try {
-            for (const statement of statements) {
-              await tx.execute(statement);
-            }
-            await tx.commit();
-          } catch (error) {
-            try { await tx.rollback(); } catch { /* preserve original error */ }
-            throw error;
-          }
+          // Envia todas as relações em um único batch transacional HTTP.
+          // Executar tx.execute() em loop gera uma subrequest por entidade e
+          // ultrapassa o limite de 50 subrequests do Workers Free.
+          await client.batch(statements, "write");
 
           return Response.json({
             ok: true,
