@@ -334,7 +334,7 @@ function buildReferenceSql(
     if (candidateUrls) {
       if (dialect === "postgres") {
         args.push(candidateUrls);
-        where = ` WHERE ${filterExpression} = ANY(${args.length}::text[])`;
+        where = ` WHERE ${filterExpression} = ANY(${String.fromCharCode(36)}${args.length}::text[])`;
       } else {
         args.push(...candidateUrls);
         where = ` WHERE ${filterExpression} IN (${candidateUrls.map(() => "?").join(", ")})`;
