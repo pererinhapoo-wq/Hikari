@@ -686,7 +686,7 @@ export async function handleDeleteCatalogAnime(
     if (!archiveResult.found) {
       // Animes Kitsu recém-cadastrados vivem somente no hikari-catalog.
       // Não reportar sucesso falso quando o registro não existe no PostgreSQL Admin.
-      if (animeId.startsWith("kitsu-")) {
+      if (animeId.startsWith("kitsu-") || animeId.startsWith("local-")) {
         const { archiveTursoKitsuAnime } = await import("@/lib/turso-catalog-admin.server");
         const tursoArchive = await archiveTursoKitsuAnime(animeId);
         if (tursoArchive.found) {
