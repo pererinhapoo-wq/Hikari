@@ -2,7 +2,10 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 
 import { authMiddleware } from "@/lib/auth/middleware";
-import { getLegacyCoreSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getOperationsSql } from "@/lib/operations-db";
+import { getCore2Sql } from "@/lib/core2-db";
+import { getCatalogSql } from "@/lib/catalog-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getSocialSql } from "@/lib/social-db";
 import {
@@ -239,7 +242,7 @@ export async function resolveAnimeMetadataMap(
 
   // 1. Consulta prioritária no catálogo local do PostgreSQL (ativos + aliases + tombstones)
   try {
-    const dbSql = sqlOverride !== undefined ? sqlOverride : await getLegacyCoreSql("Notificações");
+    const dbSql = sqlOverride !== undefined ? sqlOverride : await getCatalogSql();
     if (dbSql) {
       const dbMetaMap = await resolveCatalogMetadataMap(dbSql, cleanIds);
       for (const reqId of cleanIds) {
@@ -652,13 +655,12 @@ export async function executeGetNotifications(
             n."read",
             to_char(n."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAt",
             n."actorId",
-            u."name" as "userActorName",
-            u."image" as "userActorImage",
+            null::text as "userActorName",
+            null::text as "userActorImage",
             n."commentId",
             nullif(trim(n."animeId"), '') as "animeId",
             nullif(trim(n."episodeId"), '') as "episodeId"
           from "notification" n
-          left join "user" u on u."id" = n."actorId"
           where n."id" = any(${pageIds}::text[])
           order by n."createdAt" desc, n."id" desc
         `
@@ -759,14 +761,16 @@ export async function executeGetNotifications(
   const pageActorIds = corePageRows
     .map((r) => r.actorId)
     .filter((id): id is string => Boolean(id));
+  for (const actorId of pageActorIds) coreUserLookupIds.add(String(actorId));
   const allProfileLookupIds = Array.from(
     new Set([...pageActorIds, ...Array.from(coreUserLookupIds)]),
   );
+  const identitySql = coreUserLookupIds.size > 0 ? await getCore2Sql() : null;
 
   const { fetchProfileMapByUserIds } = await import("@/lib/profile-db");
   const [userRows, profileMap] = await Promise.all([
-    coreUserLookupIds.size > 0
-      ? sql<{
+    coreUserLookupIds.size > 0 && identitySql
+      ? identitySql<{
           id: string;
           name: string | null;
           image: string | null;
@@ -1225,18 +1229,7 @@ export const getNotifications = createServerFn({
     getNotificationsSchema.optional().parse(d),
   )
   .handler(async ({ context, data }): Promise<GetNotificationsResult> => {
-    if (isLegacyCoreDisabled()) {
-      return {
-        notifications: [],
-        unreadCount: 0,
-        totalCount: 0,
-        hasMore: false,
-        limit: data?.limit ?? 20,
-        offset: data?.offset ?? 0,
-        nextOffset: data?.offset ?? 0,
-      };
-    }
-    const sql = await getLegacyCoreSql("Notificações");
+const sql = await getOperationsSql();
     return executeGetNotifications(sql, context.userId, data);
   });
 
@@ -1248,10 +1241,7 @@ export const getUnreadNotificationCount = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<{ unreadCount: number }> => {
-    if (isLegacyCoreDisabled()) {
-      return { unreadCount: 0 };
-    }
-    const sql = await getLegacyCoreSql("Notificações");
+const sql = await getOperationsSql();
     return executeGetUnreadNotificationCount(sql, context.userId);
   });
 
@@ -1264,7 +1254,7 @@ export const markNotificationAsRead = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { id: string }) => singleNotificationSchema.parse(d))
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Notificações");
+    const sql = await getOperationsSql();
     return executeMarkNotificationAsRead(sql, context.userId, data.id);
   });
 
@@ -1276,7 +1266,7 @@ export const markAllNotificationsAsRead = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
-    const sql = await getLegacyCoreSql("Notificações");
+    const sql = await getOperationsSql();
     return executeMarkAllNotificationsAsRead(sql, context.userId);
   });
 
@@ -1289,7 +1279,7 @@ export const deleteNotification = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { id: string }) => singleNotificationSchema.parse(d))
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Notificações");
+    const sql = await getOperationsSql();
     return executeDeleteNotification(sql, context.userId, data.id);
   });
 
@@ -1301,6 +1291,6 @@ export const deleteAllNotifications = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
-    const sql = await getLegacyCoreSql("Notificações");
+    const sql = await getOperationsSql();
     return executeDeleteAllNotifications(sql, context.userId);
   });
