@@ -322,9 +322,14 @@ export async function archiveTursoKitsuAnime(
   rawId: string,
   options?: TursoAdminCatalogOptions,
 ): Promise<{ found: boolean; animeId: string }> {
-  const animeId = rawId.trim();
-  if (!/^kitsu-\d+$/.test(animeId)) {
-    return { found: false, animeId };
+  const requestedId = rawId.trim();
+  const kitsuMatch = /^kitsu-(\\d+)$/.exec(requestedId);
+  if (!kitsuMatch) {
+    return { found: false, animeId: requestedId };
+  }
+  const kitsuId = Number(kitsuMatch[1]);
+  if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0) {
+    return { found: false, animeId: requestedId };
   }
 
   await assertPrimaryCatalogReady(options);
@@ -333,31 +338,51 @@ export async function archiveTursoKitsuAnime(
 
   const tx = await client.transaction("write");
   try {
+    // A importação pode reutilizar um ID canônico antigo. Por isso, kitsu-123
+    // é uma identidade externa, não necessariamente o ID físico da linha.
     const selected = await tx.execute({
-      sql: `SELECT "id", "anilistId", "malId", "kitsuId", "title_norm",
-                   "format", "year", "episode_history"
-            FROM "catalog_anime"
-            WHERE "id" = ? AND "archived_at" IS NULL
-            LIMIT 1`,
-      args: [animeId],
+      sql: `SELECT DISTINCT a."id", a."anilistId", a."malId", a."kitsuId",
+                   a."title_norm", a."format", a."year", a."episode_history"
+            FROM "catalog_anime" a
+            WHERE a."archived_at" IS NULL
+              AND (
+                a."id" = ?
+                OR a."kitsuId" = ?
+                OR EXISTS (
+                  SELECT 1
+                  FROM "catalog_anime_id_alias" ia
+                  WHERE ia."current_id" = a."id"
+                    AND ia."old_id" IN (?, ?)
+                )
+              )
+            LIMIT 2`,
+      args: [requestedId, kitsuId, String(kitsuId), requestedId],
     });
+    if (selected.rows.length > 1) {
+      throw new Error(
+        "O ID Kitsu corresponde a mais de um anime no hikari-catalog. Nenhuma alteração foi feita.",
+      );
+    }
     const row = selected.rows[0] as Record<string, unknown> | undefined;
     if (!row) {
       await tx.commit();
-      return { found: false, animeId };
+      return { found: false, animeId: requestedId };
     }
 
+    const canonicalId = String(row.id ?? "").trim();
+    if (!canonicalId) {
+      throw new Error("O registro encontrado no hikari-catalog não possui ID canônico.");
+    }
     const now = new Date().toISOString();
     const aliasesResult = await tx.execute({
       sql: `SELECT "old_id" FROM "catalog_anime_id_alias"
-            WHERE "current_id" = ? OR "old_id" = ?`,
-      args: [animeId, animeId],
+            WHERE "current_id" = ? OR "old_id" IN (?, ?)`,
+      args: [canonicalId, String(kitsuId), requestedId],
     });
     const aliasIds = new Set<string>([
-      animeId,
-      ...(row.kitsuId !== null && row.kitsuId !== undefined
-        ? [String(row.kitsuId)]
-        : []),
+      canonicalId,
+      requestedId,
+      String(kitsuId),
       ...aliasesResult.rows.map((alias) =>
         String((alias as Record<string, unknown>).old_id ?? ""),
       ).filter(Boolean),
@@ -385,7 +410,7 @@ export async function archiveTursoKitsuAnime(
           oldId,
           row.anilistId ?? null,
           row.malId ?? null,
-          row.kitsuId ?? null,
+          row.kitsuId ?? kitsuId,
           row.title_norm ?? null,
           row.format ?? null,
           row.year ?? null,
@@ -402,14 +427,14 @@ export async function archiveTursoKitsuAnime(
                 "anilistId" = NULL, "malId" = NULL, "kitsuId" = NULL,
                 "updatedAt" = ?
             WHERE "id" = ? AND "archived_at" IS NULL`,
-      args: [now, now, animeId],
+      args: [now, now, canonicalId],
     });
     await tx.execute({
       sql: `DELETE FROM "anime_alias" WHERE "anime_id" = ?`,
-      args: [animeId],
+      args: [canonicalId],
     });
     await tx.commit();
-    return { found: true, animeId };
+    return { found: true, animeId: canonicalId };
   } catch (error) {
     try { await tx.rollback(); } catch { /* preserve original error */ }
     throw error;
