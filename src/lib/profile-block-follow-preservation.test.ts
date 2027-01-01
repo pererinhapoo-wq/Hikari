@@ -475,6 +475,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       userA,
       socialSql,
       profileSql,
+      undefined,
+      coreSql,
     );
     assert.equal(bundleBForA.profile.followersCount, 0);
     assert.equal(bundleBForA.profile.followingCount, 0);
@@ -488,6 +490,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       userC,
       socialSql,
       profileSql,
+      undefined,
+      coreSql,
     );
     const bundleAForC = await executeGetPublicProfileBundle(
       coreSql,
@@ -495,6 +499,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       userC,
       socialSql,
       profileSql,
+      undefined,
+      coreSql,
     );
     assert.equal(bundleBForC.profile.followersCount, 0);
     assert.equal(bundleBForC.profile.followingCount, 0);
