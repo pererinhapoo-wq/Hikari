@@ -4,6 +4,7 @@ export interface HikariAdminDatabaseEnv {
   HIKARI_ADMIN_DB_ENABLED?: string;
   HIKARI_ADMIN_DATABASE_URL?: string;
   DATABASE_URL?: string;
+  HYPERDRIVE?: { connectionString?: string };
 }
 
 export class HikariAdminDatabaseConfigurationError extends Error {
