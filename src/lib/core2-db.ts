@@ -106,8 +106,8 @@ export async function getCore2Sql(): Promise<Sql> {
 
   const sql = toSql(async <T>(text: string, params: unknown[]) => {
     const client = createClient();
-    await client.connect();
     try {
+      await client.connect();
       const result = await client.query(text, params);
       return result.rows as T[];
     } finally {
@@ -117,8 +117,8 @@ export async function getCore2Sql(): Promise<Sql> {
 
   sql.transaction = async <T>(fn: (tx: Sql) => Promise<T>): Promise<T> => {
     const client = createClient();
-    await client.connect();
     try {
+      await client.connect();
       await client.query("BEGIN");
       const txSql = toSql(async <R>(text: string, params: unknown[]) => {
         const result = await client.query(text, params);
