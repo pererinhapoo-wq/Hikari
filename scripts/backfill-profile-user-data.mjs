@@ -82,8 +82,10 @@ export function validateConnections(coreUrl, profileUrl) {
 }
 
 async function verifySchema(client, label) {
-  const migration = await client.query('SELECT name FROM "_profile_migrations" WHERE name = $1', [REQUIRED_MIGRATION]);
-  if (label === "PROFILE" && migration.rowCount !== 1) throw new TransferError('Migration PROFILE 0002 não encontrada.');
+  if (label === "PROFILE") {
+    const migration = await client.query('SELECT name FROM "_profile_migrations" WHERE name = $1', [REQUIRED_MIGRATION]);
+    if (migration.rowCount !== 1) throw new TransferError('Migration PROFILE 0002 não encontrada.');
+  }
   const result = await client.query(
     "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1::text[])",
     [TABLES.map((table) => table.name)],
