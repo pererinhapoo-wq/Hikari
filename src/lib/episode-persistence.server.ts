@@ -290,9 +290,8 @@ export async function upsertEpisodeMetadataInEpisodeDb(
      WHERE "animeId" = $1
        AND "seasonNumber" = $2
        AND "number" = $3
-       AND COALESCE("audio", '') = $4
      LIMIT 1;`,
-    [cleanAnimeId, seasonNumber, episodeNumber, effectiveAudioKey],
+    [cleanAnimeId, seasonNumber, episodeNumber],
   );
   const existingBySlot = existingBySlotRows[0]
     ? mapRawMetadataRow(existingBySlotRows[0])
