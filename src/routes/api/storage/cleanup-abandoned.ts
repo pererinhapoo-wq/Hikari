@@ -123,7 +123,7 @@ export async function handlePostCleanupAbandoned(
     console.error("[api/storage/cleanup-abandoned] Erro ao limpar uploads:", err);
     return Response.json(
       { error: "Erro interno ao processar limpeza de uploads." },
-      { status: err instanceof LegacyCoreDisabledError ? 503 : 500 },
+      { status: 500 },
     );
   }
 }
