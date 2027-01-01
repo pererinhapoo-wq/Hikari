@@ -624,11 +624,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   cleanup: BlobCleanupResult;
 }> {
   await assertCommentsWritesAllowed(
-    options.coreSql ??
-      (async () => {
-        const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
-        return getHikariAdminSql();
-      }),
+    options.adminSql ?? getHikariAdminSql,
     {
       permit: options.maintenancePermit,
     },
