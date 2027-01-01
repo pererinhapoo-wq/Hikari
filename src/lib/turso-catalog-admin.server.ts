@@ -323,12 +323,13 @@ export async function archiveTursoKitsuAnime(
   options?: TursoAdminCatalogOptions,
 ): Promise<{ found: boolean; animeId: string }> {
   const requestedId = rawId.trim();
-  const kitsuMatch = /^kitsu-(\d+)$/.exec(requestedId);
-  if (!kitsuMatch) {
+  const kitsuMatch = /^kitsu-(\\d+)$/.exec(requestedId);
+  const isLocalId = /^local-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedId);
+  if (!kitsuMatch && !isLocalId) {
     return { found: false, animeId: requestedId };
   }
-  const kitsuId = Number(kitsuMatch[1]);
-  if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0) {
+  const parsedKitsuId = kitsuMatch ? Number(kitsuMatch[1]) : null;
+  if (parsedKitsuId !== null && (!Number.isSafeInteger(parsedKitsuId) || parsedKitsuId <= 0)) {
     return { found: false, animeId: requestedId };
   }
 
@@ -341,13 +342,18 @@ export async function archiveTursoKitsuAnime(
     // A importação pode reutilizar um ID canônico antigo. Por isso, kitsu-123
     // é uma identidade externa, não necessariamente o ID físico da linha.
     const selected = await tx.execute({
-      sql: `SELECT DISTINCT a."id", a."anilistId", a."malId", a."kitsuId",
+      sql: `SELECT DISTINCT a."id", a."anilistId", a."malId",
+                   COALESCE(a."kitsuId", (
+                     SELECT ia."kitsu_id" FROM "catalog_anime_id_alias" ia
+                     WHERE ia."current_id" = a."id" AND ia."kitsu_id" IS NOT NULL
+                     ORDER BY ia."updated_at" DESC LIMIT 1
+                   )) AS "resolved_kitsu_id",
                    a."title_norm", a."format", a."year", a."episode_history"
             FROM "catalog_anime" a
             WHERE a."archived_at" IS NULL
               AND (
                 a."id" = ?
-                OR a."kitsuId" = ?
+                OR (? IS NOT NULL AND a."kitsuId" = ?)
                 OR EXISTS (
                   SELECT 1
                   FROM "catalog_anime_id_alias" ia
@@ -356,7 +362,13 @@ export async function archiveTursoKitsuAnime(
                 )
               )
             LIMIT 2`,
-      args: [requestedId, kitsuId, String(kitsuId), requestedId],
+      args: [
+        requestedId,
+        parsedKitsuId,
+        parsedKitsuId,
+        parsedKitsuId === null ? "" : String(parsedKitsuId),
+        requestedId,
+      ],
     });
     if (selected.rows.length > 1) {
       throw new Error(
@@ -373,16 +385,18 @@ export async function archiveTursoKitsuAnime(
     if (!canonicalId) {
       throw new Error("O registro encontrado no hikari-catalog não possui ID canônico.");
     }
+    const resolvedKitsuId = toNullableNumber(row.resolved_kitsu_id ?? row.kitsuId) ?? parsedKitsuId;
     const now = new Date().toISOString();
     const aliasesResult = await tx.execute({
       sql: `SELECT "old_id" FROM "catalog_anime_id_alias"
             WHERE "current_id" = ? OR "old_id" IN (?, ?)`,
-      args: [canonicalId, String(kitsuId), requestedId],
+      args: [canonicalId, resolvedKitsuId === null ? "" : String(resolvedKitsuId), requestedId],
     });
     const aliasIds = new Set<string>([
       canonicalId,
       requestedId,
-      String(kitsuId),
+      ...(resolvedKitsuId === null ? [] : [String(resolvedKitsuId)]),
+      ...(resolvedKitsuId === null ? [] : [`kitsu-${resolvedKitsuId}`]),
       ...aliasesResult.rows.map((alias) =>
         String((alias as Record<string, unknown>).old_id ?? ""),
       ).filter(Boolean),
@@ -410,7 +424,7 @@ export async function archiveTursoKitsuAnime(
           oldId,
           row.anilistId ?? null,
           row.malId ?? null,
-          row.kitsuId ?? kitsuId,
+          resolvedKitsuId,
           row.title_norm ?? null,
           row.format ?? null,
           row.year ?? null,
