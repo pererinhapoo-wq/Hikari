@@ -949,7 +949,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     await assert.rejects(
       () =>
         deleteCommentTreeAndCleanupBlobs(commentsSql, targetId, {
-          coreSql,
+          adminSql: coreSql,
           del: async () => {
             blobDeleteCalled = true;
           },
@@ -1120,7 +1120,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     await assert.rejects(
       () =>
         deleteCommentTreeAndCleanupBlobs(commentsSql, "non-existent", {
-          coreSql: brokenCoreSql,
+          adminSql: brokenCoreSql,
         }),
       CommentsMaintenanceBlockedError,
     );
