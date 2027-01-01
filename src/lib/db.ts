@@ -119,7 +119,12 @@ const initialDbConfig =
  * `DATABASE_URL` has been operationally deactivated). In local dev/tests only,
  * an embedded **PGLite** instance may be used without ever touching Neon CORE.
  */
-export const dbSource: DbSource = initialDbConfig.source;
+export let dbSource: DbSource = initialDbConfig.source;
+
+/** Atualiza o estado do CORE conforme o binding disponível na requisição Cloudflare. */
+export function setRuntimeDbSource(source: DbSource): void {
+  dbSource = source;
+}
 
 /**
  * Minimal shared SQL surface, satisfied by both Neon and PGLite. Both the
