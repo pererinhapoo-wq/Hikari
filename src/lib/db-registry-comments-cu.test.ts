@@ -346,7 +346,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     assert.equal(getDatabaseIdForModule("auth"), "core");
     assert.equal(getDatabaseIdForModule("profile"), "profile");
     assert.equal(getDatabaseIdForModule("blocks"), "social");
-    assert.equal(getDatabaseIdForModule("notifications"), "core");
+    assert.equal(getDatabaseIdForModule("notifications"), "operations");
     assert.equal(getDatabaseIdForModule("social"), "social");
     assert.equal(getDatabaseIdForModule("comments"), "comments");
 
@@ -551,6 +551,8 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
       1,
       10,
       commentsSql,
+      profileSql,
+      spyCoreSql,
     );
     assert.equal(profRes.items.length, 1);
     assert.equal(profRes.items[0]?.animeTitle, "Anime Separação DB");
