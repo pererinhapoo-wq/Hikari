@@ -254,8 +254,11 @@ describe("Etapa 3 — Workflow controlado e validação pré/pós-aplicação PR
       });
       assert.equal(applyRes.target, "profile");
       assert.equal(applyRes.mode, "apply");
-      assert.equal(applyRes.appliedCount, 1);
-      assert.deepEqual(applyRes.pending, ["0001_profile_base.sql"]);
+      assert.equal(applyRes.appliedCount, 2);
+      assert.deepEqual(applyRes.pending, [
+        "0001_profile_base.sql",
+        "0002_profile_user_data.sql",
+      ]);
 
       // Se tentar rodar pré-validação novamente após aplicar, deve bloquear!
       await assert.rejects(
@@ -275,7 +278,10 @@ describe("Etapa 3 — Workflow controlado e validação pré/pós-aplicação PR
         createPool,
         logger: noopLogger,
       });
-      assert.deepEqual(statusRes.applied, ["0001_profile_base.sql"]);
+      assert.deepEqual(statusRes.applied, [
+        "0001_profile_base.sql",
+        "0002_profile_user_data.sql",
+      ]);
       assert.deepEqual(statusRes.pending, []);
 
       const [checkRes] = await runMigrateDbCli({
@@ -303,6 +309,16 @@ describe("Etapa 3 — Workflow controlado e validação pré/pós-aplicação PR
       assert.deepEqual(postRes.metadata.missingPrivacyChecks, []);
       assert.equal(postRes.metadata.foreignKeyCount, 0);
       assert.deepEqual(postRes.metadata.forbiddenTablesFound, []);
+      for (const table of [
+        "user_favorite",
+        "user_anime_tracking",
+        "user_custom_list",
+        "user_custom_list_item",
+        "user_episode_progress",
+        "user_watched_episode",
+      ]) {
+        assert.ok(postRes.metadata.publicTables.includes(table), `Expected PROFILE table ${table}`);
+      }
       assert.deepEqual(postRes.metadata.unexpectedTables, []);
 
       // Pós-validação deve falhar se existir tabela de auth/comments/social/catalog
