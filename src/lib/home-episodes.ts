@@ -493,7 +493,7 @@ export async function executeGetHomePublicEpisodes(options?: {
     ? "neon"
     : getActiveRedisCatalogSource();
 
-  const cacheKey = `${activeSource}:${limit}:${offset}`;
+  const cacheKey = `v2:${activeSource}:${limit}:${offset}`;
   const redisOverride = options?.redisOverride;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
