@@ -994,5 +994,23 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     const ledgerIntegrity = await verifyGlobalLedgerIntegrity(socialSql);
     assert.equal(ledgerIntegrity.valid, true);
     assert.ok(ledgerIntegrity.totalEvents > 0);
+
+  it("mantém o perfil carregável quando o banco SOCIAL está indisponível", async () => {
+    const unavailableSocialSql = (async () => {
+      throw new Error('relation "social_block_fences" does not exist');
+    }) as unknown as Sql;
+
+    const profile = await executeGetProfile(
+      coreSql,
+      userA,
+      unavailableSocialSql,
+      undefined,
+      profileSql,
+    );
+
+    assert.equal(profile.userId, userA);
+    assert.equal(profile.followersCount, 0);
+    assert.equal(profile.followingCount, 0);
+  });
   });
 });
