@@ -44,12 +44,16 @@ function parseSettingJson(raw: string): unknown {
 export async function fetchAdminSystemStatusFromDb(
   catalogSql: Sql,
   dbSource: string,
-  commentsSqlOverride?: Sql,
+  commentsSqlOverride?: Sql | null,
   coreSqlOverride?: Sql,
 ): Promise<AdminSystemStatus> {
   const { listActiveBansMap } = await import("@/lib/moderation-bans.server");
   const { getCommentsSql } = await import("@/lib/comments-db");
-  const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
+  // A saúde do PostgreSQL principal não pode ficar Offline só porque o banco COMMENTS falhou.
+  const commentsSql =
+    commentsSqlOverride === null
+      ? null
+      : commentsSqlOverride ?? (await getCommentsSql());
   const coreSql = coreSqlOverride ?? null;
 
   const [
@@ -95,14 +99,18 @@ export async function fetchAdminSystemStatusFromDb(
         [[...MAINTENANCE_STATUS_KEYS]],
       )
       .catch(() => [] as Array<{ key: string; value: string }>),
-    commentsSql.query<{
-      pendingReportsCount: number;
-      commentsCount: number;
-    }>(`
-      SELECT
-        (SELECT count(*)::int FROM "comment_report" WHERE "status" = 'pending') AS "pendingReportsCount",
-        (SELECT count(*)::int FROM "comment") AS "commentsCount";
-    `),
+    commentsSql
+      ? commentsSql
+          .query<{
+            pendingReportsCount: number;
+            commentsCount: number;
+          }>(`
+            SELECT
+              (SELECT count(*)::int FROM "comment_report" WHERE "status" = 'pending') AS "pendingReportsCount",
+              (SELECT count(*)::int FROM "comment") AS "commentsCount";
+          `)
+          .catch(() => [{ pendingReportsCount: 0, commentsCount: 0 }])
+      : Promise.resolve([{ pendingReportsCount: 0, commentsCount: 0 }]),
     catalogSql.query<{ pendingEpisodeReportsCount: number }>(`
       SELECT count(*)::int AS "pendingEpisodeReportsCount"
       FROM "episode_report"
@@ -178,7 +186,7 @@ export const getAdminSystemStatus = createServerFn({
           isCore2FeatureEnabled("auth")
             ? getCore2Sql().catch(() => null)
             : Promise.resolve(null),
-          getCommentsSql(),
+          getCommentsSql().catch(() => null),
         ]);
         return await fetchAdminSystemStatusFromDb(
           catalogSql,

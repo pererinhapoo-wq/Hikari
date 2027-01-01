@@ -256,3 +256,36 @@ test("fetchAdminSystemStatusFromDb consulta episode_report em catalogSql (HIKARI
     false,
   );
 });
+
+
+test("falha do banco COMMENTS não marca o PostgreSQL HIKARI ADMIN como Offline", async () => {
+  const mockCatalog = {
+    query: async <T>(text: string): Promise<T[]> => {
+      if (text.includes('"catalog_anime"')) {
+        return [{ animesCount: 10, episodesCount: 0, publishedEpisodesCount: 0, seasonsCount: 0 } as T];
+      }
+      if (text.includes('"episode_report"')) {
+        return [{ pendingEpisodeReportsCount: 0 } as T];
+      }
+      return [];
+    },
+  } as unknown as Sql;
+
+  const unavailableComments = {
+    query: async <T>(): Promise<T[]> => {
+      throw new Error("COMMENTS indisponível");
+    },
+  } as unknown as Sql;
+
+  const status = await fetchAdminSystemStatusFromDb(
+    mockCatalog,
+    "hikari_admin",
+    unavailableComments,
+    undefined,
+  );
+
+  assert.equal(status.connected, true);
+  assert.equal(status.serverAnimesCount, 10);
+  assert.equal(status.serverCommentsCount, 0);
+  assert.equal(status.serverPendingReportsCount, 0);
+});
