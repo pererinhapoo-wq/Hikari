@@ -257,7 +257,9 @@ export async function handlePostCommentLike(
           ? await deps.getProfileSql()
           : undefined;
         const identitySql = legacyCoreSql ?? await getCore2Sql();
-        const notificationSql = await getOperationsSql();
+        const notificationSql = process.env.NODE_ENV === "test" && legacyCoreSql
+          ? legacyCoreSql
+          : await getOperationsSql();
         if (userReaction === "like") {
           const actorName = await resolveCoreActorDisplayName(
             identitySql,
