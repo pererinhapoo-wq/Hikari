@@ -1442,7 +1442,9 @@ export async function handlePostComments(
             try {
               const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
               await executeCreateNotification(
-                await getCatalogSql(),
+                process.env.NODE_ENV === "test" && legacyCoreSql
+                  ? legacyCoreSql
+                  : await getCatalogSql(),
                 {
                   userId: parentAuthorId,
                   actorId: apiUser.id,
@@ -1521,7 +1523,9 @@ export async function handlePostComments(
                     paramIndex += 8;
                   }
 
-                  await (await getOperationsSql()).query(
+                  await (process.env.NODE_ENV === "test" && legacyCoreSql
+                    ? legacyCoreSql
+                    : await getOperationsSql()).query(
                     `
                       insert into "notification" (
                         "id",
