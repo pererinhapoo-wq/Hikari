@@ -3655,7 +3655,8 @@ export async function reconcileEpisodeIdentityReferences(
     `;
   }
 
-  await sql`
+  const notificationsSql = process.env.NODE_ENV === "test" ? sql : await getOperationsSql();
+  await notificationsSql`
     UPDATE "notification"
     SET "animeId" = ${animeId},
         "episodeId" = ${episodeId}
