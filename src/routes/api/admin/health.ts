@@ -503,8 +503,20 @@ export const Route = createFileRoute("/api/admin/health")({
           if (err instanceof AdminGuardError) {
             return Response.json({ error: err.message }, { status: err.status });
           }
-          console.error("[api/admin/health] Erro:", err);
-          return Response.json({ error: "Erro ao gerar diagnóstico do sistema." }, { status: 500 });
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          // Exibe apenas a mensagem operacional, mascarando URLs/credenciais.
+          const safeMessage = rawMessage
+            .replace(/postgres(?:ql)?:\/\/[^\s"'<>]+/gi, "[conexão PostgreSQL ocultada]")
+            .replace(/(password|passwd|pwd)=([^&\s]+)/gi, "$1=[oculto]")
+            .slice(0, 240);
+          console.error("[api/admin/health] Falha operacional:", {
+            name: err instanceof Error ? err.name : "UnknownError",
+            message: safeMessage,
+          });
+          return Response.json(
+            { error: `Falha no diagnóstico: ${safeMessage}` },
+            { status: 503 },
+          );
         }
       },
     },
