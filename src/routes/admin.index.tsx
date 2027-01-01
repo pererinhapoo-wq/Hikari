@@ -62,6 +62,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   buildConsolidatedAnimePayload,
+  clearOutbox,
   clearOutboxForAnime,
   dismissOutboxOperation,
   flushOutbox,
@@ -1334,6 +1335,29 @@ function AdminIndex() {
                     {catalogStats.dubbedAnimes}
                   </span>
                 </div>
+              )}
+              {outboxOps.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isSyncingOutbox}
+                  onClick={() => {
+                    const confirmed = window.confirm(
+                      `Limpar as ${outboxOps.length} operação(ões) da fila local de episódios? Isso não apaga dados já salvos no PostgreSQL.`,
+                    );
+                    if (!confirmed) return;
+                    if (!clearOutbox()) {
+                      toast.error("Não foi possível limpar a fila neste navegador.");
+                      return;
+                    }
+                    refreshOutbox();
+                    toast.success("Fila local de episódios limpa. Dados do PostgreSQL preservados.");
+                  }}
+                  className="mt-2 h-9 w-full border border-rose-500/30 bg-rose-500/10 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
+                >
+                  Limpar fila local ({outboxOps.length})
+                </Button>
               )}
             </div>
           </StudioPanel>

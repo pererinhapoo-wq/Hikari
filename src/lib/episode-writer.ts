@@ -708,6 +708,22 @@ export function writeOutbox(ops: OutboxOperation[]): void {
   }
 }
 
+/**
+ * Descarta somente a fila local de sincronização de episódios deste navegador.
+ * Não altera o catálogo local nem registros já persistidos no PostgreSQL.
+ */
+export function clearOutbox(): boolean {
+  if (!isLocalStorageAvailable()) return false;
+  try {
+    window.localStorage.removeItem(OUTBOX_STORAGE_KEY);
+    emitOutboxUpdate([], "[]");
+    return true;
+  } catch (err) {
+    console.warn("[episode-writer] Falha ao limpar outbox:", err);
+    return false;
+  }
+}
+
 function mutateOutbox(
   updater: (ops: OutboxOperation[]) => OutboxOperation[],
 ): OutboxOperation[] {
