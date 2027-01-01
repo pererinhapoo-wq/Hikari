@@ -476,7 +476,7 @@ export async function handleDeleteCatalogAnime(
             "@/lib/storage/blob-cleanup.server"
           );
           await deleteUnreferencedBlobsSafely(deletedThumbUrls, {
-            sql,
+            adminSql: sql,
             reason: "catalog_season_delete",
           });
         } catch {
