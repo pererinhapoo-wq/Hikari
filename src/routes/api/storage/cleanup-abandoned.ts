@@ -8,7 +8,6 @@ import {
   isManagedVercelBlobUrl,
   type BlobCleanupOptions,
   type BlobCleanupResult,
-  type SqlExecutor,
 } from "@/lib/storage/blob-cleanup.server";
 
 export interface CleanupAbandonedDeps {
