@@ -1,5 +1,5 @@
 import type { Client } from "@libsql/client/web";
-import type { Anime, SearchResult, SlimAnime } from "@/lib/types";
+import type { Anime, SlimAnime } from "@/lib/types";
 import { normalizeIdentityTitle } from "@/lib/anime-identity";
 import {
   executeTursoCatalogPrimaryQuery,
