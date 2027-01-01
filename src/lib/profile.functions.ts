@@ -1340,13 +1340,10 @@ export async function executeGetPublicProfile(
   }
 
   const profileSql = await resolveProfileSql(profileSqlOverride);
-  const [viewerUserRows, viewerProfileRows, commentCount, blockedSet] = await Promise.all([
+  const [viewerUserRows, commentCount, blockedSet] = await Promise.all([
     checkViewerAdmin && viewerUserId
       ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ email: string | null }>),
-    checkViewerAdmin && viewerUserId
-      ? sql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
-      : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
@@ -1356,7 +1353,7 @@ export async function executeGetPublicProfile(
   ]);
   const coreMetaRows = [{
     viewerEmail: viewerUserRows[0]?.email ?? null,
-    viewerRole: viewerProfileRows[0]?.role ?? null,
+    viewerRole: undefined,
   }];
 
   let followersCount = 0;
@@ -1391,7 +1388,7 @@ export async function executeGetPublicProfile(
 
   const meta = {
     viewerEmail: viewerUserRows[0]?.email ?? null,
-    viewerRole: viewerProfileRows[0]?.role ?? null,
+    viewerRole: undefined,
   };
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
@@ -1399,7 +1396,7 @@ export async function executeGetPublicProfile(
     canManageBadges = await isAuthorizedAdminAccount({
       userId: viewerUserId,
       email: meta?.viewerEmail ?? null,
-      profileRole: meta?.viewerRole ?? null,
+      profileRole: undefined,
     });
   }
 
@@ -1491,13 +1488,10 @@ export async function executeGetPublicProfileBundle(
   let favoritesFailed = false;
 
   const profileSql = await resolveProfileSql(profileSqlOverride);
-  const [viewerUserRows, viewerProfileRows, bundleCommentCount, blockedSet, trackingStats, favoritesRes] = await Promise.all([
+  const [viewerUserRows, bundleCommentCount, blockedSet, trackingStats, favoritesRes] = await Promise.all([
     checkViewerAdmin && viewerUserId
       ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ email: string | null }>),
-    checkViewerAdmin && viewerUserId
-      ? sql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
-      : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
@@ -1575,7 +1569,7 @@ export async function executeGetPublicProfileBundle(
 
   const meta = {
     viewerEmail: viewerUserRows[0]?.email ?? null,
-    viewerRole: viewerProfileRows[0]?.role ?? null,
+    viewerRole: undefined,
   };
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
@@ -1583,7 +1577,7 @@ export async function executeGetPublicProfileBundle(
     canManageBadges = await isAuthorizedAdminAccount({
       userId: viewerUserId,
       email: meta?.viewerEmail ?? null,
-      profileRole: meta?.viewerRole ?? null,
+      profileRole: undefined,
     });
   }
 
