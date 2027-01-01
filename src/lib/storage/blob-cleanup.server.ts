@@ -686,7 +686,7 @@ function addRefSource(
 
 /**
  * AUDITORIA SOMENTE LEITURA (FASE G) DO VERCEL BLOB.
- * Lista objetos via `@vercel/blob` `list()` e compara com todas as tabelas do PostgreSQL,
+ * Lista objetos via `@vercel/blob` `list()` e compara com todas as bases isoladas do Hikari,
  * incluindo registros arquivados e snapshots JSONB de usuários (`animeSnapshot`).
  * NUNCA executa `del()` ou qualquer exclusão em massa.
  */
