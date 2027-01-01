@@ -179,8 +179,8 @@ export async function handlePostCatalogEpisode(
   { request }: { request: Request },
   deps?: CatalogEpisodePostDeps,
 ): Promise<Response> {
+  let failurePhase = "request_validation";
   try {
-    let failurePhase = "request_validation";
     // 1. Validar same-site
     (deps?.assertSameSite ?? assertSameSiteRequest)();
 
@@ -1355,6 +1355,7 @@ export async function handlePostCatalogEpisode(
     };
     console.error("[api/admin/catalog-episode] Erro ao salvar episódio:", {
       phase: failurePhase,
+      rayId: request.headers.get("cf-ray") ?? undefined,
       name: typeof diagnosticError?.name === "string" ? diagnosticError.name : "UnknownError",
       message: typeof diagnosticError?.message === "string" ? diagnosticError.message : String(err),
       code: typeof diagnosticError?.code === "string" ? diagnosticError.code : undefined,
