@@ -1050,6 +1050,36 @@ export async function executeAdminArchiveCatalogAnime(
     }
 
     if (!target) {
+      // Uma repetição após o commit não deve transformar uma exclusão concluída
+      // em 404: aliases arquivados mantêm a identidade original para recuperação.
+      const archivedAliasRows = await tx.query<{
+        old_id: string;
+        anilist_id: number | null;
+        mal_id: number | null;
+        kitsu_id: number | null;
+      }>(
+        `SELECT "old_id", "anilist_id", "mal_id", "kitsu_id"
+         FROM "catalog_anime_id_alias"
+         WHERE "old_id" = $1
+           AND "current_id" IS NULL
+           AND "archived_at" IS NOT NULL
+         LIMIT 1;`,
+        [animeId],
+      );
+      const archivedAlias = archivedAliasRows[0];
+      if (archivedAlias) {
+        return {
+          found: true,
+          targetId: animeId,
+          previousExternalIds: {
+            anilistId: archivedAlias.anilist_id,
+            malId: archivedAlias.mal_id,
+            kitsuId: archivedAlias.kitsu_id,
+          },
+          allAliases: [animeId],
+          alreadyArchived: true,
+        };
+      }
       return {
         found: false,
         targetId: animeId,
@@ -1174,12 +1204,11 @@ export async function executeAdminArchiveCatalogAnime(
     };
   });
 
-  await deleteAnimeRecentBadgesFromDb(archiveResult.targetId);
-  for (const aliasId of archiveResult.allAliases) {
-    if (aliasId !== archiveResult.targetId) {
-      await deleteAnimeRecentBadgesFromDb(aliasId);
-    }
-  }
+  await Promise.all(
+    archiveResult.allAliases.map((aliasId) =>
+      deleteAnimeRecentBadgesFromDb(aliasId),
+    ),
+  );
 
   const epInvalidationIds: Array<string | undefined> = [
     ...archiveResult.allAliases,
@@ -1193,43 +1222,47 @@ export async function executeAdminArchiveCatalogAnime(
       ? `kitsu-${archiveResult.previousExternalIds.kitsuId}`
       : undefined,
   ];
-  const epRes = await invalidateCatalogEpisodesCacheScopedAsync({
-    animeIds: epInvalidationIds,
-    sourceScope: "neon",
-    redisOverride: options?.redisOverride,
-  });
-  const homeEpRes = archiveResult.found
-    ? await invalidateHomePublicEpisodesCacheAsync({
-        skipHeroAndTrending: true,
-        redisOverride: options?.redisOverride,
-        sourceScope: "neon",
-      })
-    : undefined;
-  const recentRes = archiveResult.found
-    ? await invalidateHomeRecentlyAddedCacheAsync({
-        redisOverride: options?.redisOverride,
-        sourceScope: "neon",
-      })
-    : undefined;
   invalidatePublicVisibilityCache({ sourceScope: "neon" });
-  const sitemapRes = await invalidateSitemapCacheAsync(
-    options?.redisOverride,
-    "neon",
-  );
-
-  const baseInvalidation = await invalidateServerCatalogCachesAsync(
-    archiveResult.targetId,
-    {
-      anilistId: archiveResult.previousExternalIds?.anilistId,
-      malId: archiveResult.previousExternalIds?.malId,
-      kitsuId: archiveResult.previousExternalIds?.kitsuId,
-      extraIds: archiveResult.allAliases,
-    },
-    options?.redisOverride,
-    { sourceScope: "neon" },
-  );
-
-  await invalidateCatalogIndexAsync(options?.redisOverride, "neon");
+  const [epRes, homeEpRes, recentRes, sitemapRes, baseInvalidation] =
+    await Promise.all([
+      invalidateCatalogEpisodesCacheScopedAsync({
+        animeIds: epInvalidationIds,
+        sourceScope: "neon",
+        redisOverride: options?.redisOverride,
+      }),
+      archiveResult.found
+        ? invalidateHomePublicEpisodesCacheAsync({
+            skipHeroAndTrending: true,
+            redisOverride: options?.redisOverride,
+            sourceScope: "neon",
+          })
+        : Promise.resolve(undefined),
+      archiveResult.found
+        ? invalidateHomeRecentlyAddedCacheAsync({
+            redisOverride: options?.redisOverride,
+            sourceScope: "neon",
+          })
+        : Promise.resolve(undefined),
+      invalidateSitemapCacheAsync(options?.redisOverride, "neon"),
+      invalidateServerCatalogCachesAsync(
+        archiveResult.targetId,
+        {
+          anilistId: archiveResult.previousExternalIds?.anilistId,
+          malId: archiveResult.previousExternalIds?.malId,
+          kitsuId: archiveResult.previousExternalIds?.kitsuId,
+          extraIds: archiveResult.allAliases,
+        },
+        options?.redisOverride,
+        { sourceScope: "neon" },
+      ),
+      invalidateCatalogIndexAsync(options?.redisOverride, "neon"),
+    ]).then(([episodes, homeEpisodes, homeRecent, sitemap, catalog]) => [
+      episodes,
+      homeEpisodes,
+      homeRecent,
+      sitemap,
+      catalog,
+    ] as const);
   const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
     { domain: "catalog_episodes", result: epRes },
     { domain: "home_episodes", result: homeEpRes },
