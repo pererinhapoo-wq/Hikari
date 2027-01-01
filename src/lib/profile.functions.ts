@@ -1429,8 +1429,12 @@ export async function executeGetPublicProfileBundle(
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
   const checkViewerAdmin = Boolean(viewerUserId);
   const socialSql = socialSqlOverride ?? (await getSocialSql());
-  const favoritesProfileSql = profileSqlOverride ?? (await getProfileSql());
-  const favoritesCatalogSql = catalogSqlOverride ?? (await getCatalogSql());
+  const favoritesProfileSql = canFetchFavorites
+    ? profileSqlOverride ?? (await getProfileSql())
+    : profileSqlOverride ?? sql;
+  const favoritesCatalogSql = canFetchFavorites
+    ? catalogSqlOverride ?? (await getCatalogSql())
+    : catalogSqlOverride ?? sql;
 
   let trackingStatsFailed = false;
   let favoritesFailed = false;
