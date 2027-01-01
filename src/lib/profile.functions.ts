@@ -3274,9 +3274,25 @@ export const updateProfile =
   })
     .middleware([authMiddleware])
     .validator((d: unknown) => updateProfileInputSchema.parse(d))
-    .handler(async ({ context, data }) => {
-      const sql = await getCore2Sql();
-      return executeUpdateProfile(sql, context.userId, data);
+    .handler(async ({ context, data }): Promise<UserProfile> => {
+      try {
+        const sql = await getCore2Sql();
+        const updated = await executeUpdateProfile(sql, context.userId, data);
+        if (!updated || typeof updated !== "object" || typeof updated.nick !== "string") {
+          console.error("[profile:update] Invalid result from executeUpdateProfile", {
+            resultType: updated === null ? "null" : typeof updated,
+            hasNick: Boolean(updated && typeof updated === "object" && "nick" in updated),
+          });
+          throw new Error("O servidor não retornou os dados atualizados do perfil.");
+        }
+        return updated;
+      } catch (error) {
+        console.error("[profile:update] Server Function failed", {
+          errorName: error instanceof Error ? error.name : "UnknownError",
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
     });
 
 /* ============================================================ */
