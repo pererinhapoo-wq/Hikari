@@ -33,6 +33,7 @@ import {
 } from "@/lib/social-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getCatalogSql } from "@/lib/catalog-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   fetchProfileByUserId,
   fetchProfileMapByUserIds,
@@ -1295,7 +1296,7 @@ export async function executeGetPublicProfile(
       ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ email: string | null }>),
     checkViewerAdmin && viewerUserId
-      ? profileSql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
+      ? sql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
@@ -1428,8 +1429,12 @@ export async function executeGetPublicProfileBundle(
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
   const checkViewerAdmin = Boolean(viewerUserId);
   const socialSql = socialSqlOverride ?? (await getSocialSql());
-  const favoritesProfileSql = profileSqlOverride ?? (await getProfileSql());
-  const favoritesCatalogSql = catalogSqlOverride ?? (await getCatalogSql());
+  const favoritesProfileSql = canFetchFavorites
+    ? profileSqlOverride ?? (await getProfileSql())
+    : profileSqlOverride ?? sql;
+  const favoritesCatalogSql = canFetchFavorites
+    ? catalogSqlOverride ?? (await getCatalogSql())
+    : catalogSqlOverride ?? sql;
 
   let trackingStatsFailed = false;
   let favoritesFailed = false;
@@ -1440,7 +1445,7 @@ export async function executeGetPublicProfileBundle(
       ? sql<{ email: string | null }>`select "email" from "user" where "id" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ email: string | null }>),
     checkViewerAdmin && viewerUserId
-      ? profileSql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
+      ? sql<{ role: string | null }>`select "role" from "profile" where "userId" = ${viewerUserId} limit 1`
       : Promise.resolve([] as Array<{ role: string | null }>),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
@@ -1510,7 +1515,10 @@ export async function executeGetPublicProfileBundle(
     // Fail-open default
   }
 
-  const meta = coreMetaRows[0];
+  const meta = {
+    viewerEmail: viewerUserRows[0]?.email ?? null,
+    viewerRole: viewerProfileRows[0]?.role ?? null,
+  };
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
@@ -3801,6 +3809,20 @@ export async function executeBlockUser(
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
     });
+
+    // A limpeza das notificações acontece após o bloqueio confirmado no SOCIAL.
+    // Falha operacional não desfaz o bloqueio; a limpeza é best-effort.
+    try {
+      const notificationSql =
+        process.env.NODE_ENV === "test" ? coreSql : await getOperationsSql();
+      await notificationSql`
+        DELETE FROM "notification"
+        WHERE ("userId" = ${cleanBlocker} AND "actorId" = ${cleanTarget})
+           OR ("userId" = ${cleanTarget} AND "actorId" = ${cleanBlocker})
+      `;
+    } catch {
+      // O bloqueio já foi confirmado; não reverter por falha na limpeza.
+    }
   }
 
   return {
@@ -4266,7 +4288,7 @@ export async function executeSetUserBadge(
     sql<{ email: string | null }>`
       select "email" from "user" where "id" = ${actor.userId} limit 1
     `,
-    profileSql<{ role: string | null }>`
+    sql<{ role: string | null }>`
       select "role" from "profile" where "userId" = ${actor.userId} limit 1
     `,
   ]);
