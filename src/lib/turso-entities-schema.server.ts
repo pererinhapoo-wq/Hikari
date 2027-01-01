@@ -5,7 +5,7 @@ import {
   type TursoEntitiesEnv,
 } from "./turso-entities";
 
-export const TURSO_ENTITIES_SCHEMA_VERSION = 2;
+export const TURSO_ENTITIES_SCHEMA_VERSION = 1;
 export const TURSO_ENTITIES_MIGRATIONS = [
   {
     version: 1,
@@ -89,15 +89,6 @@ export const TURSO_ENTITIES_MIGRATIONS = [
       `CREATE INDEX IF NOT EXISTS "anime_studio_studioId_idx" ON "anime_studio" ("studioId")`,
       `CREATE INDEX IF NOT EXISTS "anime_company_companyId_idx" ON "anime_company" ("companyId")`,
       `CREATE INDEX IF NOT EXISTS "anime_staff_personId_idx" ON "anime_staff" ("personId")`,
-    ],
-  },
-  {
-    version: 2,
-    name: "0002_hikari_entities_name_lookup_indexes",
-    statements: [
-      `CREATE INDEX IF NOT EXISTS "catalog_person_name_nocase_idx" ON "catalog_person" ("name" COLLATE NOCASE)`,
-      `CREATE INDEX IF NOT EXISTS "catalog_studio_name_nocase_idx" ON "catalog_studio" ("name" COLLATE NOCASE)`,
-      `CREATE INDEX IF NOT EXISTS "catalog_company_name_nocase_idx" ON "catalog_company" ("name" COLLATE NOCASE)`,
     ],
   },
 ] as const;
