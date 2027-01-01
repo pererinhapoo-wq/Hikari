@@ -1563,10 +1563,11 @@ async function buildSafeReconciliationPlan(
         stmts.push({
           sql: `INSERT INTO "catalog_episode" (
             "id", "animeId", "seasonNumber", "number",
-            "title", "duration", "synopsis",
+            "title", "duration", "synopsis", "thumbnail",
             "published", "publishedAt", "createdAt", "updatedAt"
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT("animeId", "seasonNumber", "number") DO UPDATE SET
+            "thumbnail" = COALESCE("catalog_episode"."thumbnail", excluded."thumbnail"),
             "title" = COALESCE(NULLIF(trim("catalog_episode"."title"), ''), excluded."title"),
             "duration" = COALESCE(NULLIF(trim("catalog_episode"."duration"), ''), excluded."duration"),
             "synopsis" = COALESCE(NULLIF(trim("catalog_episode"."synopsis"), ''), excluded."synopsis"),
@@ -1580,6 +1581,7 @@ async function buildSafeReconciliationPlan(
             ep.title,
             ep.duration,
             ep.synopsis,
+            ep.thumbnail,
             ep.published,
             ep.publishedAt,
             nowIso,
