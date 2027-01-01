@@ -2182,6 +2182,11 @@ function AdminEditor() {
 
     let oldAnimeIdToRemove: string | null = null;
     let metadataSavedOnServer = false;
+    const isKitsuCatalogImport =
+      pendingKitsuCatalogImportRef.current ||
+      (effectiveAnime.id.startsWith("kitsu-") &&
+        Number.isSafeInteger(effectiveAnime.kitsuId) &&
+        Number(effectiveAnime.kitsuId) > 0);
     let episodesConfirmedOnServer = false;
     let allEpisodesSynced = true;
     let serverErrorStatus: number | null = null;
@@ -2213,7 +2218,7 @@ function AdminEditor() {
           false,
           shouldSendShowInRecent,
         ),
-        kitsuCatalogImport: pendingKitsuCatalogImportRef.current,
+        kitsuCatalogImport: isKitsuCatalogImport,
       };
       const shouldSendCover = savePayload.coverExplicitlyEdited;
       const shouldSendBanner = savePayload.bannerExplicitlyEdited;
@@ -2350,7 +2355,13 @@ function AdminEditor() {
     }
 
     if (!metadataSavedOnServer) {
-      if (serverErrorStatus === 401 || serverErrorStatus === 403) {
+      if (isKitsuCatalogImport) {
+        setAnimeSyncState("error");
+        toast.error(
+          `Não foi possível gravar no hikari-catalog (${serverErrorStatus ?? "sem conexão"}): ${serverErrorMessage || "falha na comunicação com o servidor"}. O anime ficou apenas como rascunho local neste dispositivo; não foi cadastrado no catálogo. Os dados continuam preservados nesta tela.`,
+          { duration: 10000 },
+        );
+      } else if (serverErrorStatus === 401 || serverErrorStatus === 403) {
         setAnimeSyncState("conflict");
         toast.error(
           serverErrorMessage ||
@@ -2824,7 +2835,10 @@ function AdminEditor() {
           { router },
         );
       }
-      if (currentRouteId === "new" || (metadataSavedOnServer && effectiveAnime.id !== currentRouteId)) {
+      if (
+        (currentRouteId === "new" && (!isKitsuCatalogImport || metadataSavedOnServer)) ||
+        (metadataSavedOnServer && effectiveAnime.id !== currentRouteId)
+      ) {
         const nextImportId =
           currentImportId ??
           (effectiveAnime.anilistId
