@@ -213,6 +213,7 @@ export interface EpisodeRecord {
   title: string | null;
   duration: string | null;
   synopsis: string | null;
+  thumbnail: string | null;
   published: 0 | 1;
   publishedAt: string | null;
 }
