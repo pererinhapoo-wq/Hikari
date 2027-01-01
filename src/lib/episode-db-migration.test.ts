@@ -157,8 +157,9 @@ describe("Migração para o novo Neon (HIKARI_EPISODE_DATABASE_URL)", () => {
           CHECK ("audio" IS NULL OR "audio" IN ('sub', 'dub'))
       );
 
-      CREATE UNIQUE INDEX "catalog_episode_anime_season_number_audio_key"
-        ON "catalog_episode" ("animeId", "seasonNumber", "number", (COALESCE("audio", '')));
+      -- Mirrors CORE 1 production: one canonical row per anime/season/episode slot.
+      CREATE UNIQUE INDEX "catalog_episode_anime_season_number_key"
+        ON "catalog_episode" ("animeId", "seasonNumber", "number");
     `);
     epSql = createTestSql(pg);
   });
