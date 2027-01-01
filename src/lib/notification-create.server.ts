@@ -1,5 +1,6 @@
 import type { Sql } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { getBlockedUserIds, isBlockedEitherDirection } from "@/lib/social-queries";
 
 export type NotificationType =
@@ -123,9 +124,12 @@ export async function executeCreateNotification(
   };
 
   const dedupKey = buildNotificationDedupKey(normalizedParams);
+  const notificationSql = process.env.NODE_ENV === "test"
+    ? sql
+    : await getOperationsSql();
 
   if (normalizedParams.bypassLock) {
-    return executeCreateNotificationInternal(sql, normalizedParams, dedupKey, socialSqlOverride);
+    return executeCreateNotificationInternal(notificationSql, sql, normalizedParams, dedupKey, socialSqlOverride);
   }
 
   const lockKey = dedupKey;
@@ -138,7 +142,7 @@ export async function executeCreateNotification(
 
   await previous;
   try {
-    return await executeCreateNotificationInternal(sql, normalizedParams, dedupKey, socialSqlOverride);
+    return await executeCreateNotificationInternal(notificationSql, sql, normalizedParams, dedupKey, socialSqlOverride);
   } finally {
     release();
     if (notificationLocks.get(lockKey) === current) {
@@ -149,6 +153,7 @@ export async function executeCreateNotification(
 
 async function executeCreateNotificationInternal(
   sql: Sql,
+  catalogSql: Sql,
   params: CreateNotificationParams,
   dedupKey: string,
   socialSqlOverride?: Sql,
@@ -163,7 +168,7 @@ async function executeCreateNotificationInternal(
   // 2. Para notificações de episódio, verificar o autor real persistido em catalog_episode
   if (episodeId && EPISODE_NOTIFICATION_TYPES.has(type)) {
     try {
-      const epAuthorRows = await sql<{ authorId: string | null }>`
+      const epAuthorRows = await catalogSql<{ authorId: string | null }>`
         select "authorId"
         from "catalog_episode"
         where "id" = ${episodeId}
@@ -430,6 +435,9 @@ export async function dispatchEpisodePublishedNotifications(
   const notifMessage = `Novo episódio disponível: ${animeName} - ${epName}`;
   const notifActorId = resolvedAuthorId;
 
+  const notificationSql = process.env.NODE_ENV === "test"
+    ? sql
+    : await getOperationsSql();
   let notifiedCount = 0;
   const batchSize = 100;
   for (let i = 0; i < validFollowers.length; i += batchSize) {
@@ -456,7 +464,7 @@ export async function dispatchEpisodePublishedNotifications(
       );
     });
 
-    const inserted = await sql.query<{ id: string }>(
+    const inserted = await notificationSql.query<{ id: string }>(
       `INSERT INTO "notification" (
          "id", "userId", "actorId", "type", "message",
          "animeId", "episodeId", "dedupKey", "read", "createdAt"
