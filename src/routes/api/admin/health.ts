@@ -347,63 +347,13 @@ export async function collectAdminHealthDiagnostics(
   };
 }
 
-export async function checkAniListHealth(
-  fetchImpl: typeof fetch = fetch,
-  timeoutMs = 4000,
-): Promise<SystemHealthReport["externalServices"]["anilist"]> {
-  const aniStart = performance.now();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const aniRes = await fetchImpl("https://graphql.anilist.co", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        query: "{ Page(page: 1, perPage: 1) { pageInfo { total } } }",
-      }),
-      signal: controller.signal,
-    });
-
-    const latencyMs = Math.round(performance.now() - aniStart);
-
-    if (aniRes.ok) {
-      return {
-        status: latencyMs > 1200 ? "degraded" : "online",
-        latencyMs,
-        checked: true,
-      };
-    }
-
-    return {
-      status: "degraded",
-      latencyMs,
-      error: `HTTP ${aniRes.status}`,
-      checked: true,
-    };
-  } catch (aniErr) {
-    const latencyMs = Math.round(performance.now() - aniStart);
-    const isTimeout =
-      (aniErr instanceof DOMException && aniErr.name === "AbortError") ||
-      (aniErr instanceof Error && aniErr.name === "AbortError");
-    const errMsg = isTimeout
-      ? `Timeout após ${timeoutMs}ms`
-      : aniErr instanceof Error
-        ? aniErr.message
-        : "Erro de rede ao consultar AniList";
-    console.warn("[health] Falha na verificação externa AniList:", errMsg);
-    return {
-      status: "offline",
-      latencyMs,
-      error: errMsg,
-      checked: true,
-    };
-  } finally {
-    clearTimeout(timeoutId);
-  }
+export async function checkAniListHealth(): Promise<SystemHealthReport["externalServices"]["anilist"]> {
+  // AniList está desativada no Hikari. Não realizar chamadas externas no diagnóstico.
+  return {
+    status: "skipped",
+    latencyMs: 0,
+    checked: false,
+  };
 }
 
 export function computeOverallHealthStatus(
