@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { verifyAdminRequest } from "@/lib/auth/admin.server";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
-import { executeTursoEpisodesQuery } from "@/lib/turso-catalog";
+import { executeTursoEpisodesQuery, getTursoEpisodesConfigStatus, sanitizeTursoCatalogErrorMessage } from "@/lib/turso-catalog";
 
 const HEADERS = {
   "Cache-Control": "no-store, no-cache, must-revalidate, private",
@@ -46,13 +46,21 @@ async function handlePost(request: Request): Promise<Response> {
     return json({ ok: false, error: "Acesso administrativo não autorizado." }, status);
   }
 
+  let stage = "verificar_configuracao";
   try {
+    const config = getTursoEpisodesConfigStatus();
+    if (!config.configured) {
+      return json({ ok: false, errorCode: "TURSO_EPISODES_NOT_CONFIGURED", stage, configReason: config.reason, error: "As variáveis exclusivas do hikari-episodes não estão configuradas corretamente." }, 503);
+    }
+
+    stage = "criar_tabela_de_migrations";
     await executeTursoEpisodesQuery(`CREATE TABLE IF NOT EXISTS "_turso_migrations" (
       "version" INTEGER NOT NULL PRIMARY KEY,
       "name" TEXT NOT NULL,
       "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     )`, [], { timeoutMs: 20_000 });
 
+    stage = "consultar_versao_4";
     const migrationName = "0004_turso_episodes_thumbnail";
     const recorded = await executeTursoEpisodesQuery(
       'SELECT "name" FROM "_turso_migrations" WHERE "version" = 4 LIMIT 1',
@@ -63,20 +71,24 @@ async function handlePost(request: Request): Promise<Response> {
       return json({ ok: false, errorCode: "MIGRATION_VERSION_CONFLICT", message: "A versão 4 já está registrada com outro nome. Nenhuma alteração foi feita." }, 409);
     }
 
+    stage = "verificar_tabela_de_episodios";
     const columns = await executeTursoEpisodesQuery('PRAGMA table_info("catalog_episode")', [], { timeoutMs: 20_000 });
     if (columns.rows.length === 0) {
       return json({ ok: false, errorCode: "EPISODE_TABLE_MISSING", message: 'A tabela "catalog_episode" não existe no hikari-episodes. Nenhuma alteração foi feita.' }, 409);
     }
     const hasThumbnail = columns.rows.some((row) => row.name === "thumbnail");
     if (!hasThumbnail) {
+      stage = "adicionar_coluna_thumbnail";
       await executeTursoEpisodesQuery('ALTER TABLE "catalog_episode" ADD COLUMN "thumbnail" TEXT', [], { timeoutMs: 20_000 });
     }
 
+    stage = "registrar_migration";
     await executeTursoEpisodesQuery(
       'INSERT OR IGNORE INTO "_turso_migrations" ("version", "name") VALUES (4, ?)',
       [migrationName], { timeoutMs: 20_000 },
     );
 
+    stage = "validar_resultado";
     const verifiedColumns = await executeTursoEpisodesQuery('PRAGMA table_info("catalog_episode")', [], { timeoutMs: 20_000 });
     const verifiedMigration = await executeTursoEpisodesQuery(
       'SELECT "version", "name" FROM "_turso_migrations" WHERE "version" = 4 LIMIT 1',
@@ -95,11 +107,16 @@ async function handlePost(request: Request): Promise<Response> {
       message: ok ? "Migration 0004 aplicada e validada. Os episódios existentes foram preservados." : "A validação final não confirmou todos os itens.",
       checkedAt: new Date().toISOString(),
     }, ok ? 200 : 503);
-  } catch {
+  } catch (error) {
+    const diagnostic = sanitizeTursoCatalogErrorMessage(error);
     return json({
       ok: false,
       errorCode: "TURSO_EPISODES_MIGRATION_FAILED",
-      error: "Não foi possível aplicar ou validar a migration no hikari-episodes. Nenhum detalhe de conexão foi exposto.",
+      stage,
+      diagnosticCode: diagnostic.code ?? (error instanceof Error ? error.name : "UNKNOWN_ERROR"),
+      diagnosticStatus: diagnostic.status ?? null,
+      diagnosticMessage: diagnostic.errorMessage.slice(0, 240),
+      error: "Falha ao aplicar ou validar a migration. A mensagem foi sanitizada para não expor URL ou token.",
     }, 503);
   }
 }
