@@ -11,11 +11,4 @@
   },
   "cache": {
     "enabled": true
-  },
-  "hyperdrive": [
-    {
-      "binding": "HYPERDRIVE",
-      "id": "4c2ff06e18964cbdaf63a902b94dd826"
-    }
-  ]
-}
+  }}
