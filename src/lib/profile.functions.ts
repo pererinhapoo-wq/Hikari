@@ -3238,27 +3238,34 @@ export async function executeUpdateProfile(
     }
   }
 
-  options?.onStage?.("resolve_social_database");
-  const socialSqlForBlocks = options?.socialSqlOverride ?? (await getSocialSql());
+  // Consultas auxiliares nunca podem invalidar um salvamento já concluído.
+  // O PROFILE e o CORE já foram persistidos acima; contagens de COMMENTS/SOCIAL
+  // são apenas complementares e usam fallback com timeout.
   options?.onStage?.("load_comment_and_block_counts");
-  const [commentCount, blockedSet] = await Promise.all([
-    getSafeUserCommentCount(userId, options?.commentsSqlOverride),
-    getBlockedUserIds(socialSqlForBlocks, userId),
+  const [commentCount, socialCounts] = await Promise.all([
+    withProfileDependencyFallback(
+      "COMMENTS",
+      getSafeUserCommentCount(userId, options?.commentsSqlOverride),
+      0,
+    ),
+    withProfileDependencyFallback(
+      "SOCIAL",
+      (async () => {
+        options?.onStage?.("resolve_social_database");
+        const socialSqlForBlocks =
+          options?.socialSqlOverride ?? (await getSocialSql());
+        const blockedSet = await getBlockedUserIds(socialSqlForBlocks, userId);
+        const blockedList = Array.from(blockedSet);
+        const [followersCount, followingCount] = await Promise.all([
+          socialCountFollowers(socialSqlForBlocks, userId, blockedList),
+          socialCountFollowing(socialSqlForBlocks, userId, blockedList),
+        ]);
+        return { followersCount, followingCount };
+      })(),
+      { followersCount: 0, followingCount: 0 },
+    ),
   ]);
-
-  let followersCount = 0;
-  let followingCount = 0;
-  try {
-    const blockedList = Array.from(blockedSet);
-    const [fCount, ingCount] = await Promise.all([
-      socialCountFollowers(socialSqlForBlocks, userId, blockedList),
-      socialCountFollowing(socialSqlForBlocks, userId, blockedList),
-    ]);
-    followersCount = fCount;
-    followingCount = ingCount;
-  } catch {
-    // Fail-open
-  }
+  const { followersCount, followingCount } = socialCounts;
 
   return {
     userId,
