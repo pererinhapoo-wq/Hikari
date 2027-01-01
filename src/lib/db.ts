@@ -1,4 +1,3 @@
-import { env as workerEnv } from "cloudflare:workers";
 import { pendingMigrations } from "../../scripts/migration-plan.mjs";
 
 /** Which database backend is active. */
@@ -27,13 +26,18 @@ export interface DbRuntimeEnv {
   VERCEL_ENV?: string | undefined;
 }
 
-/** Combina variáveis locais com o binding Hyperdrive do Worker Cloudflare. */
+/** Lê a conexão Hyperdrive carregada pelo entrypoint Cloudflare. */
 export function getDbRuntimeEnv(): DbRuntimeEnv {
   const processEnv = typeof process !== "undefined" ? process.env : {};
-  const bindings = workerEnv as unknown as {
-    HYPERDRIVE?: { connectionString?: string };
+  const runtime = globalThis as typeof globalThis & {
+    __hikariCore1HyperdriveConnectionString?: string;
   };
-  return { ...processEnv, HYPERDRIVE: bindings.HYPERDRIVE };
+  return {
+    ...processEnv,
+    HYPERDRIVE: runtime.__hikariCore1HyperdriveConnectionString
+      ? { connectionString: runtime.__hikariCore1HyperdriveConnectionString }
+      : undefined,
+  };
 }
 
 /** CORE 1 usa Hyperdrive em produção; DATABASE_URL é fallback local. */
