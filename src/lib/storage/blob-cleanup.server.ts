@@ -331,7 +331,8 @@ function buildReferenceSql(
         where = ` WHERE ${filterExpression} IN (${candidateUrls.map(() => "?").join(", ")})`;
       }
     }
-    return `SELECT '${column.source}' AS source, btrim(${column.expression}) AS ref_url FROM "${column.table}"${where}`;
+    const trimFn = dialect === "sqlite" ? "trim" : "btrim";
+    return `SELECT '${column.source}' AS source, ${trimFn}(${column.expression}) AS ref_url FROM "${column.table}"${where}`;
   });
   return { statement: rows.join("\nUNION ALL\n"), args };
 }
