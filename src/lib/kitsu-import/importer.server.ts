@@ -682,7 +682,7 @@ function buildEpisodeStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         "published", "publishedAt", "createdAt", "updatedAt"
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("animeId", "seasonNumber", "number") DO UPDATE SET
-        "thumbnail" = COALESCE("catalog_episode"."thumbnail", excluded."thumbnail"),
+        "thumbnail" = COALESCE(NULLIF(trim("catalog_episode"."thumbnail"), ''), excluded."thumbnail"),
         "title" = COALESCE(NULLIF(trim("catalog_episode"."title"), ''), excluded."title"),
         "duration" = COALESCE(NULLIF(trim("catalog_episode"."duration"), ''), excluded."duration"),
         "synopsis" = COALESCE(NULLIF(trim("catalog_episode"."synopsis"), ''), excluded."synopsis"),
