@@ -311,7 +311,7 @@ export async function handlePostAdminCommentReports(
           "@/lib/storage/blob-cleanup.server"
         );
         await deleteCommentTreeAndCleanupBlobs(commentsSql, commentId, {
-          coreSql: maintenanceSql,
+          adminSql: maintenanceSql,
           del: deps?.del,
           token: deps?.token,
           maintenancePermit,
