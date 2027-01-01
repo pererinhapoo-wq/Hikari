@@ -1,7 +1,7 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createServerOnlyFn } from "@tanstack/react-start";
 import type { Sql } from "@/lib/db";
-import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+import { getCoreCatalogSql } from "@/lib/catalog-db";
 import {
   buildServerVisibilityContextFromRows,
   bumpSharedPublicVisibilityEpoch,
@@ -356,12 +356,12 @@ export async function getServerPublicVisibilityContext(
               usedTursoSchemaFallback = true;
               effectiveSource = "neon";
               logTursoSchemaFallbackWarning("public_visibility", tursoErr);
-              const adminRows = await queryVisibilityRowsFromSql(await getHikariAdminSql());
+              const adminRows = await queryVisibilityRowsFromSql(await getCoreCatalogSql());
               catalogRows = adminRows.catalogRows;
               aliasRows = adminRows.aliasRows;
             }
           } else {
-            const adminRows = await queryVisibilityRowsFromSql(await getHikariAdminSql());
+            const adminRows = await queryVisibilityRowsFromSql(await getCoreCatalogSql());
             catalogRows = adminRows.catalogRows;
             aliasRows = adminRows.aliasRows;
           }
