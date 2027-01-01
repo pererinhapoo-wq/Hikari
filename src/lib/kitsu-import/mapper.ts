@@ -616,6 +616,7 @@ export function mapKitsuAnimeBundle(input: MapKitsuAnimeBundleInput): MappedAnim
       title,
       duration,
       synopsis: epSynopsis,
+      thumbnail: pickBestImage(eAttrs.thumbnail, "banner"),
       published: 1,
       publishedAt: airdate,
     });
