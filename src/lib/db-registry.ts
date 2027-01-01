@@ -333,8 +333,14 @@ export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
     const pool = new Pool({
       connectionString,
       max: spec.poolMax ?? 2,
-      connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 8000,
+      // Cloudflare Workers podem suspender isolates entre requisições. Encerra
+      // clientes ociosos rapidamente e recicla conexões antigas antes que
+      // sockets suspensos/encerrados sejam reutilizados em outra Server Function.
+      idleTimeoutMillis: 5000,
+      maxLifetimeSeconds: 60,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
     });
     pool.on("error", (err) => {
       console.warn(
