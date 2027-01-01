@@ -6124,8 +6124,16 @@ export async function getTursoHomeRecentlyAdded(
       for (const raw of aliasRes.rows) {
         const r = raw as Record<string, unknown>;
         const oldId = toStringOrEmpty(r.old_id);
-        const curId = toNullableString(r.current_id);
-        if (!oldId || !curId || !publicAnimesById.has(curId)) continue;
+        let curId = toNullableString(r.current_id);
+        if (!oldId || !curId) continue;
+        const visited = new Set<string>([oldId]);
+        for (let depth = 0; depth < 50; depth += 1) {
+          const nextId = aliasCurrentByOldId.get(curId);
+          if (!nextId || visited.has(nextId)) break;
+          curId = nextId;
+          visited.add(curId);
+        }
+        if (!publicAnimesById.has(curId)) continue;
         const list = aliasTargetsByOldId.get(oldId) ?? [];
         list.push(curId);
         aliasTargetsByOldId.set(oldId, list);
