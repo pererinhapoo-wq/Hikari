@@ -753,7 +753,7 @@ export async function executeGetNotifications(
     }
   }
 
-  // 4. Hidrata nomes/avatares de atores, autores pai e curtidores via CORE ("user") + PROFILE ("profile")
+  // 4. Hidrata nomes/avatares de atores, autores pai e curtidores via CORE 2 ("user") + PROFILE ("profile")
   const coreUserById = new Map<
     string,
     { id: string; name: string | null; nick: string | null; image: string | null }
