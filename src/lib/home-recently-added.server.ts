@@ -1,4 +1,8 @@
-import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import {
+  getCoreCatalogSql,
+  isCoreCatalogDatabaseConfigured,
+} from "@/lib/catalog-db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   getShowInRecentStateFromEpisodeDb,
@@ -350,10 +354,16 @@ export async function queryHomeRecentlyAddedFromDb(
       };
     }
 
-    if (!sqlOverride && isLegacyCoreDisabled()) {
-      return { status: "empty", items: [], total: 0 };
+    if (!sqlOverride && !isCoreCatalogDatabaseConfigured()) {
+      return {
+        status: "error",
+        items: [],
+        total: 0,
+        errorCode: "CORE_CATALOG_DATABASE_UNCONFIGURED",
+        error: "HIKARI_CORE_CATALOG_DATABASE_URL não está configurada.",
+      };
     }
-    const sql = sqlOverride ?? (await getSql());
+    const sql = sqlOverride ?? (await getCoreCatalogSql());
     const visCtx =
       visCtxOverride ??
       (await resolveSafePublicVisibilityContext(sqlOverride, redisOverride));
@@ -635,8 +645,8 @@ export async function executeGetHomeRecentlyAdded(options?: {
     ? "neon"
     : getConfiguredCatalogReadSource();
 
-  // Passo 1 obrigatório: consultar sempre o estado autoritativo no novo Neon
-  // antes de aceitar L1, L2/Redis, CORE antigo ou Turso.
+  // Passo 1 obrigatório: consultar sempre o estado autoritativo no banco EPISODES
+  // antes de aceitar L1, L2/Redis, CORE CATALOG ou Turso.
   const authRes = await resolveAuthoritativeShowInRecentState(
     options?.episodeSqlOverride,
   );
@@ -707,9 +717,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
     };
   }
 
-  if (!options?.sqlOverride && activeSource !== "turso") {
-    return { status: "error", items: [], total: 0, errorCode: "LEGACY_NEON_DISABLED", error: "Recém-adicionados está temporariamente isolado do Neon legado; configure a leitura pelo Turso." };
-  }
 
   if (options?.bypassCache) {
     if (activeSource === "turso") {
