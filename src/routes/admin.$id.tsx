@@ -3392,6 +3392,8 @@ function AdminEditor() {
               synopsis: anime.synopsis,
               cover: anime.coverUrl || current.cover,
               banner: anime.bannerUrl || current.banner,
+              coverExplicitlyEdited: Boolean(anime.coverUrl) || current.coverExplicitlyEdited,
+              bannerExplicitlyEdited: Boolean(anime.bannerUrl) || current.bannerExplicitlyEdited,
               format: anime.format || current.format,
               status: anime.status || current.status,
               episodesCount: anime.episodesCount,
