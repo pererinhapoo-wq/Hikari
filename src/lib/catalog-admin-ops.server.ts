@@ -36,6 +36,7 @@ import {
   mergeEpisodeHistory,
   normalizeIdentityTitle,
   parseEpisodeHistoryArray,
+  parsePositiveIntId,
   resolveReregistrationTargetId,
   rowIsDubbed,
   snapshotCatalogEpisodesMap,
@@ -43,6 +44,90 @@ import {
   type CatalogAnimeIdentityRow,
   type EpisodeHistoryEntry,
 } from "@/lib/anime-identity";
+
+export class CatalogAnimeIdentityConflictError extends Error {
+  readonly status = 409;
+  readonly code: "ANIME_IDENTITY_AMBIGUOUS" | "ANIME_IDENTITY_CONFLICT";
+  readonly details: {
+    conflictingCandidateIds: string[];
+    conflictingFields?: string[];
+  };
+
+  constructor(
+    code: "ANIME_IDENTITY_AMBIGUOUS" | "ANIME_IDENTITY_CONFLICT",
+    message: string,
+    details: {
+      conflictingCandidateIds: string[];
+      conflictingFields?: string[];
+    },
+  ) {
+    super(message);
+    this.name = "CatalogAnimeIdentityConflictError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export function inferCatalogExternalIdentityIds(input: {
+  id: string;
+  anilistId?: number | null;
+  malId?: number | null;
+  kitsuId?: number | null;
+  kitsuCatalogImport?: boolean;
+}): {
+  explicitAnilistId: number | null;
+  explicitMalId: number | null;
+  explicitKitsuId: number | null;
+  inferredAnilistId: number | null;
+  inferredMalId: number | null;
+  inferredKitsuId: number | null;
+  lockKeys: string[];
+} {
+  const cleanId = input.id.trim();
+  const lowerId = cleanId.toLowerCase();
+  const explicitAnilistId = parsePositiveIntId(input.anilistId);
+  const explicitMalId = parsePositiveIntId(input.malId);
+  const explicitKitsuId = parsePositiveIntId(input.kitsuId);
+  const numericId = /^\d+$/.test(cleanId) ? parsePositiveIntId(cleanId) : null;
+
+  const inferredAnilistId =
+    explicitAnilistId ??
+    (!input.kitsuCatalogImport &&
+    !explicitMalId &&
+    !explicitKitsuId &&
+    numericId !== null
+      ? numericId
+      : null);
+  const inferredMalId =
+    explicitMalId ??
+    (lowerId.startsWith("mal-") ? parsePositiveIntId(cleanId.slice(4)) : null);
+  const inferredKitsuId =
+    explicitKitsuId ??
+    (lowerId.startsWith("kitsu-")
+      ? parsePositiveIntId(cleanId.slice(6))
+      : input.kitsuCatalogImport && numericId !== null
+        ? numericId
+        : null);
+
+  const lockKeys = Array.from(
+    new Set([
+      `id:${cleanId}`,
+      ...(inferredAnilistId ? [`anilist:${inferredAnilistId}`] : []),
+      ...(inferredMalId ? [`mal:${inferredMalId}`] : []),
+      ...(inferredKitsuId ? [`kitsu:${inferredKitsuId}`] : []),
+    ]),
+  ).sort();
+
+  return {
+    explicitAnilistId,
+    explicitMalId,
+    explicitKitsuId,
+    inferredAnilistId,
+    inferredMalId,
+    inferredKitsuId,
+    lockKeys,
+  };
+}
 
 export const seasonItemSchema = z.object({
   number: z.number().int().min(1, "number da temporada deve ser >= 1"),
@@ -212,27 +297,29 @@ export async function executeAdminUpsertCatalogAnime(
   const runTransaction = options?.withTransactionOverride ?? withHikariAdminTransaction;
   const txResult = await runTransaction(async (tx) => {
     // Serializar gravações simultâneas da mesma identidade no próprio PostgreSQL.
-    // As chaves são ordenadas para evitar deadlocks quando mais de um ID externo coincide.
-    const identityLockKeys = Array.from(new Set([
-      `id:${data.id.trim()}`,
-      ...(data.anilistId ? [`anilist:${data.anilistId}`] : []),
-      ...(data.malId ? [`mal:${data.malId}`] : []),
-      ...(data.kitsuId ? [`kitsu:${data.kitsuId}`] : []),
-    ])).sort();
+    // Infere IDs externos a partir de formatos canônicos ("1535", "mal-1535", "kitsu-1376")
+    // e ordena as chaves para evitar deadlocks quando mais de um ID externo coincide.
+    const identityIds = inferCatalogExternalIdentityIds({
+      id: data.id,
+      anilistId: data.anilistId,
+      malId: data.malId,
+      kitsuId: data.kitsuId,
+      kitsuCatalogImport: data.kitsuCatalogImport,
+    });
     await tx.query(
       `SELECT pg_advisory_xact_lock(hashtextextended(identity_key, 0))
        FROM unnest($1::text[]) AS lock_keys(identity_key)
        ORDER BY identity_key;`,
-      [identityLockKeys],
+      [identityIds.lockKeys],
     );
 
     // 1. Resolver identidade canônica / reutilização segura de ID original em recadastro
     const reregResolution = await resolveReregistrationTargetId(tx, {
       requestedId: data.id,
       id: data.id,
-      anilistId: data.anilistId ?? null,
-      malId: data.malId ?? null,
-      kitsuId: data.kitsuId ?? null,
+      anilistId: identityIds.inferredAnilistId,
+      malId: identityIds.inferredMalId,
+      kitsuId: identityIds.inferredKitsuId,
       title: canonicalTitle,
       titleRomaji: data.titleRomaji,
       titleEnglish: data.titleEnglish,
@@ -242,6 +329,17 @@ export async function executeAdminUpsertCatalogAnime(
       isDubbed: incomingIsDubbed,
       duplicateOfId: data.duplicateOfId ?? null,
     }, { includeUserSnapshotFallback: false });
+
+    if (reregResolution.ambiguous) {
+      throw new CatalogAnimeIdentityConflictError(
+        "ANIME_IDENTITY_AMBIGUOUS",
+        "Identidade do anime ambígua ou conflitante no catálogo; operação bloqueada para evitar duplicação.",
+        {
+          conflictingCandidateIds: reregResolution.conflictingCandidateIds ?? [],
+        },
+      );
+    }
+
     const rawTargetId = reregResolution.targetId || data.id;
     const isVolatileTarget =
       !rawTargetId ||
@@ -263,18 +361,51 @@ export async function executeAdminUpsertCatalogAnime(
           OR ($2::int IS NOT NULL AND "anilistId" = $2)
           OR ($3::int IS NOT NULL AND "malId" = $3)
           OR ($4::int IS NOT NULL AND "kitsuId" = $4);`,
-      [targetId, data.anilistId ?? null, data.malId ?? null, data.kitsuId ?? null, data.id],
+      [
+        targetId,
+        identityIds.inferredAnilistId,
+        identityIds.inferredMalId,
+        identityIds.inferredKitsuId,
+        data.id,
+      ],
     );
 
     const activeRows = existingRows.filter((r) => !r.archived_at);
 
-    // Proteger unicidade entre registros ATIVOS diferentes (ex.: versão dublada separada)
-    let resolvedAnilistId = data.anilistId ?? null;
-    let resolvedMalId = data.malId ?? null;
-    let resolvedKitsuId = data.kitsuId ?? null;
+    // Proteger unicidade entre registros ATIVOS diferentes:
+    // - Só remove IDs externos quando há coexistência legítima Sub vs Dub (incomingIsDubbed !== rowIsDubbed).
+    // - Quando o mesmo bucket de dublagem já possui outro registro ativo com o mesmo ID externo,
+    //   bloqueia com 409 em vez de zerar os IDs externos e criar/manter um duplicado com NULL.
+    let resolvedAnilistId = identityIds.explicitAnilistId;
+    let resolvedMalId = identityIds.explicitMalId;
+    let resolvedKitsuId = identityIds.explicitKitsuId;
+    const sameBucketConflictIds = new Set<string>();
+    const sameBucketConflictFields = new Set<string>();
 
     for (const r of activeRows) {
       if (r.id === targetId) continue;
+      const sameDubBucket = rowIsDubbed(r) === incomingIsDubbed;
+
+      const anilistCollision =
+        identityIds.inferredAnilistId !== null &&
+        r.anilistId === identityIds.inferredAnilistId;
+      const malCollision =
+        identityIds.inferredMalId !== null &&
+        r.malId === identityIds.inferredMalId;
+      const kitsuCollision =
+        identityIds.inferredKitsuId !== null &&
+        r.kitsuId === identityIds.inferredKitsuId;
+
+      if (sameDubBucket) {
+        if (anilistCollision) sameBucketConflictFields.add("anilistId");
+        if (malCollision) sameBucketConflictFields.add("malId");
+        if (kitsuCollision) sameBucketConflictFields.add("kitsuId");
+        if (anilistCollision || malCollision || kitsuCollision) {
+          sameBucketConflictIds.add(r.id);
+        }
+        continue;
+      }
+
       if (resolvedAnilistId !== null && r.anilistId === resolvedAnilistId) {
         resolvedAnilistId = null;
       }
@@ -284,6 +415,17 @@ export async function executeAdminUpsertCatalogAnime(
       if (resolvedKitsuId !== null && r.kitsuId === resolvedKitsuId) {
         resolvedKitsuId = null;
       }
+    }
+
+    if (sameBucketConflictIds.size > 0) {
+      throw new CatalogAnimeIdentityConflictError(
+        "ANIME_IDENTITY_CONFLICT",
+        "Já existe outro registro ativo deste anime com o mesmo identificador externo; salvamento bloqueado para evitar duplicação.",
+        {
+          conflictingCandidateIds: Array.from(sameBucketConflictIds),
+          conflictingFields: Array.from(sameBucketConflictFields),
+        },
+      );
     }
 
     // Liberar constraints UNIQUE em quaisquer registros ARQUIVADOS antigos que ainda

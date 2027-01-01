@@ -16,6 +16,10 @@ import { validateHikariPlayerEpisodeId } from "@/lib/hikari-player";
 import { parseAnitube22PlayerUrl } from "@/lib/anitube22";
 import { SOURCE_SYNC_CONCURRENCY, runWithConcurrency } from "@/lib/concurrency";
 import { resolveEpisodeAudioPatch, resolveEpisodeBadgesPatch } from "@/lib/episode-writer";
+import {
+  CatalogAnimeIdentityConflictError,
+  inferCatalogExternalIdentityIds,
+} from "@/lib/catalog-admin-ops.server";
 import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import { invalidatePublicVisibilityCache } from "@/lib/public-visibility-server";
 import { normalizeEpisodeAudio, type EpisodeAudio } from "@/lib/types";
@@ -25,7 +29,6 @@ import {
   inferIsDubbedFromTitles,
   normalizeIdentityTitle,
   parseEpisodeHistoryArray,
-  parsePositiveIntId,
   mergeEpisodeHistory,
   resolveReregistrationTargetId,
   rowIsDubbed,
@@ -184,18 +187,22 @@ export async function handlePostCatalogImport(
                   duplicateOfId: cleanDuplicateOfId,
                 }),
               );
-              const inferredAnilistId =
-                parsePositiveIntId(anime.anilistId) ?? parsePositiveIntId(anime.id);
-              const inferredMalId =
-                parsePositiveIntId(anime.malId) ??
-                (anime.id.startsWith("mal-")
-                  ? parsePositiveIntId(anime.id.slice(4))
-                  : null);
-              const inferredKitsuId =
-                parsePositiveIntId(anime.kitsuId) ??
-                (anime.id.startsWith("kitsu-")
-                  ? parsePositiveIntId(anime.id.slice(6))
-                  : null);
+              const identityIds = inferCatalogExternalIdentityIds({
+                id: anime.id,
+                anilistId: anime.anilistId,
+                malId: anime.malId,
+                kitsuId: anime.kitsuId,
+              });
+              const inferredAnilistId = identityIds.inferredAnilistId;
+              const inferredMalId = identityIds.inferredMalId;
+              const inferredKitsuId = identityIds.inferredKitsuId;
+
+              await tx.query(
+                `SELECT pg_advisory_xact_lock(hashtextextended(identity_key, 0))
+                 FROM unnest($1::text[]) AS lock_keys(identity_key)
+                 ORDER BY identity_key;`,
+                [identityIds.lockKeys],
+              );
 
               const reregResolution = await resolveReregistrationTargetId(tx, {
                 requestedId: anime.id,
@@ -212,6 +219,18 @@ export async function handlePostCatalogImport(
                 isDubbed,
                 duplicateOfId: cleanDuplicateOfId,
               }, { includeUserSnapshotFallback: false });
+
+              if (reregResolution.ambiguous) {
+                throw new CatalogAnimeIdentityConflictError(
+                  "ANIME_IDENTITY_AMBIGUOUS",
+                  "Identidade do anime ambígua ou conflitante no catálogo; importação bloqueada para evitar duplicação.",
+                  {
+                    conflictingCandidateIds:
+                      reregResolution.conflictingCandidateIds ?? [],
+                  },
+                );
+              }
+
               const rawTargetId = reregResolution.targetId || anime.id;
               const isVolatileTarget =
                 !rawTargetId ||
@@ -244,9 +263,29 @@ export async function handlePostCatalogImport(
               let resolvedAnilistId = inferredAnilistId;
               let resolvedMalId = inferredMalId;
               let resolvedKitsuId = inferredKitsuId;
+              const sameBucketConflictIds = new Set<string>();
+              const sameBucketConflictFields = new Set<string>();
 
               for (const r of activeRows) {
                 if (r.id === targetAnimeId) continue;
+                const sameDubBucket = rowIsDubbed(r) === isDubbed;
+                const anilistCollision =
+                  inferredAnilistId !== null && r.anilistId === inferredAnilistId;
+                const malCollision =
+                  inferredMalId !== null && r.malId === inferredMalId;
+                const kitsuCollision =
+                  inferredKitsuId !== null && r.kitsuId === inferredKitsuId;
+
+                if (sameDubBucket) {
+                  if (anilistCollision) sameBucketConflictFields.add("anilistId");
+                  if (malCollision) sameBucketConflictFields.add("malId");
+                  if (kitsuCollision) sameBucketConflictFields.add("kitsuId");
+                  if (anilistCollision || malCollision || kitsuCollision) {
+                    sameBucketConflictIds.add(r.id);
+                  }
+                  continue;
+                }
+
                 if (resolvedAnilistId !== null && r.anilistId === resolvedAnilistId) {
                   resolvedAnilistId = null;
                 }
@@ -256,6 +295,17 @@ export async function handlePostCatalogImport(
                 if (resolvedKitsuId !== null && r.kitsuId === resolvedKitsuId) {
                   resolvedKitsuId = null;
                 }
+              }
+
+              if (sameBucketConflictIds.size > 0) {
+                throw new CatalogAnimeIdentityConflictError(
+                  "ANIME_IDENTITY_CONFLICT",
+                  "Já existe outro registro ativo deste anime com o mesmo identificador externo; importação bloqueada para evitar duplicação.",
+                  {
+                    conflictingCandidateIds: Array.from(sameBucketConflictIds),
+                    conflictingFields: Array.from(sameBucketConflictFields),
+                  },
+                );
               }
 
               if (resolvedAnilistId !== null) {
@@ -760,6 +810,18 @@ export async function handlePostCatalogImport(
           }
           if (err instanceof AdminGuardError) {
             return Response.json({ ok: false, error: err.message }, { status: err.status });
+          }
+          if (err instanceof CatalogAnimeIdentityConflictError) {
+            return Response.json(
+              {
+                ok: false,
+                error: err.message,
+                code: err.code,
+                details: err.details,
+                conflictingCandidateIds: err.details.conflictingCandidateIds,
+              },
+              { status: err.status },
+            );
           }
 
           console.error("[catalog-import] Erro interno durante importação por lote:", err);

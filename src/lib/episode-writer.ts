@@ -1160,17 +1160,24 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
     input.payload?.animeId,
   );
 
-  // Coalescência: busca operação pendente existente para o mesmo anime/episódio ou mesmo slot (temporada, número e áudio)
-  const existingIdx = currentOps.findIndex((op) =>
-    doesOutboxOpMatchEpisodeTarget(
-      op,
-      animeIdCandidates,
-      input.episodeId,
-      input.seasonNumber,
-      input.episodeNumber,
-      normalizedInputAudio,
-    ),
-  );
+  // Coalescência: busca TODAS as operações pendentes existentes para o mesmo anime/episódio ou mesmo slot
+  // (temporada, número e áudio), eliminando duplicatas pré-existentes no outbox.
+  const matchingIndices: number[] = [];
+  for (let i = 0; i < currentOps.length; i++) {
+    if (
+      doesOutboxOpMatchEpisodeTarget(
+        currentOps[i],
+        animeIdCandidates,
+        input.episodeId,
+        input.seasonNumber,
+        input.episodeNumber,
+        normalizedInputAudio,
+      )
+    ) {
+      matchingIndices.push(i);
+    }
+  }
+  const existingIdx = matchingIndices.length > 0 ? matchingIndices[0] : -1;
 
   // Se a fila estiver cheia e for uma nova operação independente, não descarta as pendências
   if (existingIdx === -1 && currentOps.length >= MAX_OUTBOX_SIZE) {
@@ -1189,7 +1196,40 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
   let operation: OutboxOperation;
 
   if (existingIdx !== -1) {
-    const existing = currentOps[existingIdx];
+    const mergeUpsertPayloads = (
+      prevPayload: EpisodePayload | undefined,
+      nextPayload: EpisodePayload | undefined,
+    ): EpisodePayload | undefined =>
+      prevPayload && nextPayload
+        ? {
+            ...prevPayload,
+            ...nextPayload,
+            ...(nextPayload.hikariPlayerEpisodeId === undefined &&
+            prevPayload.hikariPlayerEpisodeId !== undefined
+              ? { hikariPlayerEpisodeId: prevPayload.hikariPlayerEpisodeId }
+              : {}),
+            ...(nextPayload.thumbnail === undefined &&
+            nextPayload.replaceThumbnail !== true &&
+            prevPayload.thumbnail !== undefined
+              ? { thumbnail: prevPayload.thumbnail }
+              : {}),
+            ...(nextPayload.audio === undefined && prevPayload.audio !== undefined
+              ? { audio: prevPayload.audio }
+              : {}),
+          }
+        : nextPayload ?? prevPayload;
+
+    let existing = currentOps[existingIdx];
+    for (let k = 1; k < matchingIndices.length; k++) {
+      const dup = currentOps[matchingIndices[k]];
+      if (existing.type === "upsert" && dup.type === "upsert") {
+        existing = {
+          ...existing,
+          audio: existing.audio ?? dup.audio,
+          payload: mergeUpsertPayloads(existing.payload, dup.payload),
+        };
+      }
+    }
     const preservedAudio =
       normalizedInputAudio !== undefined ? normalizedInputAudio : existing.audio;
 
@@ -1207,46 +1247,22 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
         lastError: undefined,
         errorCategory: undefined,
       };
-      currentOps[existingIdx] = operation;
     }
     // Se existia upsert e agora é novo upsert: faz merge seletivo preservando
     // hikariPlayerEpisodeId, thumbnail e audio omitidos (a menos que haja limpeza explícita).
     else if (existing.type === "upsert" && input.type === "upsert") {
-      const prevPayload = existing.payload;
-      const nextPayload = input.payload;
-      const mergedPayload: EpisodePayload | undefined =
-        prevPayload && nextPayload
-          ? {
-              ...prevPayload,
-              ...nextPayload,
-              ...(nextPayload.hikariPlayerEpisodeId === undefined &&
-              prevPayload.hikariPlayerEpisodeId !== undefined
-                ? { hikariPlayerEpisodeId: prevPayload.hikariPlayerEpisodeId }
-                : {}),
-              ...(nextPayload.thumbnail === undefined &&
-              nextPayload.replaceThumbnail !== true &&
-              prevPayload.thumbnail !== undefined
-                ? { thumbnail: prevPayload.thumbnail }
-                : {}),
-              ...(nextPayload.audio === undefined && prevPayload.audio !== undefined
-                ? { audio: prevPayload.audio }
-                : {}),
-            }
-          : nextPayload ?? prevPayload;
-
       operation = {
         ...existing,
         animeId: input.animeId,
         episodeId: input.episodeId,
         audio: preservedAudio,
-        payload: mergedPayload,
+        payload: mergeUpsertPayloads(existing.payload, input.payload),
         createdAt: now,
         attempts: 0,
         status: "pending",
         lastError: undefined,
         errorCategory: undefined,
       };
-      currentOps[existingIdx] = operation;
     }
     // Se era delete e agora é upsert (ou delete repetido): preserva ordem e evita duplicação
     else {
@@ -1263,7 +1279,12 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
         lastError: undefined,
         errorCategory: undefined,
       };
-      currentOps[existingIdx] = operation;
+    }
+
+    currentOps[existingIdx] = operation;
+    // Remover quaisquer duplicatas extras já existentes para o mesmo episódio/slot
+    for (let k = matchingIndices.length - 1; k >= 1; k--) {
+      currentOps.splice(matchingIndices[k], 1);
     }
   } else {
     // Nova operação
@@ -2005,9 +2026,47 @@ export async function flushOutbox(options?: {
     );
 
     const failedParents = new Map<string, EpisodeSyncHttpError>();
+    const attemptedParentAliasIds = new Set<string>();
+    const nowMs = Date.now();
 
     for (const aId of eligibleAnimeIds) {
       if (!aId.startsWith("local-")) continue;
+
+      const matchedParentIds = collectSameAnimeIds(aId);
+      if (matchedParentIds.some((id) => attemptedParentAliasIds.has(id))) {
+        continue;
+      }
+      if (!options?.forceConflicts) {
+        const parentOps = readOutbox().filter(
+          (o) => doesOutboxOpMatchAnime(o, matchedParentIds) && o.status !== "conflict",
+        );
+        const maxAttempts = parentOps.reduce(
+          (max, o) => Math.max(max, o.attempts || 0),
+          0,
+        );
+        const latestAttemptAt = parentOps.reduce(
+          (max, o) => Math.max(max, o.lastAttemptAt || 0),
+          0,
+        );
+        if (maxAttempts > 0 && latestAttemptAt > 0) {
+          const backoffMs = Math.min(5 * 60 * 1000, 15_000 * 2 ** Math.min(maxAttempts - 1, 5));
+          if (nowMs - latestAttemptAt < backoffMs) {
+            for (const id of matchedParentIds) {
+              failedParents.set(
+                id,
+                new EpisodeSyncHttpError(
+                  "Aguardando intervalo antes de tentar consolidar o anime novamente.",
+                  { status: 0, category: "network" },
+                ),
+              );
+            }
+            continue;
+          }
+        }
+      }
+      for (const id of matchedParentIds) {
+        attemptedParentAliasIds.add(id);
+      }
 
       try {
         await consolidateAnimeParent(aId);
@@ -2016,10 +2075,11 @@ export async function flushOutbox(options?: {
           err,
           `Falha ao consolidar anime ${aId} no servidor.`,
         );
-        failedParents.set(aId, classified);
+        for (const id of matchedParentIds) {
+          failedParents.set(id, classified);
+        }
 
         if (classified.category === "auth") {
-          const matchedParentIds = collectSameAnimeIds(aId);
           mutateOutbox((current) =>
             current.map((o) =>
               doesOutboxOpMatchAnime(o, matchedParentIds) &&
@@ -2045,7 +2105,6 @@ export async function flushOutbox(options?: {
         const isConflictOrValidation =
           classified.category === "validation" || classified.category === "conflict";
 
-        const matchedParentIds = collectSameAnimeIds(aId);
         mutateOutbox((current) =>
           current.map((o) =>
             doesOutboxOpMatchAnime(o, matchedParentIds) &&

@@ -2407,6 +2407,17 @@ function AdminEditor() {
     }
 
     // 3. Persistência seletiva 1-para-1 apenas dos episódios alterados, adicionados ou pendentes no outbox
+    // Não dispara dezenas de POSTs de episódio (nem reenvia o anime pai repetidamente) se o salvamento
+    // principal falhou por erro não transitório (auth/validação/conflito/429) ou enquanto o ID ainda é local-*.
+    const blockedParentStatuses = new Set([400, 401, 403, 409, 422, 429]);
+    const shouldSkipEpisodeWritesAfterParentFailure =
+      !metadataSavedOnServer &&
+      (effectiveAnime.id.startsWith("local-") ||
+        (serverErrorStatus !== null && blockedParentStatuses.has(serverErrorStatus)));
+    if (shouldSkipEpisodeWritesAfterParentFailure) {
+      return;
+    }
+
     try {
       const animeTitleLabel =
         effectiveAnime.titleRomaji ||

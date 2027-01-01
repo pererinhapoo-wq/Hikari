@@ -20,6 +20,7 @@ import {
 } from "@/lib/home-recently-added.server";
 import {
   animeAdminPostSchema,
+  CatalogAnimeIdentityConflictError,
   executeAdminArchiveCatalogAnime,
   executeAdminUpsertCatalogAnime,
   sanitizeAdminCatalogImageUrl,
@@ -414,6 +415,17 @@ export async function handlePostCatalogAnime(
     if (err instanceof EpisodeMetadataConflictError) {
       return Response.json(
         { error: err.message, code: err.code, details: err.details },
+        { status: err.status },
+      );
+    }
+    if (err instanceof CatalogAnimeIdentityConflictError) {
+      return Response.json(
+        {
+          error: err.message,
+          code: err.code,
+          details: err.details,
+          conflictingCandidateIds: err.details.conflictingCandidateIds,
+        },
         { status: err.status },
       );
     }
