@@ -165,7 +165,7 @@ describe("Episode Report validation & API flow", () => {
       assertSameSite: () => {
         throw new CrossSiteRequestError();
       },
-      getSql: async () => sql,
+      getAdminSql: async () => sql,
     });
     assert.equal(res.status, 403);
     assert.equal(sql.queryCount, beforeQueries);
@@ -225,7 +225,7 @@ describe("Episode Report validation & API flow", () => {
         shouldRenewTrust: false,
         redisAvailable: false,
       }),
-      getSql: async () => sql,
+      getAdminSql: async () => sql,
       resolveUser: async () => {
         resolveUserCalled = true;
         return null;
@@ -234,8 +234,8 @@ describe("Episode Report validation & API flow", () => {
 
     assert.equal(res.status, 201);
     assert.equal(resolveUserCalled, false);
-    // 2 consultas: 1 para o diagnóstico temporário da conexão + 1 consulta atômica de inserção
-    assert.equal(sql.queryCount, 2);
+    // Uma única consulta atômica no HIKARI ADMIN; sem consulta de diagnóstico ou CORE legado.
+    assert.equal(sql.queryCount, 1);
 
     const payload = (await res.json()) as {
       ok: boolean;
@@ -310,7 +310,7 @@ describe("Episode Report validation & API flow", () => {
         shouldRenewTrust: false,
         redisAvailable: false,
       }),
-      getSql: async () => sql,
+      getAdminSql: async () => sql,
     });
 
     assert.equal(res.status, 409);
@@ -348,7 +348,7 @@ describe("Episode Report validation & API flow", () => {
             shouldRenewTrust: false,
             redisAvailable: false,
           }),
-          getSql: async () => sql,
+          getAdminSql: async () => sql,
         },
       );
       assert.equal(res.status, 201, `Report #${i} should succeed`);
@@ -364,7 +364,7 @@ describe("Episode Report validation & API flow", () => {
           shouldRenewTrust: false,
           redisAvailable: false,
         }),
-        getSql: async () => sql,
+        getAdminSql: async () => sql,
       },
     );
     assert.equal(blockedRes.status, 429);
@@ -396,7 +396,7 @@ describe("Episode Report validation & API flow", () => {
         shouldRenewTrust: false,
         redisAvailable: true,
       }),
-      getSql: async () => sql,
+      getAdminSql: async () => sql,
       resolveUser: async () => ({
         id: "user-123",
         name: "Hikari Tester",
