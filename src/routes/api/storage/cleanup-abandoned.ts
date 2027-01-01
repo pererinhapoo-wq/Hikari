@@ -13,8 +13,7 @@ import {
 
 export interface CleanupAbandonedDeps {
   assertSameSite?: () => void;
-  getSql?: () => Promise<SqlExecutor>;
-  resolveUser?: (request: Request, sql?: SqlExecutor) => Promise<ApiUser | null>;
+  resolveUser?: (request: Request) => Promise<ApiUser | null>;
   isAdmin?: (params: { userId: string; email?: string | null }) => Promise<boolean>;
   cleanupBlobs?: (
     urls: Array<string | null | undefined>,
