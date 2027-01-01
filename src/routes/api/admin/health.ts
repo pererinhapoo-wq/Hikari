@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+import { getHikariAdminSql, measureHikariAdminDatabaseProbe } from "@/lib/hikari-admin-db.server";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import {
@@ -19,6 +19,8 @@ export interface SystemHealthReport {
   database: {
     status: "online" | "degraded" | "offline";
     latencyMs: number;
+    connectionLatencyMs: number;
+    queryLatencyMs: number;
     version: string;
     databaseName: string;
     serverTime: string;
@@ -259,6 +261,7 @@ export async function collectAdminHealthDiagnostics(
   const timestamp = new Date().toISOString();
   let dbStatus = "online" as "online" | "degraded" | "offline";
   let dbLatencyMs = 0;
+  let dbConnectionLatencyMs = 0;
   let dbVersion = "PostgreSQL";
   let dbName = "hikari";
   let dbServerTime = timestamp;
@@ -266,15 +269,10 @@ export async function collectAdminHealthDiagnostics(
   let dbError: string | undefined;
 
   const dbCheckPromise = (async () => {
-    const start = performance.now();
-    const [verRow] = await sql.query<{
-      version: string;
-      db_name: string;
-      now_str: string;
-    }>(
-      `SELECT version() as version, current_database() as db_name, now()::text as now_str;`,
-    );
-    dbLatencyMs = Math.round(performance.now() - start);
+    const probe = await measureHikariAdminDatabaseProbe();
+    dbConnectionLatencyMs = probe.connectionLatencyMs;
+    dbLatencyMs = probe.queryLatencyMs;
+    const verRow = probe.row;
     if (verRow) {
       dbVersion = verRow.version.split(" on ")[0] || verRow.version;
       dbName = verRow.db_name;
@@ -336,6 +334,8 @@ export async function collectAdminHealthDiagnostics(
     database: {
       status: dbStatus,
       latencyMs: dbLatencyMs,
+      connectionLatencyMs: dbConnectionLatencyMs,
+      queryLatencyMs: dbLatencyMs,
       version: dbVersion,
       databaseName: dbName,
       serverTime: dbServerTime,
