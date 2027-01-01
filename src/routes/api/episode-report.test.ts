@@ -373,7 +373,8 @@ describe("Episode Report validation & API flow", () => {
     assert.equal(blockedBody.code, "RATE_LIMITED");
   });
 
-  it("attributes authenticated user when plausible auth credential is present", async () => {
+  it("attributes authenticated user via session without passing an admin/legacy SQL client", async () => {
+    let resolveUserArgsLength = -1;
     const req = new Request("http://localhost:3000/api/episode-report", {
       method: "POST",
       headers: {
@@ -397,14 +398,18 @@ describe("Episode Report validation & API flow", () => {
         redisAvailable: true,
       }),
       getAdminSql: async () => sql,
-      resolveUser: async () => ({
+      resolveUser: async (...args) => {
+        resolveUserArgsLength = args.length;
+        return {
         id: "user-123",
         name: "Hikari Tester",
         email: "tester@hikari.local",
         image: null,
-      }),
+        };
+      },
     });
 
+    assert.equal(resolveUserArgsLength, 1);
     assert.equal(res.status, 201);
     const body = (await res.json()) as { reportId: string };
     const saved = await pg.query<{ reporterUserId: string | null }>(
