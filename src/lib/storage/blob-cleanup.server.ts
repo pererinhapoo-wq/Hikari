@@ -305,12 +305,12 @@ const COMMENT_REFERENCE_COLUMNS: ReferenceColumn[] = [
 const PROFILE_REFERENCE_COLUMNS: ReferenceColumn[] = [
   { source: "profile.avatarUrl", table: "profile", expression: '"avatarUrl"' },
   { source: "profile.bannerUrl", table: "profile", expression: '"bannerUrl"' },
-  { source: "user_anime_tracking.animeSnapshot.cover", table: "user_anime_tracking", expression: '"animeSnapshot"->>'cover'', filterExpression: '"animeSnapshot"->>'cover'' },
-  { source: "user_anime_tracking.animeSnapshot.banner", table: "user_anime_tracking", expression: '"animeSnapshot"->>'banner'', filterExpression: '"animeSnapshot"->>'banner'' },
-  { source: "user_favorite.animeSnapshot.cover", table: "user_favorite", expression: '"animeSnapshot"->>'cover'', filterExpression: '"animeSnapshot"->>'cover'' },
-  { source: "user_favorite.animeSnapshot.banner", table: "user_favorite", expression: '"animeSnapshot"->>'banner'', filterExpression: '"animeSnapshot"->>'banner'' },
-  { source: "user_custom_list_item.animeSnapshot.cover", table: "user_custom_list_item", expression: '"animeSnapshot"->>'cover'', filterExpression: '"animeSnapshot"->>'cover'' },
-  { source: "user_custom_list_item.animeSnapshot.banner", table: "user_custom_list_item", expression: '"animeSnapshot"->>'banner'', filterExpression: '"animeSnapshot"->>'banner'' },
+  { source: "user_anime_tracking.animeSnapshot.cover", table: "user_anime_tracking", expression: `"animeSnapshot"->>'cover'`, filterExpression: `"animeSnapshot"->>'cover'` },
+  { source: "user_anime_tracking.animeSnapshot.banner", table: "user_anime_tracking", expression: `"animeSnapshot"->>'banner'`, filterExpression: `"animeSnapshot"->>'banner'` },
+  { source: "user_favorite.animeSnapshot.cover", table: "user_favorite", expression: `"animeSnapshot"->>'cover'`, filterExpression: `"animeSnapshot"->>'cover'` },
+  { source: "user_favorite.animeSnapshot.banner", table: "user_favorite", expression: `"animeSnapshot"->>'banner'`, filterExpression: `"animeSnapshot"->>'banner'` },
+  { source: "user_custom_list_item.animeSnapshot.cover", table: "user_custom_list_item", expression: `"animeSnapshot"->>'cover'`, filterExpression: `"animeSnapshot"->>'cover'` },
+  { source: "user_custom_list_item.animeSnapshot.banner", table: "user_custom_list_item", expression: `"animeSnapshot"->>'banner'`, filterExpression: `"animeSnapshot"->>'banner'` },
 ];
 
 function buildReferenceSql(
