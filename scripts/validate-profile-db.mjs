@@ -25,12 +25,6 @@ export const EXPECTED_PROFILE_MIGRATIONS = [
 export const EXPECTED_PROFILE_MIGRATION = EXPECTED_PROFILE_MIGRATIONS[0];
 
 export const EXPECTED_PROFILE_DATA_TABLES = [
-  "user_favorite",
-  "user_anime_tracking",
-  "user_custom_list",
-  "user_custom_list_item",
-  "user_episode_progress",
-  "user_watched_episode",
 ];
 
 export const EXPECTED_PRIVACY_COLUMNS = [
@@ -294,6 +288,12 @@ export function verifyPostApplyProfileState({
 
   if (!metadata?.profileTableExists) {
     errors.push('Table "profile" does not exist after migration.');
+  }
+  const missingDataTables = EXPECTED_PROFILE_DATA_TABLES.filter(
+    (table) => !metadata?.publicTables?.includes(table),
+  );
+  if (missingDataTables.length > 0) {
+    errors.push(`Missing PROFILE user-data tables: ${missingDataTables.join(", ")}.`);
   }
   const missingDataTables = EXPECTED_PROFILE_DATA_TABLES.filter(
     (table) => !metadata?.publicTables?.includes(table),
