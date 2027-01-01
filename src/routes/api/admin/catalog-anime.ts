@@ -179,6 +179,25 @@ export async function handlePostCatalogAnime(
     // A opção de Recém-Adicionados é independente da origem do anime e deve
     // ser persistida no Episode Storage inclusive no fluxo de importação Kitsu.
 
+    // Quando showInRecent é explicitamente alterado pelo admin, o Episode Storage
+    // é a fonte de verdade exclusiva, inclusive no fluxo de importação Kitsu.
+    if (
+      data.showInRecentExplicitlyEdited === true &&
+      typeof data.showInRecent !== "boolean"
+    ) {
+      return Response.json(
+        {
+          error:
+            "showInRecent deve ser estritamente boolean quando showInRecentExplicitlyEdited=true.",
+          code: "INVALID_SHOW_IN_RECENT",
+        },
+        { status: 400 },
+      );
+    }
+    const hasShowInRecentWrite =
+      data.showInRecentExplicitlyEdited === true &&
+      typeof data.showInRecent === "boolean";
+
     // Importação explícita do Kitsu é persistida diretamente no hikari-catalog.
     // Não consultar nem gravar no PostgreSQL Admin neste caminho: ele continua
     // reservado aos registros administrativos legados e às demais operações do Admin.
@@ -281,25 +300,6 @@ export async function handlePostCatalogAnime(
       }
     }
 
-    // Quando showInRecent é explicitamente alterado pelo admin, o novo Neon
-    // (HIKARI_EPISODE_DATABASE_URL) é a fonte de verdade exclusiva.
-    // Nunca grava quando omitido ou quando enviado sem `showInRecentExplicitlyEdited: true`.
-    if (
-      data.showInRecentExplicitlyEdited === true &&
-      typeof data.showInRecent !== "boolean"
-    ) {
-      return Response.json(
-        {
-          error:
-            "showInRecent deve ser estritamente boolean quando showInRecentExplicitlyEdited=true.",
-          code: "INVALID_SHOW_IN_RECENT",
-        },
-        { status: 400 },
-      );
-    }
-    const hasShowInRecentWrite =
-      data.showInRecentExplicitlyEdited === true &&
-      typeof data.showInRecent === "boolean";
     let authoritativeShowInRecent: { animeId: string; showInRecent: boolean } | null = null;
     if (hasShowInRecentWrite) {
       authoritativeShowInRecent = await (
