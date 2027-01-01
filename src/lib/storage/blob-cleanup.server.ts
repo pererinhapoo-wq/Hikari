@@ -57,8 +57,6 @@ export interface BlobReferenceSourceOptions {
   entitiesQuery?: ReferenceQuery;
   publicReadQuery?: ReferenceQuery;
   episodeSql?: SqlExecutor;
-  /** Compatibilidade para rotas antigas que injetavam o cliente HIKARI ADMIN como coreSql. */
-  coreSql?: SqlExecutor;
 }
 
 export interface BlobCleanupOptions extends BlobReferenceSourceOptions {
