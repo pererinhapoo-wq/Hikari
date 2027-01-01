@@ -99,8 +99,8 @@ async function getPool(): Promise<import("pg").Pool> {
     const { Pool, types } = await import("pg");
     const pool = new Pool({
       connectionString,
-      max: 2,
-      connectionTimeoutMillis: 5000,
+      max: 4,
+      connectionTimeoutMillis: 8000,
       idleTimeoutMillis: 30000,
       types: {
         getTypeParser(oid, format) {
