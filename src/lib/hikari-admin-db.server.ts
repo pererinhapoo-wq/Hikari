@@ -100,6 +100,10 @@ async function getPool(): Promise<import("pg").Pool> {
     const pool = new Pool({
       connectionString,
       max: 4,
+      // Workers podem suspender isolates e deixar sockets ociosos obsoletos.
+      // Um client é usado por checkout (inclusive toda a transação) e descartado
+      // ao ser devolvido ao pool, evitando reutilizar conexões já fechadas.
+      maxUses: 1,
       connectionTimeoutMillis: 8000,
       idleTimeoutMillis: 30000,
       types: {
