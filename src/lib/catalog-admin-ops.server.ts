@@ -211,6 +211,21 @@ export async function executeAdminUpsertCatalogAnime(
 
   const runTransaction = options?.withTransactionOverride ?? withHikariAdminTransaction;
   const txResult = await runTransaction(async (tx) => {
+    // Serializar gravações simultâneas da mesma identidade no próprio PostgreSQL.
+    // As chaves são ordenadas para evitar deadlocks quando mais de um ID externo coincide.
+    const identityLockKeys = Array.from(new Set([
+      `id:${data.id.trim()}`,
+      ...(data.anilistId ? [`anilist:${data.anilistId}`] : []),
+      ...(data.malId ? [`mal:${data.malId}`] : []),
+      ...(data.kitsuId ? [`kitsu:${data.kitsuId}`] : []),
+    ])).sort();
+    await tx.query(
+      `SELECT pg_advisory_xact_lock(hashtextextended(identity_key, 0))
+       FROM unnest($1::text[]) AS lock_keys(identity_key)
+       ORDER BY identity_key;`,
+      [identityLockKeys],
+    );
+
     // 1. Resolver identidade canônica / reutilização segura de ID original em recadastro
     const reregResolution = await resolveReregistrationTargetId(tx, {
       requestedId: data.id,
