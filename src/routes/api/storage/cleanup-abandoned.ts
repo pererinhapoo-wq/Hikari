@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, LegacyCoreDisabledError } from "@/lib/db";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { resolveApiUser, type ApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
