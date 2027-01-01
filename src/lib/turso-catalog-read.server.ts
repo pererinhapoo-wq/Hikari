@@ -6045,10 +6045,35 @@ export async function getTursoHomeRecentlyAdded(
         if (id) allAnimesById.set(id, raw);
       }
 
+      // Episode Storage may still authorize an older catalog ID. Resolve the
+      // complete alias chain before filtering so its canonical anime remains eligible.
+      const aliasCurrentByOldId = new Map<string, string>();
+      for (const raw of aliasRes.rows) {
+        const r = raw as Record<string, unknown>;
+        const oldId = toStringOrEmpty(r.old_id);
+        const currentId = toNullableString(r.current_id);
+        if (oldId && currentId) aliasCurrentByOldId.set(oldId, currentId);
+      }
+      const splitAllowedAnimeSet = allowedAnimeSet
+        ? new Set(
+            Array.from(allowedAnimeSet, (requestedId) => {
+              let currentId = requestedId;
+              const visited = new Set<string>([currentId]);
+              for (let depth = 0; depth < 50; depth += 1) {
+                const nextId = aliasCurrentByOldId.get(currentId);
+                if (!nextId || visited.has(nextId)) break;
+                currentId = nextId;
+                visited.add(currentId);
+              }
+              return currentId;
+            }),
+          )
+        : null;
+
       const publicAnimesById = new Map<string, RawTursoAnimeRow>();
       const canonicalKeyByAnimeId = new Map<string, string>();
       for (const [id, a] of allAnimesById.entries()) {
-        if (allowedAnimeSet && !allowedAnimeSet.has(id)) continue;
+        if (splitAllowedAnimeSet && !splitAllowedAnimeSet.has(id)) continue;
         const dupId = toNullableString(a.duplicate_of_id);
         const dupRow = dupId ? allAnimesById.get(dupId) : undefined;
         if (dupId && dupRow && (toBool(dupRow.hidden) || toNullableString(dupRow.archived_at))) {
@@ -6229,7 +6254,7 @@ export async function getTursoHomeRecentlyAdded(
           hasEpisode: true,
           isDubbed: entry.hasDubbedEpisode,
         });
-        if (allowedAnimeSet) {
+        if (splitAllowedAnimeSet) {
           slim.showInRecent = true;
         }
         const lastMs = toTimestampMs(entry.lastPublishedAt);
