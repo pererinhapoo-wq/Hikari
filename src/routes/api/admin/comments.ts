@@ -808,7 +808,7 @@ export async function handlePostAdminComments(
     if (action === "delete") {
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(commentsSql, commentId, {
-          coreSql,
+          adminSql: coreSql,
           del: deps.del,
           token: deps.token,
         });
@@ -817,7 +817,7 @@ export async function handlePostAdminComments(
           "@/lib/storage/blob-cleanup.server"
         );
         await deleteCommentTreeAndCleanupBlobs(commentsSql, commentId, {
-          coreSql,
+          adminSql: coreSql,
           del: deps?.del,
           token: deps?.token,
           maintenancePermit,

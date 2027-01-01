@@ -1,7 +1,12 @@
 import { del as vercelBlobDel, list as vercelBlobList } from "@vercel/blob";
-import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getProfileSql } from "@/lib/profile-db";
+import { getEpisodeSql } from "@/lib/episode-db";
+import { getCore2Sql } from "@/lib/core2-db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+import { executeTursoCatalogPrimaryQuery, executeTursoEpisodesQuery, executeTursoPublicReadQuery } from "@/lib/turso-catalog";
+import { executeTursoEntitiesQuery } from "@/lib/turso-entities";
 import {
   assertCommentsWritesAllowed,
   type CommentsMaintenancePermit,
@@ -39,10 +44,22 @@ export type BlobListFn = (options?: {
   prefix?: string;
 }) => Promise<BlobListPage>;
 
-export interface BlobCleanupOptions {
-  sql?: SqlExecutor;
+type ReferenceQuery = (statement: string, args: unknown[]) => Promise<unknown>;
+
+export interface BlobReferenceSourceOptions {
+  /** Bancos independentes; nenhum deles usa DATABASE_URL legado. */
+  adminSql?: SqlExecutor;
+  core2Sql?: SqlExecutor;
   commentsSql?: SqlExecutor | null;
   profileSql?: SqlExecutor | null;
+  catalogQuery?: ReferenceQuery;
+  episodesQuery?: ReferenceQuery;
+  entitiesQuery?: ReferenceQuery;
+  publicReadQuery?: ReferenceQuery;
+  episodeSql?: SqlExecutor;
+}
+
+export interface BlobCleanupOptions extends BlobReferenceSourceOptions {
   del?: BlobDeleteFn;
   token?: string;
   reason?: string;
@@ -91,10 +108,7 @@ export interface BlobOrphanAuditReport {
   entries: BlobOrphanAuditEntry[];
 }
 
-export interface BlobAuditOptions {
-  sql?: SqlExecutor;
-  commentsSql?: SqlExecutor | null;
-  profileSql?: SqlExecutor | null;
+export interface BlobAuditOptions extends BlobReferenceSourceOptions {
   list?: BlobListFn;
   token?: string;
   prefix?: string;
@@ -258,111 +272,145 @@ function normalizeRows<T>(result: unknown): T[] {
   return [];
 }
 
+interface ReferenceColumn {
+  source: string;
+  table: string;
+  expression: string;
+  filterExpression?: string;
+}
+
+const CORE2_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "user.image", table: "user", expression: '"image"' },
+];
+const ADMIN_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "catalog_anime.cover", table: "catalog_anime", expression: '"cover"' },
+  { source: "catalog_anime.banner", table: "catalog_anime", expression: '"banner"' },
+  { source: "catalog_episode.thumbnail", table: "catalog_episode", expression: '"thumbnail"' },
+];
+const CATALOG_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "catalog_anime.cover", table: "catalog_anime", expression: '"cover"' },
+  { source: "catalog_anime.banner", table: "catalog_anime", expression: '"banner"' },
+];
+const EPISODE_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "catalog_episode.thumbnail", table: "catalog_episode", expression: '"thumbnail"' },
+  { source: "episode_sources.img_url", table: "episode_sources", expression: '"img_url"' },
+];
+const NEON_EPISODE_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "catalog_episode.thumbnail", table: "catalog_episode", expression: '"thumbnail"' },
+];
+const PUBLIC_READ_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "public_anime_projection.cover", table: "public_anime_projection", expression: '"cover"' },
+  { source: "public_anime_projection.banner", table: "public_anime_projection", expression: '"banner"' },
+];
+const ENTITY_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "catalog_character.imageUrl", table: "catalog_character", expression: '"imageUrl"' },
+  { source: "catalog_studio.logoUrl", table: "catalog_studio", expression: '"logoUrl"' },
+  { source: "catalog_company.logoUrl", table: "catalog_company", expression: '"logoUrl"' },
+  { source: "catalog_person.imageUrl", table: "catalog_person", expression: '"imageUrl"' },
+];
+const COMMENT_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "comment.imageUrl", table: "comment", expression: '"imageUrl"' },
+];
+const PROFILE_REFERENCE_COLUMNS: ReferenceColumn[] = [
+  { source: "profile.avatarUrl", table: "profile", expression: '"avatarUrl"' },
+  { source: "profile.bannerUrl", table: "profile", expression: '"bannerUrl"' },
+  { source: "user_anime_tracking.animeSnapshot.cover", table: "user_anime_tracking", expression: `"animeSnapshot"->>'cover'`, filterExpression: `"animeSnapshot"->>'cover'` },
+  { source: "user_anime_tracking.animeSnapshot.banner", table: "user_anime_tracking", expression: `"animeSnapshot"->>'banner'`, filterExpression: `"animeSnapshot"->>'banner'` },
+  { source: "user_favorite.animeSnapshot.cover", table: "user_favorite", expression: `"animeSnapshot"->>'cover'`, filterExpression: `"animeSnapshot"->>'cover'` },
+  { source: "user_favorite.animeSnapshot.banner", table: "user_favorite", expression: `"animeSnapshot"->>'banner'`, filterExpression: `"animeSnapshot"->>'banner'` },
+  { source: "user_custom_list_item.animeSnapshot.cover", table: "user_custom_list_item", expression: `"animeSnapshot"->>'cover'`, filterExpression: `"animeSnapshot"->>'cover'` },
+  { source: "user_custom_list_item.animeSnapshot.banner", table: "user_custom_list_item", expression: `"animeSnapshot"->>'banner'`, filterExpression: `"animeSnapshot"->>'banner'` },
+];
+
+function buildReferenceSql(
+  columns: ReferenceColumn[],
+  dialect: "postgres" | "sqlite",
+  candidateUrls?: string[],
+): { statement: string; args: unknown[] } {
+  const args: unknown[] = [];
+  const rows = columns.map((column) => {
+    const filterExpression = column.filterExpression ?? column.expression;
+    let where = "";
+    if (candidateUrls) {
+      if (dialect === "postgres") {
+        args.push(candidateUrls);
+        where = ` WHERE ${filterExpression} = ANY(${args.length}::text[])`;
+      } else {
+        args.push(...candidateUrls);
+        where = ` WHERE ${filterExpression} IN (${candidateUrls.map(() => "?").join(", ")})`;
+      }
+    }
+    const trimFn = dialect === "sqlite" ? "trim" : "btrim";
+    return `SELECT '${column.source}' AS source, ${trimFn}(${column.expression}) AS ref_url FROM "${column.table}"${where}`;
+  });
+  return { statement: rows.join("\nUNION ALL\n"), args };
+}
+
+async function readPostgresReferences(
+  client: SqlExecutor,
+  columns: ReferenceColumn[],
+  candidateUrls?: string[],
+): Promise<Array<{ source: string; ref_url: string | null }>> {
+  const query = buildReferenceSql(columns, "postgres", candidateUrls);
+  const result = await client.query<{ source: string; ref_url: string | null }>(query.statement, query.args);
+  return normalizeRows<{ source: string; ref_url: string | null }>(result);
+}
+
+async function readTursoReferences(
+  query: ReferenceQuery,
+  columns: ReferenceColumn[],
+  candidateUrls?: string[],
+): Promise<Array<{ source: string; ref_url: string | null }>> {
+  const built = buildReferenceSql(columns, "sqlite", candidateUrls);
+  const result = await query(built.statement, built.args);
+  return normalizeRows<{ source: string; ref_url: string | null }>(result);
+}
+
+/** Lê todas as autoridades de mídia. Qualquer fonte indisponível interrompe a operação. */
+async function loadImageReferenceRows(
+  options: BlobReferenceSourceOptions = {},
+  candidateUrls?: string[],
+): Promise<Array<{ source: string; ref_url: string | null }>> {
+  if (options.commentsSql === null) throw new Error("Banco COMMENTS explicitamente indisponível.");
+  if (options.profileSql === null) throw new Error("Banco PROFILE explicitamente indisponível.");
+
+  const adminSql = options.adminSql ?? await getHikariAdminSql();
+  const core2Sql = options.core2Sql ?? await getCore2Sql();
+  const commentsSql = options.commentsSql ?? await getCommentsSql();
+  const profileSql = options.profileSql ?? await getProfileSql();
+  const episodeSql = options.episodeSql ?? await getEpisodeSql();
+  const catalogQuery = options.catalogQuery ?? (async (statement, args) => executeTursoCatalogPrimaryQuery(statement, args as never));
+  const episodesQuery = options.episodesQuery ?? (async (statement, args) => executeTursoEpisodesQuery(statement, args as never));
+  const entitiesQuery = options.entitiesQuery ?? (async (statement, args) => executeTursoEntitiesQuery(statement, args as never));
+  const publicReadQuery = options.publicReadQuery ?? (async (statement, args) => executeTursoPublicReadQuery(statement, args as never));
+
+  const results = await Promise.all([
+    readPostgresReferences(core2Sql, CORE2_REFERENCE_COLUMNS, candidateUrls),
+    readPostgresReferences(adminSql, ADMIN_REFERENCE_COLUMNS, candidateUrls),
+    readTursoReferences(catalogQuery, CATALOG_REFERENCE_COLUMNS, candidateUrls),
+    readTursoReferences(episodesQuery, EPISODE_REFERENCE_COLUMNS, candidateUrls),
+    readTursoReferences(entitiesQuery, ENTITY_REFERENCE_COLUMNS, candidateUrls),
+    readTursoReferences(publicReadQuery, PUBLIC_READ_REFERENCE_COLUMNS, candidateUrls),
+    readPostgresReferences(episodeSql, NEON_EPISODE_REFERENCE_COLUMNS, candidateUrls),
+    readPostgresReferences(commentsSql, COMMENT_REFERENCE_COLUMNS, candidateUrls),
+    readPostgresReferences(profileSql, PROFILE_REFERENCE_COLUMNS, candidateUrls),
+  ]);
+  return results.flat();
+}
+
 /**
- * Consulta todas as tabelas persistentes dos bancos CORE, COMMENTS e PROFILE que armazenam URLs
- * de imagem para identificar com segurança se alguma URL candidata ainda está referenciada.
- *
- * FALHA FECHADA: se a consulta em CORE, COMMENTS ou PROFILE falhar (ou DATABASE_URL_COMMENTS /
- * DATABASE_URL_PROFILE estiverem ausentes), lança erro para impedir exclusão indevida.
- * Nunca faz fallback para o CORE.
+ * Consulta referências nos bancos atuais: CORE 2, HIKARI ADMIN, quatro bases Turso,
+ * COMMENTS e PROFILE. O CORE legado não participa desta verificação.
  */
 export async function findActiveImageReferences(
-  sql: SqlExecutor,
   candidateUrls: string[],
-  commentsSql?: SqlExecutor | null,
-  profileSql?: SqlExecutor | null,
+  options: BlobReferenceSourceOptions = {},
 ): Promise<Set<string>> {
-  const uniqueUrls = Array.from(
-    new Set(
-      candidateUrls
-        .map((u) => normalizeCandidateUrl(u))
-        .filter((u): u is string => Boolean(u)),
-    ),
-  );
-
-  if (uniqueUrls.length === 0) {
-    return new Set<string>();
-  }
-
-  const corePromise = sql.query<{ ref_url: string | null }>(
-    `
-      SELECT DISTINCT ref_url
-      FROM (
-        SELECT btrim("image") AS ref_url FROM "user" WHERE "image" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("cover") AS ref_url FROM "catalog_anime" WHERE "cover" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("banner") AS ref_url FROM "catalog_anime" WHERE "banner" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("thumbnail") AS ref_url FROM "catalog_episode" WHERE "thumbnail" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("imageUrl") AS ref_url FROM "catalog_character" WHERE "imageUrl" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("logoUrl") AS ref_url FROM "catalog_studio" WHERE "logoUrl" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("logoUrl") AS ref_url FROM "catalog_company" WHERE "logoUrl" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("imageUrl") AS ref_url FROM "catalog_person" WHERE "imageUrl" = ANY($1::text[])
-      ) refs
-      WHERE ref_url IS NOT NULL AND ref_url <> '';
-    `,
-    [uniqueUrls],
-  );
-
-  const commentsPromise = (async () => {
-    if (commentsSql === null) {
-      return [] as Array<{ ref_url: string | null }>;
-    }
-    const resolvedCommentsSql = commentsSql ?? (await getCommentsSql());
-    const commentRes = await resolvedCommentsSql.query<{ ref_url: string | null }>(
-      `
-        SELECT DISTINCT btrim("imageUrl") AS ref_url
-        FROM "comment"
-        WHERE "imageUrl" = ANY($1::text[])
-          AND "imageUrl" IS NOT NULL
-          AND "imageUrl" <> '';
-      `,
-      [uniqueUrls],
-    );
-    return normalizeRows<{ ref_url: string | null }>(commentRes);
-  })();
-
-  const profilePromise = (async () => {
-    if (profileSql === null) {
-      return [] as Array<{ ref_url: string | null }>;
-    }
-    const resolvedProfileSql = profileSql ?? (await getProfileSql());
-    const profileRes = await resolvedProfileSql.query<{ ref_url: string | null }>(
-      `
-        SELECT DISTINCT ref_url
-        FROM (
-          SELECT btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" = ANY($1::text[])
-          UNION ALL
-          SELECT btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" = ANY($1::text[])
-        ) p_refs
-        WHERE ref_url IS NOT NULL AND ref_url <> '';
-      `,
-      [uniqueUrls],
-    );
-    return normalizeRows<{ ref_url: string | null }>(profileRes);
-  })();
-
-  const [queryResult, commentRows, profileRows] = await Promise.all([
-    corePromise,
-    commentsPromise,
-    profilePromise,
-  ]);
-
+  const uniqueUrls = Array.from(new Set(candidateUrls.map(normalizeCandidateUrl).filter((u): u is string => Boolean(u))));
+  if (uniqueUrls.length === 0) return new Set<string>();
+  const rows = await loadImageReferenceRows(options, uniqueUrls);
   const referenced = new Set<string>();
-  for (const row of normalizeRows<{ ref_url: string | null }>(queryResult)) {
-    const clean = normalizeCandidateUrl(row?.ref_url);
-    if (clean) referenced.add(clean);
-  }
-  for (const row of commentRows) {
-    const clean = normalizeCandidateUrl(row?.ref_url);
-    if (clean) referenced.add(clean);
-  }
-  for (const row of profileRows) {
+  for (const row of rows) {
     const clean = normalizeCandidateUrl(row?.ref_url);
     if (clean) referenced.add(clean);
   }
@@ -431,28 +479,8 @@ export async function deleteUnreferencedBlobsSafely(
   }
 
   let referencedSet: Set<string>;
-  if (!options.sql && isLegacyCoreDisabled()) {
-    return {
-      ok: false,
-      aborted: true,
-      reason: options.reason,
-      deleted: [],
-      skippedReferenced: [],
-      skippedUnmanaged,
-      skippedNoToken: [],
-      failed: [],
-      abortError:
-        "Neon CORE legado (DATABASE_URL) desativado operacionalmente; limpeza abortada para preservar imagens existentes.",
-    };
-  }
   try {
-    const sql = options.sql ?? (await getSql());
-    referencedSet = await findActiveImageReferences(
-      sql,
-      managedUrls,
-      options.commentsSql,
-      options.profileSql,
-    );
+    referencedSet = await findActiveImageReferences(managedUrls, options);
   } catch (err) {
     const errMsg =
       err instanceof Error ? err.message : "Falha na consulta de referências no DB.";
@@ -586,9 +614,7 @@ export async function collectCommentTreeImageUrls(
 export async function deleteCommentTreeAndCleanupBlobs(
   commentsSql: SqlExecutor,
   commentId: string,
-  options: Omit<BlobCleanupOptions, "sql" | "commentsSql"> & {
-    coreSql?: SqlExecutor;
-    profileSql?: SqlExecutor | null;
+  options: Omit<BlobCleanupOptions, "commentsSql"> & {
     maintenancePermit?: CommentsMaintenancePermit | null;
   } = {},
 ): Promise<{
@@ -598,11 +624,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   cleanup: BlobCleanupResult;
 }> {
   await assertCommentsWritesAllowed(
-    options.coreSql ??
-      (async () => {
-        const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
-        return getHikariAdminSql();
-      }),
+    options.adminSql ?? getHikariAdminSql,
     {
       permit: options.maintenancePermit,
     },
@@ -621,7 +643,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   if (deletedRows.length > 0 && imageUrls.length > 0) {
     cleanup = await deleteUnreferencedBlobsSafely(imageUrls, {
       ...options,
-      sql: options.coreSql,
+      adminSql: options.adminSql,
       commentsSql,
       profileSql: options.profileSql,
       reason: options.reason ?? "comment_tree_delete",
@@ -664,7 +686,7 @@ function addRefSource(
 
 /**
  * AUDITORIA SOMENTE LEITURA (FASE G) DO VERCEL BLOB.
- * Lista objetos via `@vercel/blob` `list()` e compara com todas as tabelas do PostgreSQL,
+ * Lista objetos via `@vercel/blob` `list()` e compara com todas as bases isoladas do Hikari,
  * incluindo registros arquivados e snapshots JSONB de usuários (`animeSnapshot`).
  * NUNCA executa `del()` ou qualquer exclusão em massa.
  */
@@ -750,81 +772,13 @@ export async function auditVercelBlobOrphans(
   let dbAuditError: string | undefined;
 
   try {
-    if (!options.sql && isLegacyCoreDisabled()) {
-      throw new Error(
-        "Neon CORE legado (DATABASE_URL) desativado operacionalmente; auditoria parcial.",
-      );
-    }
-    const sql = options.sql ?? (await getSql());
-    const resolvedCommentsSql =
-      options.commentsSql !== undefined ? options.commentsSql : await getCommentsSql();
-    const resolvedProfileSql =
-      options.profileSql !== undefined ? options.profileSql : await getProfileSql();
-
-    const [primaryRes, commentRes, profileRes, snapshotRes] = await Promise.all([
-      sql.query<{ source: string; ref_url: string | null }>(`
-        SELECT 'user.image' AS source, btrim("image") AS ref_url FROM "user" WHERE "image" IS NOT NULL AND "image" <> ''
-        UNION ALL
-        SELECT CASE WHEN "archived_at" IS NULL THEN 'catalog_anime.cover' ELSE 'catalog_anime(archived).cover' END AS source, btrim("cover") AS ref_url FROM "catalog_anime" WHERE "cover" IS NOT NULL AND "cover" <> ''
-        UNION ALL
-        SELECT CASE WHEN "archived_at" IS NULL THEN 'catalog_anime.banner' ELSE 'catalog_anime(archived).banner' END AS source, btrim("banner") AS ref_url FROM "catalog_anime" WHERE "banner" IS NOT NULL AND "banner" <> ''
-        UNION ALL
-        SELECT 'catalog_episode.thumbnail' AS source, btrim("thumbnail") AS ref_url FROM "catalog_episode" WHERE "thumbnail" IS NOT NULL AND "thumbnail" <> ''
-        UNION ALL
-        SELECT 'catalog_character.imageUrl' AS source, btrim("imageUrl") AS ref_url FROM "catalog_character" WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> ''
-        UNION ALL
-        SELECT 'catalog_studio.logoUrl' AS source, btrim("logoUrl") AS ref_url FROM "catalog_studio" WHERE "logoUrl" IS NOT NULL AND "logoUrl" <> ''
-        UNION ALL
-        SELECT 'catalog_company.logoUrl' AS source, btrim("logoUrl") AS ref_url FROM "catalog_company" WHERE "logoUrl" IS NOT NULL AND "logoUrl" <> ''
-        UNION ALL
-        SELECT 'catalog_person.imageUrl' AS source, btrim("imageUrl") AS ref_url FROM "catalog_person" WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> '';
-      `),
-      resolvedCommentsSql
-        ? resolvedCommentsSql.query<{ source: string; ref_url: string | null }>(`
-            SELECT 'comment.imageUrl' AS source, btrim("imageUrl") AS ref_url
-            FROM "comment"
-            WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> '';
-          `)
-        : Promise.resolve([] as Array<{ source: string; ref_url: string | null }>),
-      resolvedProfileSql
-        ? resolvedProfileSql.query<{ source: string; ref_url: string | null }>(`
-            SELECT 'profile.avatarUrl' AS source, btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" IS NOT NULL AND "avatarUrl" <> ''
-            UNION ALL
-            SELECT 'profile.bannerUrl' AS source, btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" IS NOT NULL AND "bannerUrl" <> '';
-          `)
-        : Promise.resolve([] as Array<{ source: string; ref_url: string | null }>),
-      sql.query<{ source: string; ref_url: string | null }>(`
-        SELECT 'user_anime_tracking.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
-        FROM "user_anime_tracking" WHERE "animeSnapshot"->>'cover' IS NOT NULL
-        UNION ALL
-        SELECT 'user_anime_tracking.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
-        FROM "user_anime_tracking" WHERE "animeSnapshot"->>'banner' IS NOT NULL
-        UNION ALL
-        SELECT 'user_favorite.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
-        FROM "user_favorite" WHERE "animeSnapshot"->>'cover' IS NOT NULL
-        UNION ALL
-        SELECT 'user_favorite.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
-        FROM "user_favorite" WHERE "animeSnapshot"->>'banner' IS NOT NULL
-        UNION ALL
-        SELECT 'user_custom_list_item.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
-        FROM "user_custom_list_item" WHERE "animeSnapshot"->>'cover' IS NOT NULL
-        UNION ALL
-        SELECT 'user_custom_list_item.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
-        FROM "user_custom_list_item" WHERE "animeSnapshot"->>'banner' IS NOT NULL;
-      `),
-    ]);
-
-    for (const row of normalizeRows<{ source: string; ref_url: string | null }>(primaryRes)) {
-      addRefSource(canonicalRefs, row.ref_url, row.source);
-    }
-    for (const row of normalizeRows<{ source: string; ref_url: string | null }>(commentRes)) {
-      addRefSource(canonicalRefs, row.ref_url, row.source);
-    }
-    for (const row of normalizeRows<{ source: string; ref_url: string | null }>(profileRes)) {
-      addRefSource(canonicalRefs, row.ref_url, row.source);
-    }
-    for (const row of normalizeRows<{ source: string; ref_url: string | null }>(snapshotRes)) {
-      addRefSource(snapshotRefs, row.ref_url, row.source);
+    const referenceRows = await loadImageReferenceRows(options);
+    for (const row of referenceRows) {
+      if (row.source.includes("animeSnapshot")) {
+        addRefSource(snapshotRefs, row.ref_url, row.source);
+      } else {
+        addRefSource(canonicalRefs, row.ref_url, row.source);
+      }
     }
   } catch (err) {
     dbAuditComplete = false;

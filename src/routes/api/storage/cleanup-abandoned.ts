@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, LegacyCoreDisabledError } from "@/lib/db";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { resolveApiUser, type ApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
@@ -9,13 +8,11 @@ import {
   isManagedVercelBlobUrl,
   type BlobCleanupOptions,
   type BlobCleanupResult,
-  type SqlExecutor,
 } from "@/lib/storage/blob-cleanup.server";
 
 export interface CleanupAbandonedDeps {
   assertSameSite?: () => void;
-  getSql?: () => Promise<SqlExecutor>;
-  resolveUser?: (request: Request, sql?: SqlExecutor) => Promise<ApiUser | null>;
+  resolveUser?: (request: Request) => Promise<ApiUser | null>;
   isAdmin?: (params: { userId: string; email?: string | null }) => Promise<boolean>;
   cleanupBlobs?: (
     urls: Array<string | null | undefined>,
@@ -33,11 +30,8 @@ export async function handlePostCleanupAbandoned(
     const checkSameSite = deps.assertSameSite ?? assertSameSiteRequest;
     checkSameSite();
 
-    const sql = deps.getSql ? await deps.getSql() : await getSql();
-    const resolveUser =
-      deps.resolveUser ??
-      ((req, db) => resolveApiUser(req, db as Parameters<typeof resolveApiUser>[1]));
-    const actor = await resolveUser(request, sql);
+    const resolveUser = deps.resolveUser ?? ((req) => resolveApiUser(req));
+    const actor = await resolveUser(request);
 
     if (!actor?.id) {
       return Response.json(
@@ -110,7 +104,6 @@ export async function handlePostCleanupAbandoned(
 
     const cleanupFn = deps.cleanupBlobs ?? deleteUnreferencedBlobsSafely;
     const result = await cleanupFn(managedUrls, {
-      sql,
       reason: "abandoned_session_upload",
     });
 
@@ -129,7 +122,7 @@ export async function handlePostCleanupAbandoned(
     console.error("[api/storage/cleanup-abandoned] Erro ao limpar uploads:", err);
     return Response.json(
       { error: "Erro interno ao processar limpeza de uploads." },
-      { status: err instanceof LegacyCoreDisabledError ? 503 : 500 },
+      { status: 500 },
     );
   }
 }

@@ -83,7 +83,7 @@ export async function cleanupReplacedEpisodeThumbnail(
   if (!prev || prev === next) return;
   try {
     await (deps?.cleanupBlobs ?? deleteUnreferencedBlobsSafely)([prev], {
-      sql,
+      adminSql: sql,
       del: deps?.del,
       token: deps?.token,
       reason: "catalog_episode_upsert",

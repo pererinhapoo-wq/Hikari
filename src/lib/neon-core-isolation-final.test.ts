@@ -59,6 +59,7 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       "src/routes/api/admin/comments.ts",
       "src/routes/api/admin/comment-reports.ts",
       "src/lib/storage/blob-cleanup.server.ts",
+      "src/routes/api/storage/cleanup-abandoned.ts",
     ];
     for (const file of guardedFiles) {
       const content = readFileSync(file, "utf8");
@@ -135,12 +136,24 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
         );
       }
       if (file === "src/lib/storage/blob-cleanup.server.ts") {
-        // deleteCommentTreeAndCleanupBlobs must use getHikariAdminSql, not getSql
-        assert.equal(
-          content.includes("assertCommentsWritesAllowed(options.coreSql ?? getSql"),
-          false,
-          `${file} ainda passa getSql para assertCommentsWritesAllowed`,
+        assert.doesNotMatch(
+          content,
+          /\bgetSql\b|isLegacyCoreDisabled/,
+          "blob cleanup must never connect to legacy CORE",
         );
+        for (const source of [
+          "getCore2Sql",
+          "getHikariAdminSql",
+          "getEpisodeSql",
+          "getCommentsSql",
+          "getProfileSql",
+          "executeTursoCatalogPrimaryQuery",
+          "executeTursoEpisodesQuery",
+          "executeTursoEntitiesQuery",
+          "executeTursoPublicReadQuery",
+        ]) {
+          assert.match(content, new RegExp(source), `blob cleanup precisa consultar ${source}`);
+        }
         continue;
       }
       assert.equal(

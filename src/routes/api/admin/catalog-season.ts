@@ -317,7 +317,7 @@ export async function handleDeleteCatalogSeason(
       try {
         if (deps?.cleanupBlobs) {
           await deps.cleanupBlobs(deletedThumbUrls, {
-            sql,
+            adminSql: sql,
             del: deps.del,
             token: deps.token,
             reason: "catalog_season_delete",
@@ -327,7 +327,7 @@ export async function handleDeleteCatalogSeason(
             "@/lib/storage/blob-cleanup.server"
           );
           await deleteUnreferencedBlobsSafely(deletedThumbUrls, {
-            sql,
+            adminSql: sql,
             del: deps?.del,
             token: deps?.token,
             reason: "catalog_season_delete",
