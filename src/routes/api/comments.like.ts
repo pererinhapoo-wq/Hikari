@@ -250,7 +250,7 @@ export async function handlePostCommentLike(
       dislikes: 0,
     };
 
-    // 4. Sincronização de notificação no CORE legado apenas quando disponível (sem fallback para Neon CORE desativado)
+    // 4. Sincronização de notificação no banco OPERATIONS
     if (commentAuthorId && commentAuthorId !== apiUser.id) {
       try {
         const profileSql = deps?.getProfileSql
@@ -269,7 +269,7 @@ export async function handlePostCommentLike(
           );
           const likeMessage = `${actorName} curtiu seu comentário.`;
 
-          // Busca notificação existente no CORE DB
+          // Busca notificação existente no OPERATIONS DB
           const existingNotifResult = await notificationSql.query(
             `
               select "id", "actorId"
@@ -388,7 +388,7 @@ export async function handlePostCommentLike(
             );
           }
         } else if (wasLikedBefore) {
-          // Busca no COMMENTS DB o próximo liker recente e hidrata o nome no CORE DB
+          // Busca no COMMENTS DB o próximo liker recente e hidrata o nome no OPERATIONS DB
           const remainingCandidatesResult = await commentsSql.query(
             `
               select cl."userId"
