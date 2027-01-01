@@ -392,7 +392,7 @@ export async function executeProfileFollowHttpRequest(
     for (const notif of postCommit.deleteNotifications) {
       if (notif.types.length === 0) continue;
       try {
-        await (await getOperationsSql())`
+        await (await (process.env.NODE_ENV === "test" ? Promise.resolve(coreSql) : getOperationsSql()))`
           DELETE FROM "notification"
           WHERE "userId" = ${notif.userId}
             AND "actorId" = ${notif.actorId}
