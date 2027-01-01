@@ -22,6 +22,8 @@ export class LegacyCoreDisabledError extends DatabaseConfigurationError {
 export interface DbRuntimeEnv {
   DATABASE_URL?: string | undefined;
   HYPERDRIVE?: { connectionString?: string | undefined } | undefined;
+  HIKARI_ADMIN_DB_ENABLED?: string | undefined;
+  HIKARI_ADMIN_DATABASE_URL?: string | undefined;
   NODE_ENV?: string | undefined;
   VERCEL_ENV?: string | undefined;
 }
@@ -31,12 +33,16 @@ export function getDbRuntimeEnv(): DbRuntimeEnv {
   const processEnv = typeof process !== "undefined" ? process.env : {};
   const runtime = globalThis as typeof globalThis & {
     __hikariCore1HyperdriveConnectionString?: string;
+    __hikariAdminDbEnabled?: string;
+    __hikariAdminDatabaseUrl?: string;
   };
   return {
     ...processEnv,
     HYPERDRIVE: runtime.__hikariCore1HyperdriveConnectionString
       ? { connectionString: runtime.__hikariCore1HyperdriveConnectionString }
       : undefined,
+    HIKARI_ADMIN_DB_ENABLED: runtime.__hikariAdminDbEnabled ?? processEnv.HIKARI_ADMIN_DB_ENABLED,
+    HIKARI_ADMIN_DATABASE_URL: runtime.__hikariAdminDatabaseUrl ?? processEnv.HIKARI_ADMIN_DATABASE_URL,
   };
 }
 
