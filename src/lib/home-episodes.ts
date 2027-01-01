@@ -239,7 +239,7 @@ async function queryHomePublicEpisodesFromDb(
       const visibilitySource = options?.sqlOverride
         ? "neon"
         : getActiveRedisCatalogSource();
-      visCtx = await getServerPublicVisibilityContext(undefined, {
+      visCtx = await getServerPublicVisibilityContext(options?.sqlOverride, {
         redisOverride: options?.redisOverride,
         sourceOverride: visibilitySource,
         allowNeonFallback: visibilitySource !== "turso",
@@ -558,7 +558,7 @@ export async function executeGetHomePublicEpisodes(options?: {
         activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext(undefined, {
+        const visCtx = await getServerPublicVisibilityContext(options?.sqlOverride, {
           redisOverride,
           sourceOverride: activeSource,
           allowNeonFallback: activeSource !== "turso",
@@ -610,11 +610,11 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      const visCtx = await getServerPublicVisibilityContext(undefined, {
-          redisOverride,
-          sourceOverride: activeSource,
-          allowNeonFallback: activeSource !== "turso",
-        });
+      const visCtx = await getServerPublicVisibilityContext(options?.sqlOverride, {
+        redisOverride,
+        sourceOverride: activeSource,
+        allowNeonFallback: activeSource !== "turso",
+      });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
