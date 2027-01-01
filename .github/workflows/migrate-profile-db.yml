@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm_profile_migration:
-        description: 'Digite exatamente APPLY_PROFILE_0001 para confirmar a aplicação da migration PROFILE'
+        description: 'Digite exatamente APPLY_PROFILE_0001 para confirmar a aplicação da migration PROFILE 0002 (a base 0001 já existe)'
         required: true
         type: string
         default: ''
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   migrate-profile-db:
-    name: Controlled Apply Neon PROFILE (0001 + 0002)
+    name: Controlled Apply Neon PROFILE (existing 0001 + pending 0002)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
