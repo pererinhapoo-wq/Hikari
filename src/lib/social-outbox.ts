@@ -331,7 +331,7 @@ async function isSocialEventStillApplicable(
 }
 
 /**
- * Dispatch single event to CORE with idempotency and obsolescence guards.
+ * Dispatch single event to OPERATIONS with idempotency and obsolescence guards.
  */
 async function dispatchEventToCore(
   coreSql: Sql,
@@ -390,7 +390,7 @@ async function dispatchEventToCore(
         type: "follow_accept",
         message: `${actorName} aceitou sua solicitação para seguir.`,
       }, socialSql);
-      // Clean up the initial follow_request notification in CORE
+      // Clean up the initial follow_request notification in OPERATIONS
       await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${actorId}
