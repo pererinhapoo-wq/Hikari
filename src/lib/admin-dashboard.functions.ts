@@ -492,11 +492,13 @@ export const fetchAdminAnimeDetail = createServerFn({
   .validator(adminDetailIdSchema)
   .handler(async ({ data }) => {
     const { fetchTursoAdminAnimeDetail } = await import("@/lib/turso-catalog-admin.server");
-    try {
-      const tursoAnime = await fetchTursoAdminAnimeDetail(data.id);
-      if (tursoAnime) return tursoAnime;
-    } catch (error) {
-      console.warn("[admin detail] Não foi possível consultar hikari-catalog:", error);
+    if (data.id.startsWith("kitsu-")) {
+      try {
+        const tursoAnime = await fetchTursoAdminAnimeDetail(data.id);
+        if (tursoAnime) return tursoAnime;
+      } catch (error) {
+        console.warn("[admin detail] Não foi possível consultar hikari-catalog:", error);
+      }
     }
 
     const [sql, { executeFetchAnimeDetail }] = await Promise.all([
