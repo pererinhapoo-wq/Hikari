@@ -82,7 +82,7 @@ export interface KitsuEpisodeAttributes {
   description?: string | null;
   airdate?: string | null;
   length?: number | null;
-  thumbnail?: {
+  thumbnail?: string | {
     original?: string | null;
     large?: string | null;
     medium?: string | null;
