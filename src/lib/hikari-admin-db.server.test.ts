@@ -32,6 +32,17 @@ test("HIKARI ADMIN requires its own enabled flag and URL", () => {
   );
 });
 
+test("HIKARI ADMIN prefers CORE 1 Hyperdrive when enabled", () => {
+  assert.equal(
+    resolveHikariAdminDatabaseUrl({
+      HIKARI_ADMIN_DB_ENABLED: "true",
+      HYPERDRIVE: { connectionString: "postgres://core1.hyperdrive/db" },
+      HIKARI_ADMIN_DATABASE_URL: "postgres://legacy-admin/db",
+    }),
+    "postgres://core1.hyperdrive/db",
+  );
+});
+
 test("HIKARI ADMIN HTTP export never falls back to DATABASE_URL", () => {
   assert.throws(
     () => createHikariAdminHttpSql({
