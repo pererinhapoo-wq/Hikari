@@ -1096,7 +1096,7 @@ test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponí
   const catalogDb = await createPureHikariCatalogDb();
   try {
     const input = {
-      id: "new",
+      id: "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
       kitsuId: 55,
       anilistId: 12345,
       malId: 54321,
@@ -1146,6 +1146,11 @@ test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponí
       args: ["55"],
     });
     assert.equal(String(idAlias.rows[0]?.current_id), "kitsu-55");
+    const localIdAlias = await catalogDb.execute({
+      sql: `SELECT "current_id" FROM "catalog_anime_id_alias" WHERE "old_id" = ?`,
+      args: ["local-ce341876-5d6e-4630-a6c8-e58e199c5333"],
+    });
+    assert.equal(String(localIdAlias.rows[0]?.current_id), "kitsu-55");
 
     const search = await searchTursoAdminCatalog(
       { q: "black test" },
@@ -1205,29 +1210,16 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
       { clientOverride: catalogDb },
     );
 
-    // A importação pode manter um ID local como identidade canônica no Turso.
-    await catalogDb.execute({
-      sql: `UPDATE "catalog_anime" SET "id" = ? WHERE "id" = ?`,
-      args: ["local-ce341876-5d6e-4630-a6c8-e58e199c5333", "kitsu-77"],
-    });
-    await catalogDb.execute({
-      sql: `UPDATE "catalog_anime_id_alias" SET "current_id" = ? WHERE "current_id" = ?`,
-      args: ["local-ce341876-5d6e-4630-a6c8-e58e199c5333", "kitsu-77"],
-    });
-
     const archived = await archiveTursoKitsuAnime(
       "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
       { clientOverride: catalogDb },
     );
-    assert.deepEqual(archived, {
-      found: true,
-      animeId: "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
-    });
+    assert.deepEqual(archived, { found: true, animeId: "kitsu-77" });
 
     const row = await catalogDb.execute({
       sql: `SELECT "archived_at", "hidden", "anilistId", "malId", "kitsuId"
             FROM "catalog_anime" WHERE "id" = ?`,
-      args: ["local-ce341876-5d6e-4630-a6c8-e58e199c5333"],
+      args: ["kitsu-77"],
     });
     assert.equal(row.rows.length, 1);
     assert.ok(row.rows[0]?.archived_at);
