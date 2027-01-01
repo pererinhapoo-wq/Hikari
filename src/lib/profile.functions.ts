@@ -792,6 +792,36 @@ async function getSafeUserCommentCount(
   }
 }
 
+async function withProfileDependencyFallback<T>(
+  dependency: "COMMENTS" | "SOCIAL",
+  promise: Promise<T>,
+  fallback: T,
+  timeoutMs = 4_000,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.catch((err) => {
+        console.warn(
+          `[profile] ${dependency} indisponível; usando dados alternativos:`,
+          err instanceof Error ? err.message : err,
+        );
+        return fallback;
+      }),
+      new Promise<T>((resolve) => {
+        timeout = setTimeout(() => {
+          console.warn(
+            `[profile] ${dependency} excedeu ${timeoutMs}ms; carregamento principal continuará sem essa seção.`,
+          );
+          resolve(fallback);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
+}
+
 export async function executeGetProfile(
   sql: Sql,
   userId: string,
@@ -800,27 +830,31 @@ export async function executeGetProfile(
   profileSqlOverride?: Sql,
 ): Promise<UserProfile> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
-  const [initialRow, commentCount, blockedSet] = await Promise.all([
-    queryMainUserProfileRow(sql, userId, profileSql),
-    getSafeUserCommentCount(userId, commentsSqlOverride),
-    getBlockedUserIds(socialSql, userId),
-  ]);
-
-  let followersCount: number;
-  let followingCount: number;
-  try {
+  const socialCountsPromise = (async () => {
+    const socialSql = socialSqlOverride ?? (await getSocialSql());
+    const blockedSet = await getBlockedUserIds(socialSql, userId);
     const blockedList = Array.from(blockedSet);
-    const [fCount, ingCount] = await Promise.all([
+    const [followersCount, followingCount] = await Promise.all([
       socialCountFollowers(socialSql, userId, blockedList),
       socialCountFollowing(socialSql, userId, blockedList),
     ]);
-    followersCount = fCount;
-    followingCount = ingCount;
-  } catch {
-    followersCount = 0;
-    followingCount = 0;
-  }
+    return { followersCount, followingCount };
+  })();
+
+  const [initialRow, commentCount, socialCounts] = await Promise.all([
+    queryMainUserProfileRow(sql, userId, profileSql),
+    withProfileDependencyFallback(
+      "COMMENTS",
+      getSafeUserCommentCount(userId, commentsSqlOverride),
+      0,
+    ),
+    withProfileDependencyFallback(
+      "SOCIAL",
+      socialCountsPromise,
+      { followersCount: 0, followingCount: 0 },
+    ),
+  ]);
+  const { followersCount, followingCount } = socialCounts;
 
   let row = initialRow;
 
