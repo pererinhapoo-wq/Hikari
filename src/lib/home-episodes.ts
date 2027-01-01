@@ -1,6 +1,7 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createServerOnlyFn } from "@tanstack/react-start";
-import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
+import { type Sql } from "@/lib/db";
+import { getCoreCatalogSql, isCoreCatalogDatabaseConfigured } from "@/lib/catalog-db";
 import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
 import {
   applyCore2RecentEpisodeHydration,
@@ -220,10 +221,10 @@ async function queryHomePublicEpisodesFromDb(
 ): Promise<HomeEpisodesResult> {
   try {
     const dbStart = performance.now();
-    if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+    if (!options?.sqlOverride && !isCoreCatalogDatabaseConfigured()) {
       return { status: "empty", episodes: [], total: 0 };
     }
-    const sql = options?.sqlOverride ?? (await getSql());
+    const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
     let visCtx = options?.visCtx;
     if (!visCtx) {
       const { getServerPublicVisibilityContext } = await import(
