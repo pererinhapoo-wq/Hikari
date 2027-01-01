@@ -928,6 +928,61 @@ describe("Hikari Episode Storage (showInRecent) — integração isolada com moc
     );
   });
 
+  it("18. Importação Kitsu persiste alteração explícita de Recém-Adicionados no Episode Storage", async () => {
+    const epMock = createMockEpisodeSql({});
+    const redis = new ScopedMockRedis();
+    const req = new Request("http://localhost/api/admin/catalog-anime", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "kitsu-123",
+        kitsuId: 123,
+        kitsuCatalogImport: true,
+        title: "Kitsu Recent Anime",
+        showInRecent: true,
+        showInRecentExplicitlyEdited: true,
+      }),
+    });
+
+    const res = await handlePostCatalogAnime(
+      { request: req },
+      {
+        assertSameSite: () => {},
+        requireAdmin: async () => "admin-1",
+        redisOverride: redis,
+        withEpisodeTransactionOverride: async (fn) => fn(epMock.sql),
+        saveKitsuAnimeMetadata: async () => ({
+          animeId: "kitsu-123",
+          cover: null,
+          banner: null,
+          updatedAt: Date.now(),
+          reusedOriginalId: false,
+        }),
+      },
+    );
+
+    assert.equal(res.status, 200);
+    assert.equal(epMock.state.get("kitsu-123"), true);
+    const json = (await res.json()) as {
+      ok: boolean;
+      episodeDbConfirmed?: boolean;
+      showInRecent?: boolean;
+    };
+    assert.equal(json.ok, true);
+    assert.equal(json.episodeDbConfirmed, true);
+    assert.equal(json.showInRecent, true);
+    assert.ok(
+      redis.invalidatedKeys.includes(
+        resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_REDIS_KEY, "neon"),
+      ),
+    );
+    assert.ok(
+      redis.invalidatedKeys.includes(
+        resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_REDIS_KEY, "turso"),
+      ),
+    );
+  });
+
   it("17. Home usa snapshot já validado em L1/L2 quando Episode DB falha transitoriamente (sem bypassCache) e mantém fail-closed em cache frio", async () => {
     resetHomeRecentlyAddedTestState();
     const core = createMockCoreHomeSql([
