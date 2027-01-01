@@ -295,12 +295,6 @@ export function verifyPostApplyProfileState({
   if (missingDataTables.length > 0) {
     errors.push(`Missing PROFILE user-data tables: ${missingDataTables.join(", ")}.`);
   }
-  const missingDataTables = EXPECTED_PROFILE_DATA_TABLES.filter(
-    (table) => !metadata?.publicTables?.includes(table),
-  );
-  if (missingDataTables.length > 0) {
-    errors.push(`Missing PROFILE user-data tables: ${missingDataTables.join(", ")}.`);
-  }
   if (metadata?.columnCount !== EXPECTED_PROFILE_COLUMNS.length) {
     errors.push(
       `Expected ${EXPECTED_PROFILE_COLUMNS.length} columns on "profile", found ${metadata?.columnCount ?? 0}.`,
