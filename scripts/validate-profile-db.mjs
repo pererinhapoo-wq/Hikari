@@ -208,13 +208,55 @@ export function verifyPreApplyProfileState({
       `Target database must be "${expectedDatabaseName}", got "${identity?.databaseName ?? "unknown"}".`,
     );
   }
-  if (metadata?.profileTableExists) {
-    errors.push('Table "profile" already exists in the target database.');
-  }
-  if ((metadata?.appliedMigrations?.length ?? 0) > 0) {
+  const appliedNames = (metadata?.appliedMigrations ?? []).map((m) => m.name);
+  const expectedApplied = [EXPECTED_PROFILE_MIGRATIONS[0]];
+  if (
+    appliedNames.length !== expectedApplied.length ||
+    expectedApplied.some((name) => !appliedNames.includes(name))
+  ) {
     errors.push(
-      `"_profile_migrations" already has applied migrations: ${metadata.appliedMigrations.map((m) => m.name).join(", ")}.`,
+      `Expected only the PROFILE base migration [${expectedApplied.join(", ")}] to be applied, got [${appliedNames.join(", ")}].`,
     );
+  }
+
+  const pending = pendingMigrations(localMigrationFiles, appliedNames).map(
+    (m) => m.name,
+  );
+  const expectedPending = [EXPECTED_PROFILE_MIGRATIONS[1]];
+  if (
+    pending.length !== expectedPending.length ||
+    expectedPending.some((name) => !pending.includes(name))
+  ) {
+    errors.push(
+      `Expected only PROFILE migration [${expectedPending.join(", ")}] to be pending, got [${pending.join(", ")}].`,
+    );
+  }
+
+  if (!metadata?.profileTableExists || !metadata?.migrationsTableExists) {
+    errors.push('PROFILE base schema is incomplete: "profile" and "_profile_migrations" must exist.');
+  }
+  if (metadata?.columnCount !== EXPECTED_PROFILE_COLUMNS.length) {
+    errors.push(
+      `Expected ${EXPECTED_PROFILE_COLUMNS.length} columns on existing "profile", found ${metadata?.columnCount ?? 0}.`,
+    );
+  }
+  if ((metadata?.missingExpectedColumns?.length ?? 0) > 0) {
+    errors.push(`Existing PROFILE base schema is missing columns: ${metadata.missingExpectedColumns.join(", ")}.`);
+  }
+  if (metadata?.hasForbiddenRoleColumn) {
+    errors.push('Forbidden column "role" found on existing PROFILE table.');
+  }
+  if ((metadata?.primaryKeyColumns ?? []).join(",") !== "userId") {
+    errors.push('Existing PROFILE table must have only the "userId" primary key.');
+  }
+  if (!metadata?.nickUniqueIndexExists || !metadata?.nickUniqueIndexValid) {
+    errors.push('Existing PROFILE table is missing its valid partial unique nick index.');
+  }
+  if (!metadata?.accountTypeCheckValid || (metadata?.missingPrivacyChecks?.length ?? 0) > 0) {
+    errors.push('Existing PROFILE table is missing required account/privacy CHECK constraints.');
+  }
+  if ((metadata?.foreignKeyCount ?? 0) > 0) {
+    errors.push('Existing PROFILE table has unexpected foreign keys.');
   }
   if ((metadata?.forbiddenTablesFound?.length ?? 0) > 0) {
     errors.push(
@@ -224,19 +266,6 @@ export function verifyPreApplyProfileState({
   if ((metadata?.unexpectedTables?.length ?? 0) > 0) {
     errors.push(
       `Unexpected tables detected before apply: ${metadata.unexpectedTables.join(", ")}.`,
-    );
-  }
-
-  const appliedNames = (metadata?.appliedMigrations ?? []).map((m) => m.name);
-  const pending = pendingMigrations(localMigrationFiles, appliedNames).map(
-    (m) => m.name,
-  );
-  if (
-    pending.length !== EXPECTED_PROFILE_MIGRATIONS.length ||
-    EXPECTED_PROFILE_MIGRATIONS.some((name) => !pending.includes(name))
-  ) {
-    errors.push(
-      `Expected PROFILE migrations [${EXPECTED_PROFILE_MIGRATIONS.join(", ")}] to be pending, got [${pending.join(", ")}].`,
     );
   }
 
