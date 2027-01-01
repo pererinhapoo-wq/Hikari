@@ -388,7 +388,7 @@ export async function getStudioWorksFromEntitiesDb(
 
   if (!matchedStudioId && cleanName) {
     const exact = await entitiesClient.execute({
-      sql: `SELECT "id", "name", "logoUrl" FROM "catalog_studio" WHERE lower("name") = lower(?) LIMIT 1`,
+      sql: `SELECT "id", "name", "logoUrl" FROM "catalog_studio" WHERE "name" = ? COLLATE NOCASE LIMIT 1`,
       args: [cleanName],
     });
     if (exact.rows.length > 0) {
@@ -490,7 +490,7 @@ export async function getCompanyWorksFromEntitiesDb(
 
   if (!matchedCompanyId && cleanName) {
     const res = await entitiesClient.execute({
-      sql: `SELECT "id", "name", "logoUrl" FROM "catalog_company" WHERE lower("name") = lower(?) LIMIT 1`,
+      sql: `SELECT "id", "name", "logoUrl" FROM "catalog_company" WHERE "name" = ? COLLATE NOCASE LIMIT 1`,
       args: [cleanName],
     });
     if (res.rows.length > 0) {
@@ -580,7 +580,7 @@ export async function getPersonWorksFromEntitiesDb(
 
   if (!matchedPersonId && cleanName) {
     const exact = await entitiesClient.execute({
-      sql: `SELECT "id", "name", "imageUrl" FROM "catalog_person" WHERE lower("name") = lower(?) LIMIT 1`,
+      sql: `SELECT "id", "name", "imageUrl" FROM "catalog_person" WHERE "name" = ? COLLATE NOCASE LIMIT 1`,
       args: [cleanName],
     });
     if (exact.rows.length > 0) {
