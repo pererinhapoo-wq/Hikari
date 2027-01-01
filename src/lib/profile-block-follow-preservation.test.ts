@@ -660,6 +660,8 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       userA,
       socialSql,
       profileSql,
+      undefined,
+      coreSql,
     );
     assert.equal(bundleBForAAfter.profile.isBlocked, false);
     assert.equal(bundleBForAAfter.profile.isFollowing, true);
