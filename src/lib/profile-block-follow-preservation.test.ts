@@ -994,6 +994,7 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     const ledgerIntegrity = await verifyGlobalLedgerIntegrity(socialSql);
     assert.equal(ledgerIntegrity.valid, true);
     assert.ok(ledgerIntegrity.totalEvents > 0);
+  });
 
   it("mantém o perfil carregável quando o banco SOCIAL está indisponível", async () => {
     const unavailableSocialSql = (async () => {
@@ -1011,6 +1012,5 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal(profile.userId, userA);
     assert.equal(profile.followersCount, 0);
     assert.equal(profile.followingCount, 0);
-  });
   });
 });
