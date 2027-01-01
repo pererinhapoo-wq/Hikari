@@ -15,7 +15,7 @@ export class HikariAdminDatabaseConfigurationError extends Error {
 }
 
 export function resolveHikariAdminDatabaseUrl(
-  env: HikariAdminDatabaseEnv = getDbRuntimeEnv(),
+  env: HikariAdminDatabaseEnv = getDbRuntimeEnv() as HikariAdminDatabaseEnv,
 ): string {
   if (env.HIKARI_ADMIN_DB_ENABLED?.trim().toLowerCase() !== "true") {
     throw new HikariAdminDatabaseConfigurationError(
