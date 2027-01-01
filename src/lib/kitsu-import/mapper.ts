@@ -178,6 +178,7 @@ function mapKitsuCompanyRole(
 
 function pickBestImage(
   image:
+    | string
     | {
         original?: string | null;
         large?: string | null;
@@ -188,10 +189,14 @@ function pickBestImage(
     | undefined,
   prefer: "poster" | "banner" | "person",
 ): string | null {
+  if (typeof image === "string") {
+    const clean = image.trim();
+    return clean && /^https?:\/\//i.test(clean) ? clean : null;
+  }
   if (!image) return null;
   const candidates =
     prefer === "banner"
-      ? [image.large, image.original, image.small]
+      ? [image.large, image.original, image.small, image.medium]
       : prefer === "person"
         ? [image.large, image.original, image.medium, image.small]
         : [image.large, image.medium, image.original, image.small];
