@@ -1139,6 +1139,11 @@ test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponí
       args: ["kitsu-55"],
     });
     assert.equal(aliasRows.rows.length, 3);
+    const idAlias = await catalogDb.execute({
+      sql: `SELECT "current_id" FROM "catalog_anime_id_alias" WHERE "old_id" = ?`,
+      args: ["55"],
+    });
+    assert.equal(String(idAlias.rows[0]?.current_id), "kitsu-55");
 
     const search = await searchTursoAdminCatalog(
       { q: "black test" },
@@ -1153,6 +1158,10 @@ test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponí
     assert.equal(detail?.id, "kitsu-55");
     assert.equal(detail?.seasons.length, 0);
     assert.deepEqual(detail?.studios, []);
+    const detailByLegacyKitsuId = await fetchTursoAdminAnimeDetail("55", {
+      clientOverride: catalogDb,
+    });
+    assert.equal(detailByLegacyKitsuId?.id, "kitsu-55");
 
     // A edição subsequente faz UPSERT na mesma linha, sem duplicar o anime.
     await saveKitsuAnimeMetadataToTurso(
