@@ -2129,8 +2129,19 @@ function AdminIndex() {
                 if (pendingDelete) {
                   try {
                     const token = getBearerToken();
+                    const targetAnime = useHikariStore
+                      .getState()
+                      .animes.find((anime) => anime.id === pendingDelete);
+                    // O Admin pode manter um ID local no IndexedDB enquanto o
+                    // servidor já confirmou o ID canônico do hikari-catalog.
+                    const serverDeleteId =
+                      targetAnime?.serverCatalogId?.trim() ||
+                      (Number.isSafeInteger(targetAnime?.kitsuId) &&
+                      Number(targetAnime?.kitsuId) > 0
+                        ? `kitsu-${targetAnime.kitsuId}`
+                        : pendingDelete);
                     const res = await fetch(
-                      `/api/admin/catalog-anime?id=${encodeURIComponent(pendingDelete)}`,
+                      `/api/admin/catalog-anime?id=${encodeURIComponent(serverDeleteId)}`,
                       {
                         method: "DELETE",
                         headers: token
