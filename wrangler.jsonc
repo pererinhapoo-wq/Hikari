@@ -1,3 +1,6 @@
+// TURSO_ENTITIES_DATABASE_URL and TURSO_ENTITIES_AUTH_TOKEN are managed directly
+// as encrypted secrets on the Cloudflare Worker. Never copy their values into GitHub
+// or this file; routine Worker deploys must not add a secret-sync workflow.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "hikari",
