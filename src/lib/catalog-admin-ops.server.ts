@@ -1026,7 +1026,14 @@ export async function executeAdminArchiveCatalogAnime(
   cacheInvalidation?: CacheInvalidationReport;
 }> {
   const runTransaction = options?.withTransactionOverride ?? withHikariAdminTransaction;
+  let archiveStage = "transaction:start";
+  const markArchiveStage = (stage: string) => {
+    archiveStage = stage;
+    console.info("[catalog-admin-archive] etapa:", stage);
+  };
+  markArchiveStage("transaction:begin");
   const archiveResult = await runTransaction(async (tx) => {
+    markArchiveStage("transaction:lookup-canonical");
     const lookup = await findCanonicalCatalogAnime(
       tx,
       { id: animeId },
@@ -1035,6 +1042,7 @@ export async function executeAdminArchiveCatalogAnime(
     let target = lookup.row;
 
     if (!target) {
+      markArchiveStage("transaction:lookup-direct-id");
       const directRows = await tx.query<CatalogAnimeIdentityRow>(
         `SELECT "id", "title", "anilistId", "malId", "kitsuId",
                 "titleRomaji", "titleEnglish", "titleNative",
@@ -1092,6 +1100,7 @@ export async function executeAdminArchiveCatalogAnime(
       };
     }
 
+    markArchiveStage("transaction:snapshot-episodes");
     const existingEpSnapshot = await snapshotCatalogEpisodesMap(tx, target.id);
     const mergedHistory = mergeEpisodeHistory(
       parseEpisodeHistoryArray(target.episode_history),
@@ -1099,6 +1108,7 @@ export async function executeAdminArchiveCatalogAnime(
     );
     const historyJson = JSON.stringify(mergedHistory);
 
+    markArchiveStage("transaction:load-aliases");
     const previousAliases = await getAllAliasIdsForCanonical(tx, target.id);
     const previousExternalIds = {
       anilistId: target.anilistId,
@@ -1115,6 +1125,7 @@ export async function executeAdminArchiveCatalogAnime(
       ) || null;
     const dubbed = rowIsDubbed(target);
 
+    markArchiveStage("transaction:write-archive-alias");
     await tx.query(
       `INSERT INTO "catalog_anime_id_alias" (
          "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
@@ -1178,6 +1189,7 @@ export async function executeAdminArchiveCatalogAnime(
       );
     }
 
+    markArchiveStage("transaction:archive-catalog-row");
     await tx.query(
       `UPDATE "catalog_anime"
        SET "archived_at" = CURRENT_TIMESTAMP,
@@ -1202,14 +1214,22 @@ export async function executeAdminArchiveCatalogAnime(
       previousExternalIds,
       allAliases: Array.from(new Set([animeId, target.id, ...previousAliases])),
     };
+  }).catch((error) => {
+    console.error("[catalog-admin-archive] falha durante transação:", {
+      stage: archiveStage,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
   });
 
+  markArchiveStage("post-commit:delete-recent-badges");
   await Promise.all(
     archiveResult.allAliases.map((aliasId) =>
       deleteAnimeRecentBadgesFromDb(aliasId),
     ),
   );
 
+  markArchiveStage("post-commit:prepare-cache-invalidation");
   const epInvalidationIds: Array<string | undefined> = [
     ...archiveResult.allAliases,
     archiveResult.previousExternalIds?.anilistId
@@ -1223,6 +1243,7 @@ export async function executeAdminArchiveCatalogAnime(
       : undefined,
   ];
   invalidatePublicVisibilityCache({ sourceScope: "neon" });
+  markArchiveStage("post-commit:invalidate-caches");
   const [epRes, homeEpRes, recentRes, sitemapRes, baseInvalidation] =
     await Promise.all([
       invalidateCatalogEpisodesCacheScopedAsync({
@@ -1263,6 +1284,7 @@ export async function executeAdminArchiveCatalogAnime(
       sitemap,
       catalog,
     ] as const);
+  markArchiveStage("post-commit:merge-cache-reports");
   const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
     { domain: "catalog_episodes", result: epRes },
     { domain: "home_episodes", result: homeEpRes },
@@ -1270,6 +1292,7 @@ export async function executeAdminArchiveCatalogAnime(
     { domain: "sitemap", result: sitemapRes },
   ]);
 
+  markArchiveStage("complete");
   return {
     found: archiveResult.found,
     targetId: archiveResult.targetId,
