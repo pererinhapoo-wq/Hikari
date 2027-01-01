@@ -1443,7 +1443,7 @@ export async function socialUnfollowUser(params: {
 
     if (!txResult.replayed && !outboxDispatchedUnfollow) {
       try {
-        await (await getOperationsSql())`
+        await (await (process.env.NODE_ENV === "test" ? Promise.resolve(coreSql) : getOperationsSql()))`
           DELETE FROM "notification"
           WHERE "userId" = ${targetId}
             AND "actorId" = ${viewerId}
