@@ -672,6 +672,51 @@ export async function handleDeleteCatalogAnime(
       },
     );
 
+    if (!archiveResult.found) {
+      // Animes Kitsu recém-cadastrados vivem somente no hikari-catalog.
+      // Não reportar sucesso falso quando o registro não existe no PostgreSQL Admin.
+      if (animeId.startsWith("kitsu-")) {
+        const { archiveTursoKitsuAnime } = await import("@/lib/turso-catalog-admin.server");
+        const tursoArchive = await archiveTursoKitsuAnime(animeId);
+        if (tursoArchive.found) {
+          const [catalogIndex, homeRecent] = await Promise.all([
+            invalidateCatalogIndexAsync(deps?.redisOverride, "turso"),
+            invalidateHomeRecentlyAddedCacheAsync({
+              redisOverride: deps?.redisOverride,
+              sourceScope: "turso",
+            }),
+          ]);
+          const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+          const sitemap = await invalidateSitemapCacheAsync(deps?.redisOverride, "turso");
+          return Response.json({
+            ok: true,
+            neonCommitted: false,
+            tursoCommitted: true,
+            deletedId: tursoArchive.animeId,
+            requestedId: animeId,
+            found: true,
+            archived: true,
+            cacheInvalidation: {
+              catalogIndex,
+              homeRecentlyAdded: homeRecent,
+              sitemap,
+              ok: catalogIndex.ok && homeRecent.ok && sitemap.ok,
+            },
+            adminId,
+          });
+        }
+      }
+
+      return Response.json(
+        {
+          error: "Anime não encontrado no PostgreSQL Admin nem no hikari-catalog.",
+          code: "ADMIN_CATALOG_ANIME_NOT_FOUND",
+          found: false,
+        },
+        { status: 404 },
+      );
+    }
+
     let archiveSyncOutcome: TriggerReliableTursoSyncResult | undefined;
     if (archiveResult.found) {
       const triggerSync =
