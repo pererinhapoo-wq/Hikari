@@ -135,6 +135,41 @@ async function getPool(): Promise<import("pg").Pool> {
   return globalRef.__hikariAdminPoolPromise__;
 }
 
+export async function measureHikariAdminDatabaseProbe(): Promise<{
+  connectionLatencyMs: number;
+  queryLatencyMs: number;
+  row: { version: string; db_name: string; now_str: string } | undefined;
+}> {
+  if (typeof window !== "undefined") {
+    throw new Error("@/lib/hikari-admin-db.server is server-only.");
+  }
+  if (testAdapter) {
+    const sql = await testAdapter.getSql();
+    const startedAt = performance.now();
+    const [row] = await sql.query<{ version: string; db_name: string; now_str: string }>(
+      "SELECT version() as version, current_database() as db_name, now()::text as now_str;",
+    );
+    return { connectionLatencyMs: 0, queryLatencyMs: Math.round(performance.now() - startedAt), row };
+  }
+  const pool = await getPool();
+  const connectionStartedAt = performance.now();
+  const client = await pool.connect();
+  const connectionLatencyMs = Math.round(performance.now() - connectionStartedAt);
+  try {
+    const queryStartedAt = performance.now();
+    const result = await client.query(
+      "SELECT version() as version, current_database() as db_name, now()::text as now_str;",
+    );
+    return {
+      connectionLatencyMs,
+      queryLatencyMs: Math.round(performance.now() - queryStartedAt),
+      row: result.rows[0] as { version: string; db_name: string; now_str: string } | undefined,
+    };
+  } finally {
+    client.release();
+  }
+}
+
 export async function getHikariAdminSql(): Promise<Sql> {
   if (typeof window !== "undefined") {
     throw new Error(

@@ -284,8 +284,8 @@ function AdminHealthPage() {
                     : "rose",
             },
             {
-              label: "Latência (Ping)",
-              value: `${report?.database.latencyMs ?? "--"} ms`,
+              label: "Latência SQL",
+              value: `${report?.database.queryLatencyMs ?? report?.database.latencyMs ?? "--"} ms`,
               accent:
                 dbStatus === "offline"
                   ? "rose"
@@ -308,6 +308,18 @@ function AdminHealthPage() {
         />
 
         <div className="divide-y divide-[var(--studio-line)] rounded-xl border border-[var(--studio-line)] bg-[var(--studio-panel-alt)] px-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-[11px]">
+            <span className="text-[var(--color-subtle)]">Aquisição da conexão:</span>
+            <span className="studio-tabular text-[var(--color-muted)]">
+              {report?.database.connectionLatencyMs ?? "--"} ms
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-[11px]">
+            <span className="text-[var(--color-subtle)]">Execução da consulta SQL:</span>
+            <span className="studio-tabular text-[var(--color-muted)]">
+              {report?.database.queryLatencyMs ?? report?.database.latencyMs ?? "--"} ms
+            </span>
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-[11px]">
             <span className="text-[var(--color-subtle)]">Versão do Servidor:</span>
             <span className="studio-mono max-w-xs truncate text-white sm:max-w-md">
