@@ -325,7 +325,7 @@ describe("Centralized Multi-DB Targets & Parameterized Migrator", () => {
           createPool,
           logger: noopLogger(),
         }),
-        /schema out of date for PROFILE: 1 pending migration/,
+        /schema out of date for PROFILE: 2 pending migration/,
       );
 
       const applyRes = await runTargetMigrations({
@@ -335,8 +335,11 @@ describe("Centralized Multi-DB Targets & Parameterized Migrator", () => {
         createPool,
         logger: noopLogger(),
       });
-      assert.equal(applyRes.appliedCount, 1);
-      assert.deepEqual(applyRes.pending, ["0001_profile_base.sql"]);
+      assert.equal(applyRes.appliedCount, 2);
+      assert.deepEqual(applyRes.pending, [
+        "0001_profile_base.sql",
+        "0002_profile_user_data.sql",
+      ]);
 
       const statusRes = await runTargetMigrations({
         targetId: "profile",
@@ -345,7 +348,10 @@ describe("Centralized Multi-DB Targets & Parameterized Migrator", () => {
         createPool,
         logger: noopLogger(),
       });
-      assert.deepEqual(statusRes.applied, ["0001_profile_base.sql"]);
+      assert.deepEqual(statusRes.applied, [
+        "0001_profile_base.sql",
+        "0002_profile_user_data.sql",
+      ]);
       assert.deepEqual(statusRes.pending, []);
 
       const checkRes = await runTargetMigrations({
@@ -371,7 +377,16 @@ describe("Centralized Multi-DB Targets & Parameterized Migrator", () => {
       );
       assert.deepEqual(
         tables.rows.map((r) => r.table_name),
-        ["_profile_migrations", "profile"],
+        [
+          "_profile_migrations",
+          "profile",
+          "user_anime_tracking",
+          "user_custom_list",
+          "user_custom_list_item",
+          "user_episode_progress",
+          "user_favorite",
+          "user_watched_episode",
+        ],
       );
     } finally {
       await pg.close();

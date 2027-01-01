@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   migrate-profile-db:
-    name: Controlled Apply Neon PROFILE (0001_profile_base.sql)
+    name: Controlled Apply Neon PROFILE (0001 + 0002)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
