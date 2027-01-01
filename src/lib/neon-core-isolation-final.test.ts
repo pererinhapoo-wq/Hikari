@@ -88,6 +88,12 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
       if (file === "src/lib/profile.functions.ts") {
         assert.doesNotMatch(
           content,
+          /getLegacyCoreSql/,
+          "profile social actions must not depend on legacy CORE",
+        );
+        assert.match(content, /getCore2Sql/);
+        assert.doesNotMatch(
+          content,
           /\bfrom\s+"user_block"/i,
           "profile privacy and block management must read SOCIAL block fences, never CORE user_block",
         );
@@ -116,6 +122,12 @@ describe("Neon CORE antigo — isolamento operacional final", () => {
         );
       }
       if (file === "src/lib/social-mutations.ts") {
+        assert.doesNotMatch(
+          content,
+          /getLegacyCoreSql/,
+          "social mutations must resolve identities through CORE2, never legacy CORE",
+        );
+        assert.match(content, /getCore2Sql/);
         assert.doesNotMatch(
           content,
           /readLiveCoreBlockStatesCombined|readLiveCoreBlockState\(|assertNoLiveCoreBlockAndSyncFenceInTx|\bfrom\s+"user_block"/i,
