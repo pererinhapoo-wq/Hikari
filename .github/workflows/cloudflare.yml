@@ -36,13 +36,6 @@ jobs:
           VITE_TURNSTILE_SITE_KEY: ${{ secrets.VITE_TURNSTILE_SITE_KEY }}
         run: npm run build
 
-      - name: Desativar Neon CORE 1
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          printf '%s' "false" | npx wrangler versions secret put HIKARI_ADMIN_DB_ENABLED --name hikari
-
       - name: Deploy Cloudflare
         uses: cloudflare/wrangler-action@v4
         with:
