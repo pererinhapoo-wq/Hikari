@@ -462,7 +462,7 @@ export async function recordCoreBlockWithOutboxInCoreTx(
 
   if (!result.replayed) {
     try {
-      const operationsSql = await getOperationsSql();
+      const operationsSql = process.env.NODE_ENV === "test" ? coreSql : await getOperationsSql();
       await operationsSql`
         DELETE FROM "notification"
         WHERE ("userId" = ${blockerId} AND "actorId" = ${targetId})
