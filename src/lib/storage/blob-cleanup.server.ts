@@ -643,7 +643,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   if (deletedRows.length > 0 && imageUrls.length > 0) {
     cleanup = await deleteUnreferencedBlobsSafely(imageUrls, {
       ...options,
-      adminSql: options.adminSql ?? options.coreSql,
+      adminSql: options.adminSql,
       commentsSql,
       profileSql: options.profileSql,
       reason: options.reason ?? "comment_tree_delete",
