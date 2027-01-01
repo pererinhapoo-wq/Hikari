@@ -2905,8 +2905,10 @@ export async function executeUpdateProfile(
     profileSqlOverride?: Sql;
     socialSqlOverride?: Sql;
     commentsSqlOverride?: Sql;
+    onStage?: (stage: string) => void;
   },
 ): Promise<UserProfile> {
+  options?.onStage?.("resolve_profile_database");
   const profileSql = await resolveProfileSql(options?.profileSqlOverride);
 
   // 1. Obter perfil (PROFILE) e usuário (CORE) existentes para preservar campos não modificados
@@ -2943,7 +2945,10 @@ export async function executeUpdateProfile(
       from "profile"
       where "userId" = ${userId}
       limit 1
-    `,
+    `.catch((error) => {
+      console.error("[profile:update] Database stage failed", { stage: "read_profile_row" });
+      throw error;
+    }),
     sql<{
       name: string | null;
       email: string | null;
@@ -2953,7 +2958,10 @@ export async function executeUpdateProfile(
       from "user"
       where "id" = ${userId}
       limit 1
-    `,
+    `.catch((error) => {
+      console.error("[profile:update] Database stage failed", { stage: "read_core_user" });
+      throw error;
+    }),
   ]);
 
   const existingProfile = profileRows[0];
@@ -2981,6 +2989,7 @@ export async function executeUpdateProfile(
       }
 
       // Verificar se outro usuário já utiliza esse nick no banco PROFILE
+      options?.onStage?.("check_nick_conflict");
       const conflict = await profileSql<{ userId: string }>`
         select "userId"
         from "profile"
@@ -3135,6 +3144,7 @@ export async function executeUpdateProfile(
   }
 
   // 9. Sincronizar na tabela "user" (CORE / Better Auth) para consistência no sistema
+  options?.onStage?.("update_core_user");
   await sql`
     update "user"
     set
@@ -3145,6 +3155,7 @@ export async function executeUpdateProfile(
   `;
 
   // 10. Salvar na tabela "profile" do banco PROFILE com upsert no userId autenticado
+  options?.onStage?.("upsert_profile");
   await profileSql`
     insert into "profile" (
       "userId",
@@ -3212,6 +3223,7 @@ export async function executeUpdateProfile(
     ),
   );
   if (replacedMediaUrls.length > 0) {
+    options?.onStage?.("cleanup_replaced_media");
     try {
       const { deleteUnreferencedBlobsSafely } = await import(
         "@/lib/storage/blob-cleanup.server"
@@ -3226,7 +3238,9 @@ export async function executeUpdateProfile(
     }
   }
 
+  options?.onStage?.("resolve_social_database");
   const socialSqlForBlocks = options?.socialSqlOverride ?? (await getSocialSql());
+  options?.onStage?.("load_comment_and_block_counts");
   const [commentCount, blockedSet] = await Promise.all([
     getSafeUserCommentCount(userId, options?.commentsSqlOverride),
     getBlockedUserIds(socialSqlForBlocks, userId),
@@ -3275,9 +3289,15 @@ export const updateProfile =
     .middleware([authMiddleware])
     .validator((d: unknown) => updateProfileInputSchema.parse(d))
     .handler(async ({ context, data }): Promise<UserProfile> => {
+      let stage = "resolve_core2_database";
       try {
         const sql = await getCore2Sql();
-        const updated = await executeUpdateProfile(sql, context.userId, data);
+        stage = "execute_profile_update";
+        const updated = await executeUpdateProfile(sql, context.userId, data, {
+          onStage: (nextStage) => {
+            stage = nextStage;
+          },
+        });
         if (!updated || typeof updated !== "object" || typeof updated.nick !== "string") {
           console.error("[profile:update] Invalid result from executeUpdateProfile", {
             resultType: updated === null ? "null" : typeof updated,
@@ -3288,6 +3308,7 @@ export const updateProfile =
         return updated;
       } catch (error) {
         console.error("[profile:update] Server Function failed", {
+          stage,
           errorName: error instanceof Error ? error.name : "UnknownError",
           errorMessage: error instanceof Error ? error.message : String(error),
         });
