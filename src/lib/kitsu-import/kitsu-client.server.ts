@@ -87,7 +87,7 @@ export class KitsuApiClient {
 
   constructor(options: KitsuClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_KITSU_BASE_URL).replace(/\/+$/, "");
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
     this.minDelayMs = Math.max(0, options.minDelayMs ?? 150);
     this.maxRetries = Math.max(0, options.maxRetries ?? 5);
     this.baseBackoffMs = Math.max(1, options.baseBackoffMs ?? 1_000);
