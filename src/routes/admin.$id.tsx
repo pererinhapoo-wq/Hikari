@@ -1971,8 +1971,13 @@ function AdminEditor() {
 
     try {
       const token = getBearerToken();
+      // Kitsu-only entries may have a device-local form ID while their durable
+      // catalog identity is stored in hikari-catalog.
+      const serverDeleteId =
+        currentForm.serverCatalogId ||
+        (currentForm.kitsuId ? `kitsu-${currentForm.kitsuId}` : currentForm.id);
       const res = await fetch(
-        `/api/admin/catalog-anime?id=${encodeURIComponent(currentForm.id)}`,
+        `/api/admin/catalog-anime?id=${encodeURIComponent(serverDeleteId)}`,
         {
           method: "DELETE",
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
@@ -1993,7 +1998,7 @@ function AdminEditor() {
         );
         return;
       }
-      invalidateClientAnimeCaches([currentForm.id, currentForm.serverCatalogId]);
+      invalidateClientAnimeCaches([currentForm.id, serverDeleteId]);
     } catch (err) {
       const currentSyncState = animeSyncStateRef.current;
       const isSyncedOnServer =
