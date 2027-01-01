@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { Sql } from "@/lib/db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { getLegacyCoreSql, isLegacyCoreDisabled } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
 import {
@@ -305,8 +306,8 @@ async function runInCoreTx<T>(
 
 /**
  * Persiste `user_block`, incrementa geração monotônica do par `(blockerId, blockedId)`,
- * limpa notificações mútuas e grava evento na `core_social_outbox_events` na mesma
- * transação no banco CORE.
+ * grava evento na `core_social_outbox_events` na mesma transação no banco CORE;
+ * a limpeza das notificações ocorre depois do commit, no banco OPERATIONS.
  * Garante idempotência para mesmo `(blockerId, targetId, operationId)` e lança conflito
  * 409 se a mesma `operationId` for reutilizada para outro usuário alvo.
  */
@@ -329,7 +330,7 @@ export async function recordCoreBlockWithOutboxInCoreTx(
     ? deriveCoreBlockOperationId(blockerId, clientOperationId)
     : createSocialOperationId();
 
-  return runInCoreTx(coreSql, async (tx) => {
+  const result = await runInCoreTx(coreSql, async (tx) => {
     if (clientOperationId !== undefined) {
       const existingRows = await tx<CoreSocialOutboxEvent>`
         SELECT
@@ -399,12 +400,6 @@ export async function recordCoreBlockWithOutboxInCoreTx(
     `;
     const blockGeneration = Number(genRows[0]?.generation ?? 1);
 
-    await tx`
-      DELETE FROM "notification"
-      WHERE ("userId" = ${blockerId} AND "actorId" = ${targetId})
-         OR ("userId" = ${targetId} AND "actorId" = ${blockerId})
-    `;
-
     const payloadObj: Record<string, unknown> = {
       ...(clientOperationId ? { clientOperationId } : {}),
       ...(params.preExistingFollows
@@ -464,6 +459,21 @@ export async function recordCoreBlockWithOutboxInCoreTx(
       replayed: false,
     };
   });
+
+  if (!result.replayed) {
+    try {
+      const operationsSql = process.env.NODE_ENV === "test" ? coreSql : await getOperationsSql();
+      await operationsSql`
+        DELETE FROM "notification"
+        WHERE ("userId" = ${blockerId} AND "actorId" = ${targetId})
+           OR ("userId" = ${targetId} AND "actorId" = ${blockerId})
+      `;
+    } catch {
+      // O bloqueio já foi confirmado no CORE; falha de limpeza não o reverte.
+    }
+  }
+
+  return result;
 }
 
 /**

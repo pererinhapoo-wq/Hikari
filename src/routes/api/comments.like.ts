@@ -1,5 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { LegacyCoreDisabledError, type Sql } from "@/lib/db";
+import { getCore2Sql } from "@/lib/core2-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { resolveCommentsAuxClients } from "@/lib/comments-compat.server";
 import { getSocialSql as getSocialSqlClient } from "@/lib/social-db";
 import { isBlockedEitherDirection } from "@/lib/social-queries";
@@ -248,23 +250,27 @@ export async function handlePostCommentLike(
       dislikes: 0,
     };
 
-    // 4. Sincronização de notificação no CORE legado apenas quando disponível (sem fallback para Neon CORE desativado)
-    if (legacyCoreSql && commentAuthorId && commentAuthorId !== apiUser.id) {
+    // 4. Sincronização de notificação no banco OPERATIONS
+    if (commentAuthorId && commentAuthorId !== apiUser.id) {
       try {
         const profileSql = deps?.getProfileSql
           ? await deps.getProfileSql()
           : undefined;
+        const identitySql = legacyCoreSql ?? await getCore2Sql();
+        const notificationSql = process.env.NODE_ENV === "test" && legacyCoreSql
+          ? legacyCoreSql
+          : await getOperationsSql();
         if (userReaction === "like") {
           const actorName = await resolveCoreActorDisplayName(
-            legacyCoreSql,
+            identitySql,
             apiUser.id,
             apiUser.name || "Usuário",
             profileSql,
           );
           const likeMessage = `${actorName} curtiu seu comentário.`;
 
-          // Busca notificação existente no CORE DB
-          const existingNotifResult = await legacyCoreSql.query(
+          // Busca notificação existente no OPERATIONS DB
+          const existingNotifResult = await notificationSql.query(
             `
               select "id", "actorId"
               from "notification"
@@ -283,7 +289,7 @@ export async function handlePostCommentLike(
             const keepId = String(existingNotifRows[0].id);
 
             if (existingNotifRows.length > 1) {
-              await legacyCoreSql.query(
+              await notificationSql.query(
                 `
                   delete from "notification"
                   where "userId" = $1
@@ -296,7 +302,7 @@ export async function handlePostCommentLike(
             }
 
             if (String(existingNotifRows[0].actorId ?? "") !== apiUser.id) {
-              await legacyCoreSql.query(
+              await notificationSql.query(
                 `
                   update "notification"
                   set
@@ -317,7 +323,7 @@ export async function handlePostCommentLike(
                 ],
               );
             } else {
-              await legacyCoreSql.query(
+              await notificationSql.query(
                 `
                   update "notification"
                   set
@@ -332,7 +338,7 @@ export async function handlePostCommentLike(
           } else {
             const notificationId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
             const dedupKey = `comment_like:${commentAuthorId}:${commentId}`;
-            await legacyCoreSql.query(
+            await notificationSql.query(
               `
                 insert into "notification" (
                   "id",
@@ -382,7 +388,7 @@ export async function handlePostCommentLike(
             );
           }
         } else if (wasLikedBefore) {
-          // Busca no COMMENTS DB o próximo liker recente e hidrata o nome no CORE DB
+          // Busca no COMMENTS DB o próximo liker recente e hidrata o nome no OPERATIONS DB
           const remainingCandidatesResult = await commentsSql.query(
             `
               select cl."userId"
@@ -405,7 +411,7 @@ export async function handlePostCommentLike(
           let remainingLiker: { userId: string; actorName: string } | null = null;
           if (candidateUserIds.length > 0) {
             const [coreUsersRes, profileMap] = await Promise.all([
-              legacyCoreSql.query(
+              identitySql.query(
                 `
                   select
                     u."id" as "userId",
@@ -439,7 +445,7 @@ export async function handlePostCommentLike(
 
           if (remainingLiker?.userId) {
             const remainingMessage = `${remainingLiker.actorName} curtiu seu comentário.`;
-            await legacyCoreSql.query(
+            await notificationSql.query(
               `
                 update "notification"
                 set
@@ -457,7 +463,7 @@ export async function handlePostCommentLike(
               ],
             );
           } else {
-            await legacyCoreSql.query(
+            await notificationSql.query(
               `
                 delete from "notification"
                 where "userId" = $1

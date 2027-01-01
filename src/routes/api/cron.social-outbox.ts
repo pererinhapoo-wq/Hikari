@@ -135,7 +135,7 @@ export async function handleSocialOutboxCron(
           );
         }
 
-        // 4. Drain bounded SOCIAL -> CORE notification outbox batch (including any unfollow cleanup queued above)
+        // 4. Drain bounded SOCIAL -> OPERATIONS notification outbox batch (including any unfollow cleanup queued above)
         const batchResult = await processSocialOutboxBatch({
           limit: outboxBatchLimit,
           coreSqlOverride: coreSql,

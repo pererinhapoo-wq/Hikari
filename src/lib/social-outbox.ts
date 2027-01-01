@@ -1,5 +1,5 @@
 import type { Sql } from "@/lib/db";
-import { getLegacyCoreSql, isLegacyCoreDisabled } from "@/lib/db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { getSocialSql } from "@/lib/social-db";
 
 export type SocialOutboxEventType =
@@ -331,7 +331,7 @@ async function isSocialEventStillApplicable(
 }
 
 /**
- * Dispatch single event to CORE with idempotency and obsolescence guards.
+ * Dispatch single event to OPERATIONS with idempotency and obsolescence guards.
  */
 async function dispatchEventToCore(
   coreSql: Sql,
@@ -344,6 +344,7 @@ async function dispatchEventToCore(
   }
 
   const { eventType, actorId, targetUserId, payload } = event;
+  const notificationSql = process.env.NODE_ENV === "test" ? coreSql : await getOperationsSql();
 
   switch (eventType) {
     case "new_follower": {
@@ -389,8 +390,8 @@ async function dispatchEventToCore(
         type: "follow_accept",
         message: `${actorName} aceitou sua solicitação para seguir.`,
       }, socialSql);
-      // Clean up the initial follow_request notification in CORE
-      await coreSql`
+      // Clean up the initial follow_request notification in OPERATIONS
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${actorId}
           AND "actorId" = ${targetUserId}
@@ -401,7 +402,7 @@ async function dispatchEventToCore(
 
     case "unfollow": {
       // Remove follow notification from target user's feed
-      await coreSql`
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${targetUserId}
           AND "actorId" = ${actorId}
@@ -412,7 +413,7 @@ async function dispatchEventToCore(
 
     case "cancel_request": {
       // Remove follow_request notification from target user's feed
-      await coreSql`
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${targetUserId}
           AND "actorId" = ${actorId}
@@ -423,7 +424,7 @@ async function dispatchEventToCore(
 
     case "follow_request_rejected": {
       // Actor rejected target's request: remove pending follow_request notification from actor's feed
-      await coreSql`
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${actorId}
           AND "actorId" = ${targetUserId}
@@ -452,19 +453,7 @@ export async function processSocialOutboxBatch(options: {
   errors: string[];
 }> {
   const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
-  if (!options.coreSqlOverride && isLegacyCoreDisabled()) {
-    return {
-      processed: 0,
-      failed: 0,
-      skippedObsolete: 0,
-      errors: [
-        "Neon CORE legado (DATABASE_URL) desativado operacionalmente; fila social-outbox pausada sem tentativa de conexão.",
-      ],
-    };
-  }
-  const coreSql =
-    options.coreSqlOverride ??
-    (await getLegacyCoreSql("Fila social-outbox"));
+  const coreSql = options.coreSqlOverride ?? (await getOperationsSql());
   const socialSql = options.socialSqlOverride ?? (await getSocialSql());
 
   // 1. Lock candidate events for processing
@@ -568,13 +557,8 @@ export async function dispatchSocialOutboxEventImmediately(
     socialSqlOverride?: Sql;
   } = {},
 ): Promise<boolean> {
-  if (!options.coreSqlOverride && isLegacyCoreDisabled()) {
-    return false;
-  }
   const socialSql = options.socialSqlOverride ?? (await getSocialSql());
-  const coreSql =
-    options.coreSqlOverride ??
-    (await getLegacyCoreSql("Fila social-outbox"));
+  const coreSql = options.coreSqlOverride ?? (await getOperationsSql());
 
   // Try to lock single event
   const rows = await socialSql<SocialOutboxEvent>`

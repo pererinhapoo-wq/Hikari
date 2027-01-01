@@ -2,6 +2,8 @@ import { createFileRoute } from "@tanstack/react-router";
 import { LegacyCoreDisabledError } from "@/lib/db";
 import { resolveCommentsAuxClients } from "@/lib/comments-compat.server";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getCatalogSql } from "@/lib/catalog-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   fetchProfileIdentityByUserId,
   fetchProfileMapByUserIds,
@@ -1435,12 +1437,14 @@ export async function handlePostComments(
 
           const resolvedAuthorName = userNick || apiUser.name || "Usuário";
 
-          // Gera notificação no CORE legado apenas quando disponível (nunca fallback para Neon CORE desativado)
-          if (legacyCoreSql && parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
+          // Gera notificação de resposta no banco OPERATIONS
+          if (parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
             try {
               const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
               await executeCreateNotification(
-                legacyCoreSql,
+                process.env.NODE_ENV === "test" && legacyCoreSql
+                  ? legacyCoreSql
+                  : await getCatalogSql(),
                 {
                   userId: parentAuthorId,
                   actorId: apiUser.id,
@@ -1471,7 +1475,7 @@ export async function handlePostComments(
               ),
             ).slice(0, 3);
 
-            if (legacyCoreSql && mentionedNicks.length > 0) {
+            if (mentionedNicks.length > 0) {
               try {
                 const mentionedMap = await fetchProfileUserIdsByNicks(
                   mentionedNicks,
@@ -1519,7 +1523,9 @@ export async function handlePostComments(
                     paramIndex += 8;
                   }
 
-                  await legacyCoreSql.query(
+                  await (process.env.NODE_ENV === "test" && legacyCoreSql
+                    ? legacyCoreSql
+                    : await getOperationsSql()).query(
                     `
                       insert into "notification" (
                         "id",

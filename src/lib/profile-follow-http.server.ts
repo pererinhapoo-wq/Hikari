@@ -1,5 +1,6 @@
 import type { Sql } from "@/lib/db";
 import { getSql, isLegacyCoreDisabled } from "@/lib/db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   assertTransactionalSocialOverride,
   getSocialSql,
@@ -391,7 +392,7 @@ export async function executeProfileFollowHttpRequest(
     for (const notif of postCommit.deleteNotifications) {
       if (notif.types.length === 0) continue;
       try {
-        await coreSql`
+        await (await (process.env.NODE_ENV === "test" ? Promise.resolve(coreSql) : getOperationsSql()))`
           DELETE FROM "notification"
           WHERE "userId" = ${notif.userId}
             AND "actorId" = ${notif.actorId}

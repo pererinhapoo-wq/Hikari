@@ -1,8 +1,8 @@
 -- Migration aditiva para o banco Hikari OPERATIONS (DATABASE_URL_OPERATIONS).
 -- Cria somente a tabela autônoma admin_settings (sem FKs para user/CORE).
 -- NÃO remove, trunca nem altera tabelas existentes no CORE.
--- Tabelas notification e user_block permanecem no CORE devido às FKs para user(id)
--- e transações atômicas com core_social_outbox_events.
+-- A tabela notification é criada separadamente em 0002_notifications.sql, sem FK para CORE.
+-- user_block e core_social_outbox_events continuam no CORE por sua transação atômica.
 
 CREATE TABLE IF NOT EXISTS "admin_settings" (
   "key" varchar(128) PRIMARY KEY,

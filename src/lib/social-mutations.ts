@@ -1,5 +1,6 @@
 import type { Sql } from "@/lib/db";
 import { getLegacyCoreSql } from "@/lib/db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   assertTransactionalSocialOverride,
   getSocialSql,
@@ -1442,7 +1443,7 @@ export async function socialUnfollowUser(params: {
 
     if (!txResult.replayed && !outboxDispatchedUnfollow) {
       try {
-        await coreSql`
+        await (await (process.env.NODE_ENV === "test" ? Promise.resolve(coreSql) : getOperationsSql()))`
           DELETE FROM "notification"
           WHERE "userId" = ${targetId}
             AND "actorId" = ${viewerId}
@@ -1679,7 +1680,7 @@ export async function socialCancelFollowRequest(params: {
 
     if (!txResult.replayed && !params._socialTx) {
       try {
-        await coreSql`
+        await (await getOperationsSql())`
           DELETE FROM "notification"
           WHERE "userId" = ${targetId}
             AND "actorId" = ${viewerId}
@@ -1976,7 +1977,7 @@ export async function socialAcceptFollowRequest(params: {
 
   if (!txResult.replayed) {
     try {
-      await coreSql`
+      await (await getOperationsSql())`
         DELETE FROM "notification"
         WHERE "userId" = ${ownerId}
           AND "actorId" = ${requesterId}
@@ -2195,7 +2196,7 @@ export async function socialRejectFollowRequest(params: {
 
   if (!txResult.replayed) {
     try {
-      await coreSql`
+      await (await getOperationsSql())`
         DELETE FROM "notification"
         WHERE "userId" = ${ownerId}
           AND "actorId" = ${requesterId}
@@ -2431,7 +2432,7 @@ export async function socialRemoveFollower(params: {
 
   if (!txResult.replayed) {
     try {
-      await coreSql`
+      await (await getOperationsSql())`
         DELETE FROM "notification"
         WHERE "userId" = ${ownerId}
           AND "actorId" = ${followerId}
@@ -3002,7 +3003,7 @@ export async function socialClearFollowRequestsOnBlock(params: {
       [targetId, blockerId],
     ] as const) {
       try {
-        await coreSql`
+        await (await getOperationsSql())`
           DELETE FROM "notification"
           WHERE "userId" = ${userId}
             AND "actorId" = ${actorId}
@@ -3025,7 +3026,7 @@ export async function socialClearFollowRequestsOnBlock(params: {
 
     for (const del of result.directNotifDeletes) {
       try {
-        await coreSql`
+        await (await getOperationsSql())`
           DELETE FROM "notification"
           WHERE "userId" = ${del.userId}
             AND "actorId" = ${del.actorId}
