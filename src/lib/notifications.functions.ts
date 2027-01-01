@@ -1229,7 +1229,7 @@ export const getNotifications = createServerFn({
     getNotificationsSchema.optional().parse(d),
   )
   .handler(async ({ context, data }): Promise<GetNotificationsResult> => {
-const sql = await getOperationsSql();
+    const sql = await getOperationsSql();
     return executeGetNotifications(sql, context.userId, data);
   });
 
@@ -1241,7 +1241,7 @@ export const getUnreadNotificationCount = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<{ unreadCount: number }> => {
-const sql = await getOperationsSql();
+    const sql = await getOperationsSql();
     return executeGetUnreadNotificationCount(sql, context.userId);
   });
 
