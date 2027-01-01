@@ -1,5 +1,5 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
-import { getCatalogSql, isCatalogDatabaseConfigured } from "@/lib/catalog-db";
+import { getCoreCatalogSql, isCoreCatalogDatabaseConfigured } from "@/lib/catalog-db";
 import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
@@ -446,10 +446,10 @@ export async function loadCatalogIndex(options?: {
       let usedTursoSchemaFallback = false;
 
       const queryNeonCatalogIndexRows = async () => {
-        if (!sqlOverride && !isCatalogDatabaseConfigured()) {
+        if (!sqlOverride && !isCoreCatalogDatabaseConfigured()) {
           return [];
         }
-        const sql = sqlOverride ?? (await getCatalogSql());
+        const sql = sqlOverride ?? (await getCoreCatalogSql());
         const buildCatalogIndexQuery = (
           includeOriginCols: boolean,
           includeShowInRecent: boolean,
@@ -857,25 +857,25 @@ export async function resolveCatalogDetailAliasesForId(
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_aliases", tursoErr);
-        if (!isCatalogDatabaseConfigured()) {
+        if (!isCoreCatalogDatabaseConfigured()) {
           candidateInfo = {
             canonicalId: lookupCleanId,
             candidateIds: [lookupCleanId],
             row: null,
           };
         } else {
-          const sql = await getCatalogSql();
+          const sql = await getCoreCatalogSql();
           candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
         }
       }
-    } else if (!isCatalogDatabaseConfigured()) {
+    } else if (!isCoreCatalogDatabaseConfigured()) {
       candidateInfo = {
         canonicalId: lookupCleanId,
         candidateIds: [lookupCleanId],
         row: null,
       };
     } else {
-      const sql = await getCatalogSql();
+      const sql = await getCoreCatalogSql();
       candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
       if (!candidateInfo.row) {
         const refIds = extractOverlayExternalIds(lookupCleanId, null);
@@ -1403,10 +1403,10 @@ export async function buildLocalAnimeFromDb(
       return null;
     }
 
-    if (!options?.sqlOverride && !isCatalogDatabaseConfigured()) {
+    if (!options?.sqlOverride && !isCoreCatalogDatabaseConfigured()) {
       return null;
     }
-    const sql = options?.sqlOverride ?? (await getCatalogSql());
+    const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
     let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
     if (!candidateLookup.row) {
       const refIds = extractOverlayExternalIds(animeId, null);
@@ -2410,8 +2410,8 @@ export async function applyDbCatalogOverlayToDetail(
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-        if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
-          const sql = options?.sqlOverride ?? (await getCatalogSql());
+        if (options?.sqlOverride || !!isCoreCatalogDatabaseConfigured()) {
+          const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
           const resolved = await resolveNeonRowForDetailOverlay(
             sql,
             requestedId,
@@ -2424,9 +2424,9 @@ export async function applyDbCatalogOverlayToDetail(
           }
         }
       }
-    } else if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
+    } else if (options?.sqlOverride || !!isCoreCatalogDatabaseConfigured()) {
       try {
-        const sql = options?.sqlOverride ?? (await getCatalogSql());
+        const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
         const resolved = await resolveNeonRowForDetailOverlay(
           sql,
           requestedId,
@@ -2472,8 +2472,8 @@ export async function applyDbCatalogOverlayToDetail(
             throw tursoErr;
           }
           logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-          if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
-            const sql = options?.sqlOverride ?? (await getCatalogSql());
+          if (options?.sqlOverride || !!isCoreCatalogDatabaseConfigured()) {
+            const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
             const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
             resolvedAliasIds = candidateInfo.candidateIds.filter(
               (cid) => cid !== candidateInfo.canonicalId,
@@ -2483,9 +2483,9 @@ export async function applyDbCatalogOverlayToDetail(
             }
           }
         }
-      } else if (options?.sqlOverride || !!isCatalogDatabaseConfigured()) {
+      } else if (options?.sqlOverride || !!isCoreCatalogDatabaseConfigured()) {
         try {
-          const sql = options?.sqlOverride ?? (await getCatalogSql());
+          const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
           const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
           resolvedAliasIds = candidateInfo.candidateIds.filter(
             (cid) => cid !== candidateInfo.canonicalId,
@@ -2506,10 +2506,10 @@ export async function applyDbCatalogOverlayToDetail(
       resolvedAliasIds = getAliasesForCanonicalFromVisibility(visCtx, match.id);
     } else if (
       options?.sqlOverride ||
-      (getConfiguredCatalogReadSource() !== "turso" && !!isCatalogDatabaseConfigured())
+      (getConfiguredCatalogReadSource() !== "turso" && !!isCoreCatalogDatabaseConfigured())
     ) {
       try {
-        const sql = options?.sqlOverride ?? (await getCatalogSql());
+        const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
         resolvedAliasIds = await getAllAliasIdsForCanonical(sql, match.id);
       } catch {
         // fail-open
@@ -2800,10 +2800,10 @@ export async function searchLocalCatalogAnime(
       let usedTursoSchemaFallback = false;
 
       const queryNeonSearch = async (): Promise<SlimAnime[]> => {
-        if (!options?.sqlOverride && !isCatalogDatabaseConfigured()) {
+        if (!options?.sqlOverride && !isCoreCatalogDatabaseConfigured()) {
           return [];
         }
-        const sql = options?.sqlOverride ?? (await getCatalogSql());
+        const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
         const escaped = clean.replace(/[\\%_]/g, "\\$&");
         const pattern = `%${escaped}%`;
 
