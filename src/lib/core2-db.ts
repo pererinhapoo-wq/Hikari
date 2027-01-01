@@ -75,57 +75,10 @@ function toSql(run: <T>(text: string, params: unknown[]) => Promise<T[]>): Sql {
   return sql;
 }
 
-const globalCore2Ref = globalThis as typeof globalThis & {
-  __hikariCore2Pool__?: import("pg").Pool;
-  __hikariCore2PoolUrl__?: string;
-  __hikariCore2SqlPromise__?: Promise<Sql>;
-  __hikariCore2SqlUrl__?: string;
-};
-
 /**
- * Returns a cached `pg.Pool` strictly connected to `DATABASE_URL_CORE_2`.
- * Throws explicitly if `DATABASE_URL_CORE_2` is missing.
- */
-export async function getCore2Pool(): Promise<import("pg").Pool> {
-  if (typeof window !== "undefined") {
-    throw new Error("@/lib/core2-db is server-only.");
-  }
-  const connectionString = readCore2DatabaseUrl();
-  if (!connectionString) {
-    throw new DatabaseConfigurationError(
-      "DATABASE_URL_CORE_2 não está configurada. Conexão exclusiva ao HIKARI CORE 2 indisponível.",
-    );
-  }
-  if (
-    globalCore2Ref.__hikariCore2Pool__ &&
-    globalCore2Ref.__hikariCore2PoolUrl__ === connectionString
-  ) {
-    return globalCore2Ref.__hikariCore2Pool__;
-  }
-  const { Pool, types } = await import("pg");
-  types.setTypeParser(OID_INT8, Number);
-  types.setTypeParser(OID_DATE, identity);
-  types.setTypeParser(OID_INTERVAL, identity);
-  const pool = new Pool({
-    connectionString,
-    max: 2,
-    connectionTimeoutMillis: 5000,
-    idleTimeoutMillis: 30000,
-  });
-  pool.on("error", (err) => {
-    console.warn(
-      "[core2-db] Erro inesperado em cliente ocioso do pool CORE 2:",
-      err?.message || err,
-    );
-  });
-  globalCore2Ref.__hikariCore2Pool__ = pool;
-  globalCore2Ref.__hikariCore2PoolUrl__ = connectionString;
-  return pool;
-}
-
-/**
- * Returns a cached `Sql` client strictly bound to `DATABASE_URL_CORE_2`.
- * Never redirects `getSql()` or falls back to `DATABASE_URL`.
+ * SQL client estritamente ligado a DATABASE_URL_CORE_2.
+ * O Client é aberto e encerrado por consulta para não manter sockets TCP
+ * entre invocações independentes do Cloudflare Worker.
  */
 export async function getCore2Sql(): Promise<Sql> {
   if (typeof window !== "undefined") {
@@ -137,47 +90,52 @@ export async function getCore2Sql(): Promise<Sql> {
       "DATABASE_URL_CORE_2 não está configurada. Conexão exclusiva ao HIKARI CORE 2 indisponível.",
     );
   }
-  if (
-    globalCore2Ref.__hikariCore2SqlPromise__ &&
-    globalCore2Ref.__hikariCore2SqlUrl__ === connectionString
-  ) {
-    return globalCore2Ref.__hikariCore2SqlPromise__;
-  }
-  globalCore2Ref.__hikariCore2SqlUrl__ = connectionString;
-  globalCore2Ref.__hikariCore2SqlPromise__ = getCore2Pool()
-    .then((pool) => {
-      const sql = toSql(async <T>(text: string, params: unknown[]) => {
-        const res = await pool.query(text, params);
-        return res.rows as T[];
+
+  const { Client, types } = await import("pg");
+  types.setTypeParser(OID_INT8, Number);
+  types.setTypeParser(OID_DATE, identity);
+  types.setTypeParser(OID_INTERVAL, identity);
+
+  const createClient = () => new Client({
+    connectionString,
+    connectionTimeoutMillis: 8000,
+    query_timeout: 12000,
+    statement_timeout: 10000,
+    keepAlive: false,
+  });
+
+  const sql = toSql(async <T>(text: string, params: unknown[]) => {
+    const client = createClient();
+    try {
+      await client.connect();
+      const result = await client.query(text, params);
+      return result.rows as T[];
+    } finally {
+      await client.end().catch(() => undefined);
+    }
+  });
+
+  sql.transaction = async <T>(fn: (tx: Sql) => Promise<T>): Promise<T> => {
+    const client = createClient();
+    try {
+      await client.connect();
+      await client.query("BEGIN");
+      const txSql = toSql(async <R>(text: string, params: unknown[]) => {
+        const result = await client.query(text, params);
+        return result.rows as R[];
       });
-      sql.transaction = async <T>(fn: (tx: Sql) => Promise<T>): Promise<T> => {
-        const client = await pool.connect();
-        try {
-          await client.query("BEGIN");
-          const txSql = toSql(async <R>(text: string, params: unknown[]) => {
-            const res = await client.query(text, params);
-            return res.rows as R[];
-          });
-          const result = await fn(txSql);
-          await client.query("COMMIT");
-          return result;
-        } catch (err) {
-          await client.query("ROLLBACK").catch(() => {});
-          throw err;
-        } finally {
-          client.release();
-        }
-      };
-      return sql;
-    })
-    .catch((err) => {
-      if (globalCore2Ref.__hikariCore2SqlUrl__ === connectionString) {
-        globalCore2Ref.__hikariCore2SqlPromise__ = undefined;
-        globalCore2Ref.__hikariCore2SqlUrl__ = undefined;
-      }
+      const result = await fn(txSql);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
       throw err;
-    });
-  return globalCore2Ref.__hikariCore2SqlPromise__;
+    } finally {
+      await client.end().catch(() => undefined);
+    }
+  };
+
+  return sql;
 }
 
 /**

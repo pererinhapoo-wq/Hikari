@@ -50,8 +50,15 @@ export function createRequestAuthDatabase():
   const pool = new Pool({
     connectionString: backend.connectionString,
     max: 1,
-    connectionTimeoutMillis: 5000,
-    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 8000,
+    // Better Auth usa um pool exclusivo da requisição; limite consultas para
+    // que uma conexão instável não mantenha o callback OAuth preso até o
+    // timeout global do Worker.
+    query_timeout: 12000,
+    statement_timeout: 10000,
+    idle_in_transaction_session_timeout: 10000,
+    idleTimeoutMillis: 1000,
+    keepAlive: false,
   });
 
   pool.on("error", (error) => {

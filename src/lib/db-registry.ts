@@ -182,16 +182,9 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   comments: "comments",
 };
 
-interface NeonPoolSlot {
-  url: string;
-  promise: Promise<Sql>;
-  pool?: import("pg").Pool;
-}
-
 const globalRegistryRef = globalThis as typeof globalThis & {
   __hikariCustomDbSpecs__?: Map<string, DatabaseSpec>;
   __hikariCustomModuleMap__?: Map<string, DatabaseId>;
-  __hikariNeonPools__?: Map<string, NeonPoolSlot>;
 };
 
 function getCustomSpecsMap(): Map<string, DatabaseSpec> {
@@ -202,11 +195,6 @@ function getCustomSpecsMap(): Map<string, DatabaseSpec> {
 function getCustomModuleMap(): Map<string, DatabaseId> {
   globalRegistryRef.__hikariCustomModuleMap__ ??= new Map();
   return globalRegistryRef.__hikariCustomModuleMap__;
-}
-
-function getNeonPoolsMap(): Map<string, NeonPoolSlot> {
-  globalRegistryRef.__hikariNeonPools__ ??= new Map();
-  return globalRegistryRef.__hikariNeonPools__;
 }
 
 export function registerDatabaseSpec(spec: DatabaseSpec): DatabaseSpec {
@@ -237,7 +225,6 @@ export function registerDatabaseSpec(spec: DatabaseSpec): DatabaseSpec {
 
 export function unregisterCustomDatabaseSpec(id: DatabaseId): void {
   getCustomSpecsMap().delete(id);
-  getNeonPoolsMap().delete(id);
   const moduleMap = getCustomModuleMap();
   for (const [mod, targetId] of moduleMap.entries()) {
     if (targetId === id) {
@@ -314,54 +301,30 @@ export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
     );
   }
 
-  const pools = getNeonPoolsMap();
-  const existing = pools.get(id);
-  if (existing && existing.url === connectionString) {
-    return existing.promise;
-  }
+  // Cloudflare Workers não devem reutilizar sockets TCP ociosos entre
+  // requisições. Cada consulta possui um Client descartável; transações
+  // mantêm um único Client até COMMIT/ROLLBACK em withDatabaseTransaction().
+  const { Client, types } = await import("pg");
+  types.setTypeParser(OID_INT8, Number);
+  types.setTypeParser(OID_DATE, identity);
+  types.setTypeParser(OID_INTERVAL, identity);
 
-  const slot: NeonPoolSlot = {
-    url: connectionString,
-    promise: Promise.resolve() as any,
-  };
-
-  slot.promise = (async () => {
-    const { Pool, types } = await import("pg");
-    types.setTypeParser(OID_INT8, Number);
-    types.setTypeParser(OID_DATE, identity);
-    types.setTypeParser(OID_INTERVAL, identity);
-    const pool = new Pool({
+  return toSql(async <T>(text: string, params: unknown[]) => {
+    const client = new Client({
       connectionString,
-      max: spec.poolMax ?? 2,
       connectionTimeoutMillis: 8000,
-      // Cloudflare Workers podem suspender isolates entre requisições. Encerra
-      // clientes ociosos rapidamente e recicla conexões antigas antes que
-      // sockets suspensos/encerrados sejam reutilizados em outra Server Function.
-      idleTimeoutMillis: 5000,
-      maxLifetimeSeconds: 60,
-      keepAlive: true,
-      keepAliveInitialDelayMillis: 10000,
+      query_timeout: 12000,
+      statement_timeout: 10000,
+      keepAlive: false,
     });
-    pool.on("error", (err) => {
-      console.warn(
-        `[db-registry:${id}] Erro inesperado em cliente ocioso do pool Neon:`,
-        err?.message || err,
-      );
-    });
-    slot.pool = pool;
-    return toSql(async <T>(text: string, params: unknown[]) => {
-      const res = await pool.query(text, params);
-      return res.rows as T[];
-    });
-  })().catch((err) => {
-    if (pools.get(id) === slot) {
-      pools.delete(id);
+    try {
+      await client.connect();
+      const result = await client.query(text, params);
+      return result.rows as T[];
+    } finally {
+      await client.end().catch(() => undefined);
     }
-    throw err;
   });
-
-  pools.set(id, slot);
-  return slot.promise;
 }
 
 export async function getDatabaseSql(id: DatabaseId): Promise<Sql> {
@@ -416,16 +379,25 @@ export async function withDatabaseTransaction<T>(
     return withTransaction(fn);
   }
 
-  await getNeonDatabaseSql(id);
-  const slot = getNeonPoolsMap().get(id);
-  const pool = slot?.pool;
-  if (!pool) {
-    throw new Error(
-      `Neon pool for "${spec.label}" failed to initialize before withDatabaseTransaction()`,
+  const connectionString = readDatabaseEnvUrl(id);
+  if (!connectionString) {
+    throw new DatabaseConfigurationError(
+      `${spec.envVar} não está configurada. A conexão com o banco "${spec.label}" requer ${spec.envVar}.`,
     );
   }
-  const client = await pool.connect();
+  const { Client, types } = await import("pg");
+  types.setTypeParser(OID_INT8, Number);
+  types.setTypeParser(OID_DATE, identity);
+  types.setTypeParser(OID_INTERVAL, identity);
+  const client = new Client({
+    connectionString,
+    connectionTimeoutMillis: 8000,
+    query_timeout: 12000,
+    statement_timeout: 10000,
+    keepAlive: false,
+  });
   try {
+    await client.connect();
     await client.query("BEGIN");
     const txSql = toSql(async <R>(text: string, params: unknown[]) => {
       const res = await client.query(text, params);
@@ -442,7 +414,7 @@ export async function withDatabaseTransaction<T>(
     }
     throw err;
   } finally {
-    client.release();
+    await client.end().catch(() => undefined);
   }
 }
 
