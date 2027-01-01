@@ -1254,7 +1254,10 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
     const secondDelete = await archiveTursoKitsuAnime("local-ce341876-5d6e-4630-a6c8-e58e199c5333", {
       clientOverride: catalogDb,
     });
-    assert.deepEqual(secondDelete, { found: false, animeId: "kitsu-77" });
+    assert.deepEqual(secondDelete, {
+      found: false,
+      animeId: "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
+    });
   } finally {
     catalogDb.close();
   }
