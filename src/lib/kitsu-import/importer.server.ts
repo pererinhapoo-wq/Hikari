@@ -470,7 +470,7 @@ function buildCatalogStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         OR ("catalog_anime"."episodesCount" IS NULL AND excluded."episodesCount" IS NOT NULL)
         OR ("catalog_anime"."year" IS NULL AND excluded."year" IS NOT NULL)
         OR (NULLIF(trim("catalog_anime"."season"), '') IS NULL AND NULLIF(trim(excluded."season"), '') IS NOT NULL)
-        OR ("catalog_anime"."genres" IS NULL OR trim("catalog_anime"."genres") IN ('', '[]'))
+        OR (( "catalog_anime"."genres" IS NULL OR trim("catalog_anime"."genres") IN ('', '[]')) AND excluded."genres" IS NOT NULL AND trim(excluded."genres") NOT IN ('', '[]'))
         OR (NULLIF(trim("catalog_anime"."trailerId"), '') IS NULL AND NULLIF(trim(excluded."trailerId"), '') IS NOT NULL)
         OR (NULLIF(trim("catalog_anime"."title_norm"), '') IS NULL AND NULLIF(trim(excluded."title_norm"), '') IS NOT NULL)
         OR (NULLIF(trim("catalog_anime"."search_blob"), '') IS NULL AND NULLIF(trim(excluded."search_blob"), '') IS NOT NULL)
