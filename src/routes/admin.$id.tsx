@@ -2359,7 +2359,7 @@ function AdminEditor() {
           method: "POST",
           headers,
           credentials: "include",
-          body: JSON.stringify({ kitsuId }),
+          body: JSON.stringify({ kitsuId, animeId: effectiveAnime.id }),
         });
         const entitiesJson = await entitiesRes.json().catch(() => ({})) as {
           error?: string;
