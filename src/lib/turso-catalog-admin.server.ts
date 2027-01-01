@@ -259,33 +259,44 @@ export async function saveKitsuAnimeMetadataToTurso(
       ],
     });
 
-    await tx.execute({
-      sql: `INSERT INTO "catalog_anime_id_alias" (
-        "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
-        "title_norm", "format", "year", "is_dubbed", "archived_at", "updated_at"
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
-      ON CONFLICT("old_id") DO UPDATE SET
-        "current_id" = excluded."current_id",
-        "anilist_id" = excluded."anilist_id",
-        "mal_id" = excluded."mal_id",
-        "kitsu_id" = excluded."kitsu_id",
-        "title_norm" = excluded."title_norm",
-        "format" = excluded."format",
-        "year" = excluded."year",
-        "archived_at" = NULL,
-        "updated_at" = excluded."updated_at"`,
-      args: [
-        String(kitsuId),
-        animeId,
-        data.anilistId ?? null,
-        data.malId ?? null,
-        kitsuId,
-        titleNorm,
-        data.format?.trim() || null,
-        data.year ?? null,
-        now,
-      ],
-    });
+    const identityAliasIds = Array.from(new Set([
+      String(kitsuId),
+      data.id.trim(),
+    ])).filter((aliasId) =>
+      aliasId &&
+      aliasId !== animeId &&
+      aliasId.toLowerCase() !== "new" &&
+      !aliasId.toLowerCase().startsWith("temp-")
+    );
+    for (const aliasId of identityAliasIds) {
+      await tx.execute({
+        sql: `INSERT INTO "catalog_anime_id_alias" (
+          "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
+          "title_norm", "format", "year", "is_dubbed", "archived_at", "updated_at"
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+        ON CONFLICT("old_id") DO UPDATE SET
+          "current_id" = excluded."current_id",
+          "anilist_id" = excluded."anilist_id",
+          "mal_id" = excluded."mal_id",
+          "kitsu_id" = excluded."kitsu_id",
+          "title_norm" = excluded."title_norm",
+          "format" = excluded."format",
+          "year" = excluded."year",
+          "archived_at" = NULL,
+          "updated_at" = excluded."updated_at"`,
+        args: [
+          aliasId,
+          animeId,
+          data.anilistId ?? null,
+          data.malId ?? null,
+          kitsuId,
+          titleNorm,
+          data.format?.trim() || null,
+          data.year ?? null,
+          now,
+        ],
+      });
+    }
 
     await tx.execute({
       sql: `DELETE FROM "anime_alias" WHERE "anime_id" = ?`,
