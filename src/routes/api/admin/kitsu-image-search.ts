@@ -104,7 +104,7 @@ export const Route = createFileRoute("/api/admin/kitsu-image-search")({
             }
             const startDate = typeof attrs.startDate === "string" ? attrs.startDate : "";
             const { year, season } = mapSeason(startDate);
-            const scoreValue = Number(attrs.averageRating);
+            const scoreValue = attrs.averageRating == null ? Number.NaN : Number(attrs.averageRating);
             const episodeCount = Number(attrs.episodeCount);
             return {
               id: anime.id,
