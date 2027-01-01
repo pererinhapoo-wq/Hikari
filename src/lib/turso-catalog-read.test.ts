@@ -3185,3 +3185,48 @@ test("31. getTursoCatalogAnimeByExternalId checks hikari-catalog readiness (not 
 
 
 
+
+
+test("32. Recently added resolves Episode Storage IDs through multi-hop catalog aliases in split mode", async () => {
+  resetTursoCatalogReadinessCacheForTests();
+  const catalogDb = createMemoryClient();
+  const episodesDb = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: catalogDb });
+  await ensureTursoCatalogSchema({ clientOverride: episodesDb });
+
+  await catalogDb.execute({
+    sql: `INSERT INTO "catalog_anime" (
+      "id", "title", "anilistId", "hidden", "country_of_origin", "genres", "updatedAt"
+    ) VALUES (?, ?, ?, 0, 'JP', '[]', '2026-06-01T12:00:00.000Z')`,
+    args: ["split-recent-target", "Split Recently Added", 888321],
+  });
+  await catalogDb.execute({
+    sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id")
+          VALUES (?, ?), (?, ?)`,
+    args: [
+      "episode-storage-old-id",
+      "catalog-intermediate-id",
+      "catalog-intermediate-id",
+      "split-recent-target",
+    ],
+  });
+  await episodesDb.execute({
+    sql: `INSERT INTO "catalog_episode" (
+      "id", "animeId", "seasonNumber", "number", "title", "videoUrl",
+      "audio", "published", "publishedAt", "createdAt"
+    ) VALUES (?, ?, 1, 1, 'Episode through alias', 'https://cdn.example/split-recent.m3u8',
+      'sub', 1, '2026-06-01T12:00:00.000Z', '2026-06-01T12:00:00.000Z')`,
+    args: ["split-recent-episode", "episode-storage-old-id"],
+  });
+
+  const result = await getTursoHomeRecentlyAdded({
+    catalogClientOverride: catalogDb,
+    episodesClientOverride: episodesDb,
+    visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    allowedAnimeIds: ["episode-storage-old-id"],
+  });
+
+  assert.equal(result.status, "success");
+  assert.deepEqual(result.items.map((anime) => anime.id), ["split-recent-target"]);
+  assert.equal(result.items[0]?.showInRecent, true);
+});
