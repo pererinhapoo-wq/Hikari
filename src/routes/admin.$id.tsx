@@ -1973,9 +1973,19 @@ function AdminEditor() {
       const token = getBearerToken();
       // Kitsu-only entries may have a device-local form ID while their durable
       // catalog identity is stored in hikari-catalog.
+      const storedServerId = currentForm.serverCatalogId?.trim();
+      // IDs locais são apenas IDs de interface; para itens Kitsu, priorize
+      // a identidade externa estável para localizar também registros antigos
+      // que ainda não possuem alias local gravado no hikari-catalog.
       const serverDeleteId =
-        currentForm.serverCatalogId ||
-        (currentForm.kitsuId ? `kitsu-${currentForm.kitsuId}` : currentForm.id);
+        (storedServerId && !storedServerId.startsWith("local-")
+          ? storedServerId
+          : undefined) ||
+        (Number.isSafeInteger(currentForm.kitsuId) && Number(currentForm.kitsuId) > 0
+          ? `kitsu-${currentForm.kitsuId}`
+          : undefined) ||
+        storedServerId ||
+        currentForm.id;
       const res = await fetch(
         `/api/admin/catalog-anime?id=${encodeURIComponent(serverDeleteId)}`,
         {
