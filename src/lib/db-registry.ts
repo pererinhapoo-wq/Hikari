@@ -1,5 +1,6 @@
 import {
   DatabaseConfigurationError,
+  getDbRuntimeEnv,
   getSql,
   isLegacyCoreDisabled,
   readDatabaseUrl,
@@ -288,16 +289,14 @@ export function getDatabaseIdForModule(moduleId: HikariModuleId): DatabaseId {
 
 export function readDatabaseEnvUrl(
   id: DatabaseId,
-  envObj: Record<string, string | undefined> = typeof process !== "undefined"
-    ? process.env
-    : {},
+  envObj: Record<string, unknown> = getDbRuntimeEnv(),
 ): string | undefined {
   const spec = getDatabaseSpec(id);
   if (id === "core") {
-    return readDatabaseUrl(envObj);
+    return readDatabaseUrl(envObj as Parameters<typeof readDatabaseUrl>[0]);
   }
   const raw = envObj[spec.envVar];
-  return raw && raw.trim() ? raw.trim() : undefined;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 }
 
 export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
