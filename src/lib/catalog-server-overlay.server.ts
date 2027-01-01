@@ -2822,15 +2822,11 @@ export async function searchLocalCatalogAnime(
           meta: { limit: safeLimit },
         });
 
-        const { getTursoEpisodeFlagsByAnime } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        const flagsById = await getTursoEpisodeFlagsByAnime(rows ?? []);
+        // A pesquisa pública no Neon CORE não depende do Turso opcional.
         const mappedResults: SlimAnime[] =
           !rows || rows.length === 0
             ? []
             : rows.map((row) => {
-                const flags = flagsById.get(row.id);
                 return ({
                 id: row.id,
                 anilistId: row.anilistId ?? undefined,
@@ -2858,8 +2854,8 @@ export async function searchLocalCatalogAnime(
                 duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
                 catalogUpdatedAt: toTimestampMs(row.updatedAt),
                 serverCatalogId: row.id,
-                hasEpisode: flags?.hasEpisode ?? false,
-                isDubbed: flags?.hasDubbedEpisode ?? false,
+                hasEpisode: false,
+                isDubbed: false,
                 source: "local" as const,
                 });
               });
