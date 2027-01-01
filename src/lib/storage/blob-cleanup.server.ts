@@ -374,7 +374,7 @@ async function loadImageReferenceRows(
   if (options.commentsSql === null) throw new Error("Banco COMMENTS explicitamente indisponível.");
   if (options.profileSql === null) throw new Error("Banco PROFILE explicitamente indisponível.");
 
-  const adminSql = options.adminSql ?? options.coreSql ?? await getHikariAdminSql();
+  const adminSql = options.adminSql ?? await getHikariAdminSql();
   const core2Sql = options.core2Sql ?? await getCore2Sql();
   const commentsSql = options.commentsSql ?? await getCommentsSql();
   const profileSql = options.profileSql ?? await getProfileSql();
