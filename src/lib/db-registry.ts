@@ -2,6 +2,8 @@ import {
   DatabaseConfigurationError,
   getSql,
   isLegacyCoreDisabled,
+  readDatabaseUrl,
+  resolveDbBackend,
   withTransaction,
   type DbSource,
   type Sql,
@@ -292,7 +294,7 @@ export function readDatabaseEnvUrl(
 ): string | undefined {
   const spec = getDatabaseSpec(id);
   if (id === "core") {
-    return undefined;
+    return readDatabaseUrl(envObj);
   }
   const raw = envObj[spec.envVar];
   return raw && raw.trim() ? raw.trim() : undefined;
@@ -497,9 +499,7 @@ export async function verifyDatabaseIntegrity(
     id === "core"
       ? hasOverride
         ? "pglite"
-        : isLegacyCoreDisabled(options?.envObj)
-          ? "disabled"
-          : "pglite"
+        : resolveDbBackend(options?.envObj).source
       : envUrl
         ? "neon"
         : "pglite";

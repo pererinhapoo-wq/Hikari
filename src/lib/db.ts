@@ -25,15 +25,14 @@ export interface DbRuntimeEnv {
   VERCEL_ENV?: string | undefined;
 }
 
-/**
- * O Neon CORE legado (`DATABASE_URL`) está permanentemente desativado em
- * runtime. Esta função retorna sempre `undefined` para impedir qualquer
- * leitura ou reconexão acidental ao banco antigo.
- */
+/** Lê a conexão PostgreSQL do CORE 1, fornecida em DATABASE_URL. */
 export function readDatabaseUrl(
-  _envObj?: DbRuntimeEnv | NodeJS.ProcessEnv,
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
+    ? process.env
+    : {},
 ): string | undefined {
-  return undefined;
+  const value = envObj.DATABASE_URL?.trim();
+  return value || undefined;
 }
 
 export function isNeonProductionEnvironment(
@@ -57,11 +56,15 @@ export function resolveDbBackend(
 } {
   const isProduction = isNeonProductionEnvironment(envObj);
 
+  const databaseUrl = readDatabaseUrl(envObj);
+  if (databaseUrl) {
+    return { source: "neon", databaseUrl, isProduction };
+  }
   if (isProduction) {
     return { source: "disabled", isProduction: true };
   }
 
-  // Em desenvolvimento/testes locais, usa apenas PGLite em memória — nunca o Neon CORE antigo.
+  // Desenvolvimento/testes locais sem DATABASE_URL continuam usando PGLite.
   return { source: "pglite", isProduction: false };
 }
 
@@ -141,6 +144,7 @@ export interface Sql {
 const globalRef = globalThis as typeof globalThis & {
   __pgliteInstance__?: Promise<import("@electric-sql/pglite").PGlite>;
   __pgliteMigrateChain__?: Promise<void>;
+  __core1PgPool__?: { url: string; pool: import("pg").Pool };
 };
 
 /**
@@ -321,17 +325,37 @@ let sqlPromiseKey: string | null = null;
 async function createSql(
   backend: ReturnType<typeof resolveDbBackend>,
 ): Promise<Sql> {
-  if (backend.source !== "pglite") {
-    throw new LegacyCoreDisabledError();
+  if (backend.source === "neon" && backend.databaseUrl) {
+    const current = globalRef.__core1PgPool__;
+    if (!current || current.url !== backend.databaseUrl) {
+      const { Pool, types } = await import("pg");
+      types.setTypeParser(OID_INT8, Number);
+      types.setTypeParser(OID_DATE, identity);
+      types.setTypeParser(OID_INTERVAL, identity);
+      const pool = new Pool({
+        connectionString: backend.databaseUrl,
+        max: 2,
+        connectionTimeoutMillis: 5000,
+        idleTimeoutMillis: 30000,
+      });
+      pool.on("error", (err) => {
+        console.warn("[db:core1] Erro inesperado em cliente PostgreSQL ocioso:", err?.message || err);
+      });
+      globalRef.__core1PgPool__ = { url: backend.databaseUrl, pool };
+    }
+    const pool = globalRef.__core1PgPool__!.pool;
+    return toSql(async <T>(text: string, params: unknown[]) => {
+      const result = await pool.query(text, params);
+      return result.rows as T[];
+    });
   }
-  return createPgliteSql();
+  if (backend.source === "pglite") return createPgliteSql();
+  throw new LegacyCoreDisabledError(
+    "PostgreSQL CORE 1 indisponível: configure DATABASE_URL com a conexão do CORE 1.",
+  );
 }
 
-/**
- * Legacy Neon CORE (`DATABASE_URL`) is operationally disabled in production.
- * Throws `LegacyCoreDisabledError` in production without attempting any connection.
- * In local dev/test only, returns the embedded PGLite instance.
- */
+/** PostgreSQL CORE 1 em produção; PGLite apenas no desenvolvimento sem URL. */
 export async function getSql(): Promise<Sql> {
   if (typeof window !== "undefined") {
     throw new Error(
@@ -340,10 +364,14 @@ export async function getSql(): Promise<Sql> {
     );
   }
   const backend = resolveDbBackend();
-  if (backend.source !== "pglite") {
-    throw new LegacyCoreDisabledError();
+  if (backend.source === "disabled") {
+    throw new LegacyCoreDisabledError(
+      "PostgreSQL CORE 1 não configurado: DATABASE_URL está ausente.",
+    );
   }
-  const cacheKey = "pglite";
+  const cacheKey = backend.source === "neon"
+    ? `neon:${backend.databaseUrl}`
+    : "pglite";
   if (!sqlPromise || sqlPromiseKey !== cacheKey) {
     sqlPromiseKey = cacheKey;
     sqlPromise = createSql(backend).catch((err) => {
@@ -364,7 +392,7 @@ export async function getPglite(): Promise<import("@electric-sql/pglite").PGlite
   const backend = resolveDbBackend();
   if (backend.source !== "pglite") {
     throw new LegacyCoreDisabledError(
-      "getPglite() is only available in local development/test mode.",
+      "getPglite() está disponível somente em desenvolvimento/testes com PGLite.",
     );
   }
   await getSql();
@@ -382,9 +410,28 @@ export async function withTransaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T
     throw new Error("@/lib/db is server-only — call withTransaction() on the server.");
   }
   const backend = resolveDbBackend();
-  if (backend.source !== "pglite") {
-    throw new LegacyCoreDisabledError();
+  if (backend.source === "neon") {
+    await getSql();
+    const pool = globalRef.__core1PgPool__?.pool;
+    if (!pool) throw new Error("Pool PostgreSQL CORE 1 não inicializado.");
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const txSql = toSql(async <R>(text: string, params: unknown[]) => {
+        const res = await client.query(text, params);
+        return res.rows as R[];
+      });
+      const result = await fn(txSql);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try { await client.query("ROLLBACK"); } catch { /* rollback best-effort */ }
+      throw err;
+    } finally {
+      client.release();
+    }
   }
+  if (backend.source !== "pglite") throw new LegacyCoreDisabledError();
 
   const pg = await getPglite();
   return pg.transaction(async (tx) => {
@@ -396,17 +443,16 @@ export async function withTransaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T
   });
 }
 
-/**
- * Finish DB bootstrap before the server handles traffic.
- *
- * - **PGLite** (preview / dev / test): open the in-memory DB and apply `migrations/*.sql`.
- * - **Disabled** (production): no-op — legacy Neon CORE (`DATABASE_URL`) is deactivated.
- */
+/** Inicializa a conexão CORE 1; em dev sem URL aplica migrations no PGLite local. */
 export async function ensureDbReady(): Promise<void> {
   if (typeof window !== "undefined") return;
   const backend = resolveDbBackend();
-  if (backend.source !== "pglite") return;
-  await getSql();
+  if (backend.source === "neon") {
+    const sql = await getSql();
+    await sql.query("select 1");
+    return;
+  }
+  if (backend.source === "pglite") await getSql();
 }
 
 // Server-only eager start: kick PGLite bootstrap only in dev/test mode.
