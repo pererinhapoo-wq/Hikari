@@ -1238,24 +1238,21 @@ export async function applyDbCatalogOverlayToSlimList(
             redisOverride: options?.redisOverride,
           }),
   ]);
+  // O catálogo público é uma allowlist: fontes externas não podem publicar
+  // títulos que não estejam cadastrados e visíveis no catálogo local.
   if (!index) {
-    const mapped = items.map((item) =>
-      item.hasEpisode === false && item.isDubbed === false
-        ? item
-        : { ...item, hasEpisode: false, isDubbed: false },
-    );
-    return visCtx ? filterPublicAnimes(mapped, visCtx) : mapped;
+    if (!includeBlocked) return [];
+    return items.map((item) => ({
+      ...item,
+      hasEpisode: false,
+      isDubbed: false,
+    }));
   }
 
-  const next = items.map((item) => {
+  const next = items.flatMap((item) => {
     const match = findMatchingRow(index, item);
-    if (!match) {
-      if (item.hasEpisode === false && item.isDubbed === false) {
-        return item;
-      }
-      return { ...item, hasEpisode: false, isDubbed: false };
-    }
-    return mergeRowIntoSlim(item, match);
+    if (!match) return [];
+    return [mergeRowIntoSlim(item, match)];
   });
 
   return visCtx ? filterPublicAnimes(next, visCtx) : next;
@@ -1280,16 +1277,16 @@ export async function applyDbCatalogOverlayToHome(
         }),
   ]);
 
-  const enrichList = (list: SlimAnime[]): SlimAnime[] =>
-    filterPublicAnimes(
-      list.map((item) => {
-        const match = index ? findMatchingRow(index, item) : undefined;
-        return match
-          ? mergeRowIntoSlim(item, match)
-          : { ...item, hasEpisode: false, isDubbed: false };
+  const enrichList = (list: SlimAnime[]): SlimAnime[] => {
+    if (!index) return [];
+    return filterPublicAnimes(
+      list.flatMap((item) => {
+        const match = findMatchingRow(index, item);
+        return match ? [mergeRowIntoSlim(item, match)] : [];
       }),
       visCtx,
     );
+  };
 
   const todaySchedule = enrichList(catalog.todaySchedule);
   const trending = enrichList(catalog.trending);

@@ -61,11 +61,9 @@ export type AiringScheduleItem = {
 
 export const fetchWeeklyScheduleFn = createServerFn({ method: "GET" })
   .validator((d: { start: number; end: number; weekKey?: string }) => d)
-  .handler(async ({ data }): Promise<AiringScheduleItem[]> => {
-    const { fetchWeeklyScheduleFromTaizen } = await import(
-      "@/lib/taizen-calendar.server"
-    );
-    return fetchWeeklyScheduleFromTaizen(data.start, data.end);
+  .handler(async (): Promise<AiringScheduleItem[]> => {
+    // A agenda pública só volta a exibir animes cadastrados no catálogo Hikari.
+    return [];
   });
 
 /* =========================================================

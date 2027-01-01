@@ -6371,7 +6371,7 @@ export const fetchHomeCatalog =
   }).handler(
     async () => {
       const { todayKey } = getTodayRangeSaoPaulo();
-      const key = `home:${todayKey}`;
+      const key = `home:local-catalog-only:v2:${todayKey}`;
       const startedAt = performance.now();
       let homeSourceStatus = "l1_hit";
       const visCtxPromise = getSafePublicVisibilityCtx();
@@ -6458,7 +6458,7 @@ export const fetchHomeCatalog =
       };
 
       try {
-        const { applyDbCatalogOverlayToHome } = await import(
+        const { applyDbCatalogOverlayToHome, applyDbCatalogOverlayToSlimList } = await import(
           "@/lib/catalog-server-overlay.server"
         );
         const overlaid = await applyDbCatalogOverlayToHome(
@@ -6482,8 +6482,16 @@ export const fetchHomeCatalog =
         return {
           ...overlaid,
           todaySchedule: localTodaySchedule,
-          ...(heroItems.length > 0 ? { heroItems } : {}),
-          emAltaItems,
+          ...(heroItems.length > 0
+            ? {
+                heroItems: await applyDbCatalogOverlayToSlimList(heroItems, {
+                  visCtx: sharedVisCtx,
+                }),
+              }
+            : {}),
+          emAltaItems: await applyDbCatalogOverlayToSlimList(emAltaItems, {
+            visCtx: sharedVisCtx,
+          }),
         };
       } catch (err) {
         console.warn("[Hikari] Falha ao mesclar catálogo do banco na Home:", err);
@@ -6495,19 +6503,17 @@ export const fetchHomeCatalog =
           error: err instanceof Error ? err.message : String(err),
           meta: { usedFallback: true },
         });
+        // Fail closed: sem catálogo local disponível, nenhuma fonte externa é pública.
         return {
           ...catalog,
-          todaySchedule: localTodaySchedule,
-          trending: filterPublicAnimes(catalog.trending, sharedVisCtx),
-          popular: filterPublicAnimes(catalog.popular, sharedVisCtx),
-          top: filterPublicAnimes(catalog.top, sharedVisCtx),
-          season: filterPublicAnimes(catalog.season, sharedVisCtx),
-          releases: filterPublicAnimes(catalog.releases, sharedVisCtx),
-          ...(heroItems.length > 0
-            ? { heroItems: filterPublicAnimes(heroItems, sharedVisCtx) }
-            : {}),
-          // Em Alta permanece independente da visibilidade do catálogo local.
-          emAltaItems,
+          todaySchedule: [],
+          trending: [],
+          popular: [],
+          top: [],
+          season: [],
+          releases: [],
+          heroItems: [],
+          emAltaItems: [],
         };
       }
     },
@@ -7219,7 +7225,7 @@ export async function executeSearchCatalog(
     }
   }
 
-  const key = `search:v5:${JSON.stringify({
+  const key = `search:v6:${JSON.stringify({
     ...normalizedData,
     q: normalizedData.q?.toLowerCase(),
   })}`;
