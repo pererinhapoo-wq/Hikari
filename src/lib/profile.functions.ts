@@ -800,26 +800,47 @@ export async function executeGetProfile(
   profileSqlOverride?: Sql,
 ): Promise<UserProfile> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  let socialSql: Sql | null = null;
+  try {
+    socialSql = socialSqlOverride ?? (await getSocialSql());
+  } catch (err) {
+    console.warn(
+      "[profile] SOCIAL indisponível; contagens sociais omitidas:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+
   const [initialRow, commentCount, blockedSet] = await Promise.all([
     queryMainUserProfileRow(sql, userId, profileSql),
     getSafeUserCommentCount(userId, commentsSqlOverride),
-    getBlockedUserIds(socialSql, userId),
+    socialSql
+      ? getBlockedUserIds(socialSql, userId).catch((err) => {
+          console.warn(
+            "[profile] Não foi possível consultar bloqueios no SOCIAL; contagens sociais omitidas:",
+            err instanceof Error ? err.message : err,
+          );
+          return null;
+        })
+      : Promise.resolve(null),
   ]);
 
-  let followersCount: number;
-  let followingCount: number;
-  try {
-    const blockedList = Array.from(blockedSet);
-    const [fCount, ingCount] = await Promise.all([
-      socialCountFollowers(socialSql, userId, blockedList),
-      socialCountFollowing(socialSql, userId, blockedList),
-    ]);
-    followersCount = fCount;
-    followingCount = ingCount;
-  } catch {
-    followersCount = 0;
-    followingCount = 0;
+  let followersCount = 0;
+  let followingCount = 0;
+  if (socialSql && blockedSet) {
+    try {
+      const blockedList = Array.from(blockedSet);
+      const [fCount, ingCount] = await Promise.all([
+        socialCountFollowers(socialSql, userId, blockedList),
+        socialCountFollowing(socialSql, userId, blockedList),
+      ]);
+      followersCount = fCount;
+      followingCount = ingCount;
+    } catch (err) {
+      console.warn(
+        "[profile] Não foi possível calcular contagens sociais:",
+        err instanceof Error ? err.message : err,
+      );
+    }
   }
 
   let row = initialRow;
