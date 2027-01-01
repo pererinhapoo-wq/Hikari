@@ -63,8 +63,31 @@ function useDebouncedPreviewImageUrl(raw: string | undefined, delayMs = 250): st
   return debounced;
 }
 
+type KitsuAnimeImportSelection = {
+  id: string;
+  title: string;
+  coverUrl: string | null;
+  bannerUrl: string | null;
+  kitsuId: number;
+  anilistId: number | null;
+  malId: number | null;
+  titleRomaji: string;
+  titleEnglish: string;
+  titleNative: string;
+  synopsis: string;
+  format: string;
+  status: string;
+  episodesCount: number | null;
+  year: number | null;
+  season: string | null;
+  trailerId: string | null;
+  score: number | null;
+  genres: string[];
+};
+
 interface EditorMetadataProps {
   form: LocalAnime;
+  onImportAnime?: (anime: KitsuAnimeImportSelection) => void;
   onChange: <K extends keyof LocalAnime>(key: K, value: LocalAnime[K]) => void;
   genreText: string;
   onGenreTextChange: (text: string) => void;
@@ -76,6 +99,7 @@ interface EditorMetadataProps {
 export function EditorMetadata({
   form,
   onChange,
+  onImportAnime,
   genreText,
   onGenreTextChange,
   resolvedMobileBanner,
@@ -101,6 +125,21 @@ export function EditorMetadata({
       title: string;
       coverUrl: string | null;
       bannerUrl: string | null;
+      kitsuId: number;
+      anilistId: number | null;
+      malId: number | null;
+      titleRomaji: string;
+      titleEnglish: string;
+      titleNative: string;
+      synopsis: string;
+      format: string;
+      status: string;
+      episodesCount: number | null;
+      year: number | null;
+      season: string | null;
+      trailerId: string | null;
+      score: number | null;
+      genres: string[];
     }>
   >([]);
 
@@ -862,10 +901,10 @@ export function EditorMetadata({
         <DialogContent className="hikari-studio-dialog max-h-[90vh] overflow-y-auto w-[min(100%-1.5rem,42rem)] border border-white/[0.08] bg-[#12101e] p-5 text-[#f4f4f1] shadow-2xl">
           <DialogTitle className="flex items-center gap-2 font-display text-lg font-semibold text-white">
             <Search className="size-4 text-violet-400" />
-            <span>Buscar Imagens no Kitsu</span>
+            <span>Importar Anime do Kitsu</span>
           </DialogTitle>
           <DialogDescription className="text-xs text-zinc-400">
-            Pesquise o anime no Kitsu para visualizar e selecionar manualmente capa e banner oficiais para o catálogo próprio do Hikari.
+            Importa títulos, sinopse, gêneros, classificação e imagens. Temporadas, episódios e links de reprodução continuam sob controle do Hikari.
           </DialogDescription>
 
           <form
@@ -921,9 +960,24 @@ export function EditorMetadata({
                     <span className="text-xs font-semibold text-white">
                       {item.title}
                     </span>
-                    <span className="studio-mono text-[10px] text-zinc-500">
-                      ID Kitsu: #{item.id}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="studio-mono text-[10px] text-zinc-500">
+                        ID Kitsu: #{item.id}
+                      </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={!onImportAnime}
+                      onClick={() => {
+                        onImportAnime?.(item);
+                        setKitsuModalOpen(false);
+                        toast.success("Dados do Kitsu carregados. Revise e salve o anime.");
+                      }}
+                      className="h-7 bg-violet-600 px-2.5 text-[10px] font-semibold text-white hover:bg-violet-500"
+                    >
+                      Importar dados
+                      </Button>
+                    </div>
                   </div>
 
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">

@@ -3380,6 +3380,35 @@ function AdminEditor() {
         <MemoEditorMetadata
           form={metadataForm}
           onChange={set}
+          onImportAnime={(anime) => {
+            setForm((current) => current ? {
+              ...current,
+              kitsuId: anime.kitsuId,
+              anilistId: anime.anilistId ?? current.anilistId,
+              malId: anime.malId ?? current.malId,
+              titleRomaji: anime.titleRomaji || anime.title,
+              titleEnglish: anime.titleEnglish,
+              titleNative: anime.titleNative,
+              synopsis: anime.synopsis,
+              cover: anime.coverUrl || current.cover,
+              banner: anime.bannerUrl || current.banner,
+              coverExplicitlyEdited: Boolean(anime.coverUrl) || current.coverExplicitlyEdited,
+              bannerExplicitlyEdited: Boolean(anime.bannerUrl) || current.bannerExplicitlyEdited,
+              format: anime.format || current.format,
+              status: anime.status || current.status,
+              episodesCount: anime.episodesCount,
+              year: anime.year ?? current.year,
+              season: anime.season,
+              trailerId: anime.trailerId,
+              score: anime.score,
+              genres: anime.genres,
+              hidden: false,
+            } : current);
+            setGenreText(anime.genres.join(", "));
+            dirtyMediaRef.current.cover = Boolean(anime.coverUrl);
+            dirtyMediaRef.current.banner = Boolean(anime.bannerUrl);
+            setAnimeSyncState("local");
+          }}
           genreText={genreText}
           onGenreTextChange={handleGenreTextChange}
           resolvedMobileBanner={displayMedia?.mobileBanner ?? null}
