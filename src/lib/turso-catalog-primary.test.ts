@@ -24,6 +24,11 @@ import {
 } from "@/lib/turso-catalog-config";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
 import {
+  fetchTursoAdminAnimeDetail,
+  saveKitsuAnimeMetadataToTurso,
+  searchTursoAdminCatalog,
+} from "@/lib/turso-catalog-admin.server";
+import {
   ensureTursoCatalogSchema,
   inspectTursoCatalogSchema,
   verifyTursoCatalogSearchFts5Integrity,
@@ -1081,5 +1086,92 @@ test("syncCatalogNeonToTurso grava catálogo em hikari-catalog sem show_in_recen
   } finally {
     catalogDb.close();
     episodesDb.close();
+  }
+});
+
+
+test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponível no Admin", async () => {
+  const catalogDb = await createPureHikariCatalogDb();
+  try {
+    const input = {
+      id: "new",
+      kitsuId: 55,
+      anilistId: 12345,
+      malId: 54321,
+      titleRomaji: "Kuro no Teste",
+      titleEnglish: "Black Test",
+      titleNative: "黒のテスト",
+      cover: "https://images.example.test/cover.jpg",
+      banner: "https://images.example.test/banner.jpg",
+      synopsis: "Sinopse de teste",
+      format: "TV",
+      status: "FINISHED" as const,
+      episodesCount: 12,
+      year: 2025,
+      season: "WINTER",
+      genres: ["Action", "Fantasy"],
+      trailerId: "trailer123",
+      hidden: false,
+      score: 84,
+    };
+
+    const saved = await saveKitsuAnimeMetadataToTurso(input, {
+      clientOverride: catalogDb,
+    });
+    assert.equal(saved.animeId, "kitsu-55");
+    assert.equal(saved.reusedOriginalId, false);
+
+    const row = await catalogDb.execute({
+      sql: `SELECT "id", "title", "kitsuId", "cover", "banner", "synopsis", "genres"
+            FROM "catalog_anime" WHERE "id" = ?`,
+      args: ["kitsu-55"],
+    });
+    assert.equal(row.rows.length, 1);
+    assert.equal(String(row.rows[0]?.title), "Kuro no Teste");
+    assert.equal(Number(row.rows[0]?.kitsuId), 55);
+    assert.equal(String(row.rows[0]?.cover), input.cover);
+    assert.equal(String(row.rows[0]?.banner), input.banner);
+    assert.equal(String(row.rows[0]?.synopsis), input.synopsis);
+    assert.deepEqual(JSON.parse(String(row.rows[0]?.genres)), ["Action", "Fantasy"]);
+
+    const aliasRows = await catalogDb.execute({
+      sql: `SELECT "alias" FROM "anime_alias" WHERE "anime_id" = ? ORDER BY "alias"`,
+      args: ["kitsu-55"],
+    });
+    assert.equal(aliasRows.rows.length, 3);
+
+    const search = await searchTursoAdminCatalog(
+      { q: "black test" },
+      { clientOverride: catalogDb },
+    );
+    assert.equal(search.length, 1);
+    assert.equal(search[0]?.id, "kitsu-55");
+
+    const detail = await fetchTursoAdminAnimeDetail("kitsu-55", {
+      clientOverride: catalogDb,
+    });
+    assert.equal(detail?.id, "kitsu-55");
+    assert.equal(detail?.seasons.length, 0);
+    assert.deepEqual(detail?.studios, []);
+
+    // A edição subsequente faz UPSERT na mesma linha, sem duplicar o anime.
+    await saveKitsuAnimeMetadataToTurso(
+      { ...input, id: "kitsu-55", titleRomaji: "Kuro no Teste Atualizado" },
+      { clientOverride: catalogDb },
+    );
+    const count = await catalogDb.execute(
+      `SELECT count(*) AS "total" FROM "catalog_anime" WHERE "kitsuId" = 55`,
+    );
+    assert.equal(Number(count.rows[0]?.total), 1);
+
+    const tableRows = await catalogDb.execute(
+      `SELECT name FROM sqlite_master WHERE type = 'table'`,
+    );
+    const tableNames = new Set(tableRows.rows.map((r) => String(r.name)));
+    assert.equal(tableNames.has("catalog_episode"), false);
+    assert.equal(tableNames.has("catalog_season"), false);
+    assert.equal(tableNames.has("episode_sources"), false);
+  } finally {
+    catalogDb.close();
   }
 });
