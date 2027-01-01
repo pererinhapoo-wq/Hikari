@@ -18,7 +18,20 @@ import { pendingMigrations } from "./migration-plan.mjs";
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const PROFILE_MIGRATIONS_DIR = join(SCRIPTS_DIR, "..", "migrations", "profile");
 
-export const EXPECTED_PROFILE_MIGRATION = "0001_profile_base.sql";
+export const EXPECTED_PROFILE_MIGRATIONS = [
+  "0001_profile_base.sql",
+  "0002_profile_user_data.sql",
+];
+export const EXPECTED_PROFILE_MIGRATION = EXPECTED_PROFILE_MIGRATIONS[0];
+
+export const EXPECTED_PROFILE_DATA_TABLES = [
+  "user_favorite",
+  "user_anime_tracking",
+  "user_custom_list",
+  "user_custom_list_item",
+  "user_episode_progress",
+  "user_watched_episode",
+];
 
 export const EXPECTED_PRIVACY_COLUMNS = [
   "privacyLists",
@@ -224,9 +237,12 @@ export function verifyPreApplyProfileState({
   const pending = pendingMigrations(localMigrationFiles, appliedNames).map(
     (m) => m.name,
   );
-  if (pending.length !== 1 || pending[0] !== EXPECTED_PROFILE_MIGRATION) {
+  if (
+    pending.length !== EXPECTED_PROFILE_MIGRATIONS.length ||
+    EXPECTED_PROFILE_MIGRATIONS.some((name) => !pending.includes(name))
+  ) {
     errors.push(
-      `Expected "${EXPECTED_PROFILE_MIGRATION}" to be the sole pending migration, got [${pending.join(", ")}].`,
+      `Expected PROFILE migrations [${EXPECTED_PROFILE_MIGRATIONS.join(", ")}] to be pending, got [${pending.join(", ")}].`,
     );
   }
 
@@ -264,10 +280,10 @@ export function verifyPostApplyProfileState({
   }
 
   const appliedNames = (metadata?.appliedMigrations ?? []).map((m) => m.name);
-  if (!appliedNames.includes(EXPECTED_PROFILE_MIGRATION)) {
-    errors.push(
-      `Migration "${EXPECTED_PROFILE_MIGRATION}" is not registered in "_profile_migrations".`,
-    );
+  for (const migration of EXPECTED_PROFILE_MIGRATIONS) {
+    if (!appliedNames.includes(migration)) {
+      errors.push(`Migration "${migration}" is not registered in "_profile_migrations".`);
+    }
   }
   const pending = pendingMigrations(localMigrationFiles, appliedNames).map(
     (m) => m.name,
@@ -278,6 +294,12 @@ export function verifyPostApplyProfileState({
 
   if (!metadata?.profileTableExists) {
     errors.push('Table "profile" does not exist after migration.');
+  }
+  const missingDataTables = EXPECTED_PROFILE_DATA_TABLES.filter(
+    (table) => !metadata?.publicTables?.includes(table),
+  );
+  if (missingDataTables.length > 0) {
+    errors.push(`Missing PROFILE user-data tables: ${missingDataTables.join(", ")}.`);
   }
   if (metadata?.columnCount !== EXPECTED_PROFILE_COLUMNS.length) {
     errors.push(
@@ -525,9 +547,12 @@ export async function runReadOnlyProfileValidation({
     const forbiddenTablesFound = publicTables.filter((t) =>
       FORBIDDEN_NON_PROFILE_TABLES.includes(t),
     );
-    const unexpectedTables = publicTables.filter(
-      (t) => t !== "profile" && t !== "_profile_migrations",
-    );
+    const allowedProfileTables = new Set([
+      "profile",
+      "_profile_migrations",
+      ...EXPECTED_PROFILE_DATA_TABLES,
+    ]);
+    const unexpectedTables = publicTables.filter((t) => !allowedProfileTables.has(t));
     const nickUniqueIndex = indexes.find((idx) => idx.name === "profile_nick_unique_idx");
     const nickUniqueIndexValid = Boolean(
       nickUniqueIndex &&
