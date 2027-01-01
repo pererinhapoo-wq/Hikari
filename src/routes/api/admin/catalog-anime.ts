@@ -175,6 +175,9 @@ export async function handlePostCatalogAnime(
       );
     }
 
+    // A opção de Recém-Adicionados é independente da origem do anime e deve
+    // ser persistida no Episode Storage inclusive no fluxo de importação Kitsu.
+
     // Importação explícita do Kitsu é persistida diretamente no hikari-catalog.
     // Não consultar nem gravar no PostgreSQL Admin neste caminho: ele continua
     // reservado aos registros administrativos legados e às demais operações do Admin.
@@ -185,6 +188,36 @@ export async function handlePostCatalogAnime(
       try {
         const { saveKitsuAnimeMetadataToTurso } = await import("@/lib/turso-catalog-admin.server");
         const result = await saveKitsuAnimeMetadataToTurso(data);
+        let episodeDbConfirmed = false;
+        if (hasShowInRecentWrite) {
+          try {
+            await (deps?.withEpisodeTransactionOverride ?? withEpisodeTransaction)(
+              async (epTx) =>
+                upsertAnimeShowInRecentInEpisodeDb(
+                  epTx,
+                  result.animeId,
+                  data.showInRecent as boolean,
+                  data.title || data.titleRomaji || data.titleEnglish || result.animeId,
+                ),
+            );
+            episodeDbConfirmed = true;
+          } catch (episodeError) {
+            console.error(
+              "[api/admin/catalog-anime] Anime Kitsu salvo no Turso, mas showInRecent falhou no Episode Storage:",
+              episodeError,
+            );
+            return Response.json(
+              {
+                error: "O anime foi salvo no hikari-catalog, mas não foi possível confirmar Recém-Adicionados no Episode Storage.",
+                code: "EPISODE_DB_RECENT_WRITE_FAILED",
+                tursoCommitted: true,
+                episodeDbConfirmed: false,
+                animeId: result.animeId,
+              },
+              { status: 503 },
+            );
+          }
+        }
         // A gravação já foi confirmada no hikari-catalog. Falha de cache não
         // pode transformar um commit concluído em HTTP 500 e induzir reenvio.
         let cacheInvalidation;
@@ -200,10 +233,22 @@ export async function handlePostCatalogAnime(
           );
           cacheInvalidation = { ok: false, pending: true };
         }
+        let recentCacheInvalidation;
+        if (episodeDbConfirmed) {
+          recentCacheInvalidation = await invalidateHomeRecentlyAddedAllScopesAsync(
+            deps?.redisOverride,
+          );
+        }
         return Response.json({
           ok: true,
           neonCommitted: false,
           tursoCommitted: true,
+          ...(episodeDbConfirmed
+            ? { episodeDbConfirmed: true, showInRecent: data.showInRecent }
+            : {}),
+          ...(recentCacheInvalidation
+            ? { recentCacheInvalidation }
+            : {}),
           animeId: result.animeId,
           reusedOriginalId: result.reusedOriginalId,
           matchedBy: result.reusedOriginalId ? "external_id" : "kitsu_id",
