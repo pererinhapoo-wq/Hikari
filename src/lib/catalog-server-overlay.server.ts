@@ -555,20 +555,9 @@ export async function loadCatalogIndex(options?: {
         })();
       }
 
-      if (activeSource !== "turso" && rows.length > 0) {
-        const { getTursoEpisodeFlagsByAnime } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        const flagsById = await getTursoEpisodeFlagsByAnime(rows);
-        rows = rows.map((row) => ({
-          ...row,
-          ...(flagsById.get(row.id) ?? {
-            hasEpisode: false,
-            hasDubbedEpisode: false,
-          }),
-        }));
-      }
-
+      // O índice público deve continuar disponível mesmo sem o banco Turso
+      // opcional de flags de episódios. As flags já vêm como false na consulta
+      // Neon; não bloquear a listagem de animes por uma leitura secundária.
       emitCacheDiagnostic({
         domain: "catalog_index",
         event:
