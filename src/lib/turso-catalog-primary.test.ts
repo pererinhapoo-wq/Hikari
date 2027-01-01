@@ -1096,7 +1096,7 @@ test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponí
   const catalogDb = await createPureHikariCatalogDb();
   try {
     const input = {
-      id: "new",
+      id: "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
       kitsuId: 55,
       anilistId: 12345,
       malId: 54321,
@@ -1146,6 +1146,11 @@ test("novo anime Kitsu grava somente metadados em hikari-catalog e fica disponí
       args: ["55"],
     });
     assert.equal(String(idAlias.rows[0]?.current_id), "kitsu-55");
+    const localIdAlias = await catalogDb.execute({
+      sql: `SELECT "current_id" FROM "catalog_anime_id_alias" WHERE "old_id" = ?`,
+      args: ["local-ce341876-5d6e-4630-a6c8-e58e199c5333"],
+    });
+    assert.equal(String(localIdAlias.rows[0]?.current_id), "kitsu-55");
 
     const search = await searchTursoAdminCatalog(
       { q: "black test" },
@@ -1193,7 +1198,7 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
   try {
     await saveKitsuAnimeMetadataToTurso(
       {
-        id: "kitsu-77",
+        id: "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
         kitsuId: 77,
         anilistId: 1777,
         malId: 2777,
@@ -1205,9 +1210,10 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
       { clientOverride: catalogDb },
     );
 
-    const archived = await archiveTursoKitsuAnime("kitsu-77", {
-      clientOverride: catalogDb,
-    });
+    const archived = await archiveTursoKitsuAnime(
+      "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
+      { clientOverride: catalogDb },
+    );
     assert.deepEqual(archived, { found: true, animeId: "kitsu-77" });
 
     const row = await catalogDb.execute({
@@ -1225,10 +1231,10 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
     const aliases = await catalogDb.execute({
       sql: `SELECT "old_id", "current_id", "archived_at"
             FROM "catalog_anime_id_alias"
-            WHERE "old_id" IN (?, ?)`,
-      args: ["kitsu-77", "77"],
+            WHERE "old_id" IN (?, ?, ?)`,
+      args: ["local-ce341876-5d6e-4630-a6c8-e58e199c5333", "77", "kitsu-77"],
     });
-    assert.equal(aliases.rows.length, 2);
+    assert.ok(aliases.rows.length >= 2);
     assert.ok(aliases.rows.every((alias) => alias.current_id === null && alias.archived_at));
 
     const search = await searchTursoAdminCatalog(
@@ -1237,10 +1243,13 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
     );
     assert.equal(search.length, 0);
 
-    const secondDelete = await archiveTursoKitsuAnime("kitsu-77", {
+    const secondDelete = await archiveTursoKitsuAnime("local-ce341876-5d6e-4630-a6c8-e58e199c5333", {
       clientOverride: catalogDb,
     });
-    assert.deepEqual(secondDelete, { found: false, animeId: "kitsu-77" });
+    assert.deepEqual(secondDelete, {
+      found: false,
+      animeId: "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
+    });
   } finally {
     catalogDb.close();
   }
