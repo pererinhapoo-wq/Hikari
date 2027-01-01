@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, LegacyCoreDisabledError } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { assertSameSiteRequest } from "@/lib/auth/isolation.server";
 import { executeHeartbeatEpisodeProgress } from "@/lib/profile-playback.functions";
@@ -11,8 +10,10 @@ export const Route = createFileRoute("/api/playback/heartbeat")({
       POST: async ({ request }) => {
         try {
           assertSameSiteRequest();
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
+          // Better Auth resolves the session through CORE 2. Progress itself is
+          // persisted by executeHeartbeatEpisodeProgress in the PROFILE database.
+          // Do not request the disabled legacy CORE SQL client for authentication.
+          const apiUser = await resolveApiUser(request);
           if (!apiUser?.id) {
             return Response.json(
               { error: "Unauthorized" },
@@ -42,7 +43,7 @@ export const Route = createFileRoute("/api/playback/heartbeat")({
           return Response.json(result);
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : "Internal error";
-          const status = err instanceof LegacyCoreDisabledError ? 503 : (err as { status?: number })?.status || 500;
+          const status = (err as { status?: number })?.status || 500;
           return Response.json(
             { error: message },
             { status }
