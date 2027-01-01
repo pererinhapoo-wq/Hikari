@@ -1,0 +1,27 @@
+name: Turso Entities Health Route
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-route:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verificar rota no Cloudflare
+        env:
+          BASE_URL: https://hikaritv.cc.cd
+        run: |
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            "$BASE_URL/api/admin/turso-entities-health")
+
+          echo "HTTP status: $STATUS"
+
+          if [ "$STATUS" != "401" ] && [ "$STATUS" != "403" ]; then
+            echo "::error::A rota não respondeu com a proteção administrativa esperada."
+            exit 1
+          fi
+
+          echo "Rota acessível e protegida por autenticação."
