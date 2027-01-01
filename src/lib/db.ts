@@ -411,6 +411,7 @@ export async function withTransaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T
   }
   const backend = resolveDbBackend();
   if (backend.source === "neon") {
+    await getSql();
     const pool = globalRef.__core1PgPool__?.pool;
     if (!pool) throw new Error("Pool PostgreSQL CORE 1 não inicializado.");
     const client = await pool.connect();
