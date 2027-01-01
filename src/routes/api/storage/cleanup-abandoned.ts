@@ -31,11 +31,8 @@ export async function handlePostCleanupAbandoned(
     const checkSameSite = deps.assertSameSite ?? assertSameSiteRequest;
     checkSameSite();
 
-    const sql = deps.getSql ? await deps.getSql() : await getSql();
-    const resolveUser =
-      deps.resolveUser ??
-      ((req, db) => resolveApiUser(req, db as Parameters<typeof resolveApiUser>[1]));
-    const actor = await resolveUser(request, sql);
+    const resolveUser = deps.resolveUser ?? ((req) => resolveApiUser(req));
+    const actor = await resolveUser(request);
 
     if (!actor?.id) {
       return Response.json(
