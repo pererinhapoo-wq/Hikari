@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql, isLegacyCoreDisabled } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import {
@@ -60,13 +60,13 @@ export const HEALTH_TABLE_DEFINITIONS = [
   { name: "catalog_anime", desc: "Animes e títulos cadastrados", database: "core" },
   { name: "catalog_season", desc: "Temporadas cadastradas", database: "core" },
   { name: "catalog_episode", desc: "Episódios e players publicados", database: "core" },
-  { name: "user", desc: "Contas de usuários registradas", database: "core" },
-  { name: "profile", desc: "Perfis públicos e privacidade (Banco PROFILE)", database: "profile" },
-  { name: "session", desc: "Sessões ativas no Better Auth", database: "core" },
-  { name: "account", desc: "Contas de provedor de autenticação", database: "core" },
   { name: "comment", desc: "Comentários da comunidade", database: "comments" },
   { name: "comment_report", desc: "Denúncias enviadas para moderação", database: "comments" },
-  { name: "admin_settings", desc: "Configurações persistidas do Hikari", database: "core" },
+  { name: "admin_settings", desc: "Configurações persistidas do Hikari Admin", database: "core" },
+  { name: "episode_sources", desc: "Fontes dos episódios", database: "core" },
+  { name: "episode_report", desc: "Relatórios de episódios", database: "core" },
+  { name: "feedback", desc: "Feedback enviado ao Admin", database: "core" },
+  { name: "profile_report", desc: "Relatórios de perfil", database: "core" },
 ] as const;
 
 type SqlClient = Awaited<ReturnType<typeof getSql>>;
@@ -246,7 +246,7 @@ export async function collectTableCountsWithDiagnostics(
   });
 }
 
-export async function collectCoreHealthDiagnostics(
+export async function collectAdminHealthDiagnostics(
   sql: SqlClient,
   commentsSqlOverride?: SqlClient | null,
   profileSqlOverride?: SqlClient | null,
@@ -446,7 +446,8 @@ export const Route = createFileRoute("/api/admin/health")({
             });
           }
 
-          if (isLegacyCoreDisabled()) {
+          /* CORE legado permanece desativado; a saúde da persistência administrativa é medida no PostgreSQL dedicado. */
+          if (false) {
             const integrity = await verifyAllDatabasesIntegrity();
             const anilist: SystemHealthReport["externalServices"]["anilist"] =
               scope === "core"
@@ -474,10 +475,10 @@ export const Route = createFileRoute("/api/admin/health")({
             });
           }
 
-          const sql = await getSql();
+          const sql = await getHikariAdminSql();
 
           if (scope === "core") {
-            const core = await collectCoreHealthDiagnostics(sql);
+            const core = await collectAdminHealthDiagnostics(sql);
             const anilist: SystemHealthReport["externalServices"]["anilist"] = {
               status: "skipped",
               latencyMs: 0,
