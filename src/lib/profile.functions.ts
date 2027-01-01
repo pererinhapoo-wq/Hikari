@@ -6,7 +6,7 @@ import {
   authMiddleware,
   optionalAuthMiddleware,
 } from "@/lib/auth/middleware";
-import { getLegacyCoreSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { getCore2Sql } from "@/lib/core2-db";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { ensureUserProfile } from "@/lib/profile-provision";
@@ -3472,7 +3472,7 @@ export const followUser = createServerFn({
     followTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeFollowUser(
       sql,
       context.userId,
@@ -3493,7 +3493,7 @@ export const unfollowUser = createServerFn({
     followTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeUnfollowUser(
       sql,
       context.userId,
@@ -3514,7 +3514,7 @@ export const cancelFollowRequest = createServerFn({
     followTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeCancelFollowRequest(
       sql,
       context.userId,
@@ -3536,7 +3536,7 @@ export const acceptFollowRequest = createServerFn({
     followRequestActionSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeAcceptFollowRequest(
       sql,
       context.userId,
@@ -3583,7 +3583,7 @@ export const rejectFollowRequest = createServerFn({
     followRequestActionSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeRejectFollowRequest(
       sql,
       context.userId,
@@ -3605,7 +3605,7 @@ export const removeFollower = createServerFn({
     removeFollowerSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
+    const sql = await getCore2Sql();
     return executeRemoveFollower(
       sql,
       context.userId,
@@ -3968,7 +3968,7 @@ export const blockUser = createServerFn({
   )
   .handler(async ({ context, data }) => {
     const [coreSql, socialSql, profileSql] = await Promise.all([
-      getLegacyCoreSql("Ponte legada de notificações do bloqueio"),
+      getCore2Sql(),
       getSocialSql(),
       getProfileSql(),
     ]);
