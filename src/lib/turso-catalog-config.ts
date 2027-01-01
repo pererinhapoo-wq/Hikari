@@ -73,7 +73,7 @@ export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
 export const TURSO_FTS5_MIN_SCHEMA_VERSION = 4;
 export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 6;
 export const LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION = 5;
-export const LATEST_TURSO_EPISODES_SCHEMA_VERSION = 3;
+export const LATEST_TURSO_EPISODES_SCHEMA_VERSION = 4;
 export const LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION = 1;
 
 export const TURSO_PUBLIC_CATALOG_TABLES = [
@@ -408,6 +408,7 @@ export const TURSO_EPISODES_MIGRATION_MANIFEST: readonly TursoPendingMigrationIn
     { version: 1, name: "0001_turso_public_catalog_core" },
     { version: 2, name: "0002_turso_public_catalog_indexes" },
     { version: 3, name: "0003_turso_catalog_additional_indexes" },
+    { version: 4, name: "0004_turso_episodes_thumbnail" },
   ];
 
 export const TURSO_PUBLIC_READ_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
