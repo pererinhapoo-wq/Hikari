@@ -904,7 +904,7 @@ export function EditorMetadata({
             <span>Importar Anime do Kitsu</span>
           </DialogTitle>
           <DialogDescription className="text-xs text-zinc-400">
-            Pesquise um anime, carregue seus dados no formulário e revise antes de salvar no catálogo Hikari.
+            Importa títulos, sinopse, gêneros, classificação e imagens. Temporadas, episódios e links de reprodução continuam sob controle do Hikari.
           </DialogDescription>
 
           <form
@@ -961,9 +961,9 @@ export function EditorMetadata({
                       {item.title}
                     </span>
                     <div className="flex items-center gap-2">
-                    <span className="studio-mono text-[10px] text-zinc-500">
-                      ID Kitsu: #{item.id}
-                    </span>
+                      <span className="studio-mono text-[10px] text-zinc-500">
+                        ID Kitsu: #{item.id}
+                      </span>
                     <Button
                       type="button"
                       size="sm"
@@ -976,8 +976,8 @@ export function EditorMetadata({
                       className="h-7 bg-violet-600 px-2.5 text-[10px] font-semibold text-white hover:bg-violet-500"
                     >
                       Importar dados
-                    </Button>
-                  </div>
+                      </Button>
+                    </div>
                   </div>
 
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
