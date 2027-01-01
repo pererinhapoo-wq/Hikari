@@ -1,0 +1,87 @@
+name: Backfill PROFILE User Data (CORE -> PROFILE)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run somente leitura ou apply transacional"
+        required: true
+        type: choice
+        default: "dry-run"
+        options:
+          - dry-run
+          - apply
+      confirm_backfill:
+        description: "Para apply, digite exatamente BACKFILL_PROFILE_USER_DATA"
+        required: true
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backfill-profile-user-data
+  cancel-in-progress: false
+
+jobs:
+  backfill-profile-user-data:
+    name: Controlled user data transfer CORE -> PROFILE
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate explicit confirmation
+        env:
+          CONFIRM_BACKFILL: ${{ inputs.confirm_backfill }}
+          EXECUTION_MODE: ${{ inputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${EXECUTION_MODE}" != "dry-run" && "${EXECUTION_MODE}" != "apply" ]]; then
+            echo "::error::Modo inválido."
+            exit 1
+          fi
+          if [[ "${EXECUTION_MODE}" == "apply" && "${CONFIRM_BACKFILL}" != "BACKFILL_PROFILE_USER_DATA" ]]; then
+            echo "::error::Apply recusado: confirmação exata BACKFILL_PROFILE_USER_DATA obrigatória."
+            exit 1
+          fi
+          echo "::notice::Modo ${EXECUTION_MODE} confirmado."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test transfer planning and safety guards
+        run: node --test scripts/backfill-profile-user-data.test.mjs
+
+      - name: Validate source and destination secrets
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "${DATABASE_URL:-}" ]] || { echo "::error::DATABASE_URL (CORE) ausente."; exit 1; }
+          [[ -n "${DATABASE_URL_PROFILE:-}" ]] || { echo "::error::DATABASE_URL_PROFILE (PROFILE) ausente."; exit 1; }
+          echo "::notice::Secrets presentes; valores não serão exibidos."
+
+      - name: Run preflight dry-run (CORE read-only)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        run: node scripts/backfill-profile-user-data.mjs --dry-run
+
+      - name: Apply transactional transfer (PROFILE only)
+        if: inputs.mode == 'apply'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        run: node scripts/backfill-profile-user-data.mjs --apply
