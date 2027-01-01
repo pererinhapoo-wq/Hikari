@@ -530,7 +530,7 @@ function buildCatalogStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
   return statements;
 }
 
-function buildEntityStatements(bundle: MappedAnimeBundle, nowIso: string): InStatement[] {
+export function buildKitsuEntityStatements(bundle: MappedAnimeBundle, nowIso = new Date().toISOString()): InStatement[] {
   const statements: InStatement[] = [];
 
   for (const ch of bundle.characters) {
