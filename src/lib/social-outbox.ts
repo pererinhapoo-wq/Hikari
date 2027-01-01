@@ -344,6 +344,7 @@ async function dispatchEventToCore(
   }
 
   const { eventType, actorId, targetUserId, payload } = event;
+  const notificationSql = await getOperationsSql();
 
   switch (eventType) {
     case "new_follower": {
@@ -390,7 +391,7 @@ async function dispatchEventToCore(
         message: `${actorName} aceitou sua solicitação para seguir.`,
       }, socialSql);
       // Clean up the initial follow_request notification in CORE
-      await coreSql`
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${actorId}
           AND "actorId" = ${targetUserId}
@@ -401,7 +402,7 @@ async function dispatchEventToCore(
 
     case "unfollow": {
       // Remove follow notification from target user's feed
-      await coreSql`
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${targetUserId}
           AND "actorId" = ${actorId}
@@ -412,7 +413,7 @@ async function dispatchEventToCore(
 
     case "cancel_request": {
       // Remove follow_request notification from target user's feed
-      await coreSql`
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${targetUserId}
           AND "actorId" = ${actorId}
@@ -423,7 +424,7 @@ async function dispatchEventToCore(
 
     case "follow_request_rejected": {
       // Actor rejected target's request: remove pending follow_request notification from actor's feed
-      await coreSql`
+      await notificationSql`
         DELETE FROM "notification"
         WHERE "userId" = ${actorId}
           AND "actorId" = ${targetUserId}
