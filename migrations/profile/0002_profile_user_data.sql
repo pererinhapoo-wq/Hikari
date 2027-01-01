@@ -97,3 +97,6 @@ create table if not exists "user_watched_episode" (
 );
 create index if not exists "user_watched_episode_user_anime_recent_idx" on "user_watched_episode" ("userId", "animeId", "watchedAt" desc);
 create index if not exists "user_watched_episode_user_recent_idx" on "user_watched_episode" ("userId", "watchedAt" desc);
+
+-- Preserve the CORE snapshot payload stored with anime favorites.
+ALTER TABLE "user_favorite" ADD COLUMN IF NOT EXISTS "animeSnapshot" jsonb;
