@@ -1437,7 +1437,7 @@ export async function handlePostComments(
 
           const resolvedAuthorName = userNick || apiUser.name || "Usuário";
 
-          // Gera notificação no CORE legado apenas quando disponível (nunca fallback para Neon CORE desativado)
+          // Gera notificação de resposta no banco OPERATIONS
           if (parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
             try {
               const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
