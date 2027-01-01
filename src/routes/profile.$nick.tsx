@@ -484,6 +484,8 @@ function PublicProfile() {
   const [bundleViewerUserId, setBundleViewerUserId] = useState<string | null>(
     () => initialBundle?.viewerUserId ?? null,
   );
+  const [resolvedAuthRevalidationKey, setResolvedAuthRevalidationKey] =
+    useState<string | null>(null);
   const [profile, setProfile] = useState<PublicUserProfile | null>(
     () => initialBundle?.profile ?? null,
   );
@@ -632,12 +634,20 @@ function PublicProfile() {
 
   // Detecta se o SSR anônimo divergiu da sessão autenticada no cliente (ex: Bearer Token no Preview)
   const bearerPresent = isClientReady && Boolean(getBearerToken());
-  const needsAuthRevalidation = Boolean(
+  const normalizedNickForAuth = nick.trim().replace(/^@+/, "").toLowerCase();
+  const authRevalidationKey = `${normalizedNickForAuth}:${currentUser?.id ?? "anon"}:${bundleViewerUserId ?? "anon"}:${bearerPresent ? "bearer" : "cookie"}`;
+  const hasViewerMismatch = Boolean(
     isClientReady &&
       ((bearerPresent && bundleViewerUserId === null) ||
         (authEnabled &&
           !authPending &&
           (currentUser?.id ?? null) !== (bundleViewerUserId ?? null))),
+  );
+  // A divergência entre a sessão do cliente e a identidade validada pelo servidor
+  // exige uma única reconciliação. Se persistir, o bundle retornado pelo servidor
+  // continua sendo a fonte de verdade e não pode manter a tela em skeleton infinito.
+  const needsAuthRevalidation = Boolean(
+    hasViewerMismatch && resolvedAuthRevalidationKey !== authRevalidationKey,
   );
 
   // Sincroniza troca de perfil (loaderData) ou revalidação de sessão no cliente sem duplicar chamadas
@@ -717,6 +727,9 @@ function PublicProfile() {
         if (bundle.viewerUserId) {
           setKnownViewerId(bundle.viewerUserId);
         }
+        setResolvedAuthRevalidationKey(
+          `${normalizedNick}:${currentUser?.id ?? "anon"}:${bundle.viewerUserId ?? "anon"}:${bearerPresent ? "bearer" : "cookie"}`,
+        );
         setCachedPublicProfileBundle(bundle.viewerUserId, nick, bundle);
         lastAppliedKeyRef.current = `${bundle.viewerUserId ?? "anon"}:${normalizedNick}`;
         lastAppliedBundleRef.current = bundle;
@@ -725,6 +738,7 @@ function PublicProfile() {
       .catch((err) => {
         if (!active || reqId !== bundleRequestIdRef.current) return;
         lastAppliedKeyRef.current = targetKey;
+        setResolvedAuthRevalidationKey(authRevalidationKey);
         setSectionErrors(undefined);
         setError(err instanceof Error ? err.message : "Erro ao carregar o perfil.");
         setProfile(null);
