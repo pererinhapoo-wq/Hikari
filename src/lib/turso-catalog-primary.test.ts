@@ -1198,7 +1198,7 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
   try {
     await saveKitsuAnimeMetadataToTurso(
       {
-        id: "kitsu-77",
+        id: "local-ce341876-5d6e-4630-a6c8-e58e199c5333",
         kitsuId: 77,
         anilistId: 1777,
         malId: 2777,
