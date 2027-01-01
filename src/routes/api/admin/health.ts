@@ -69,7 +69,7 @@ export const HEALTH_TABLE_DEFINITIONS = [
   { name: "profile_report", desc: "Relatórios de perfil", database: "core" },
 ] as const;
 
-type SqlClient = Awaited<ReturnType<typeof getSql>>;
+type SqlClient = Awaited<ReturnType<typeof getHikariAdminSql>>;
 
 export function collectRuntimeSnapshot(): SystemHealthReport["runtime"] {
   const mem = process.memoryUsage();
@@ -446,35 +446,6 @@ export const Route = createFileRoute("/api/admin/health")({
             });
           }
 
-          /* CORE legado permanece desativado; a saúde da persistência administrativa é medida no PostgreSQL dedicado. */
-          if (false) {
-            const integrity = await verifyAllDatabasesIntegrity();
-            const anilist: SystemHealthReport["externalServices"]["anilist"] =
-              scope === "core"
-                ? { status: "skipped", latencyMs: 0, checked: false }
-                : await checkAniListHealth();
-            return Response.json({
-              ok: true,
-              overallStatus: "degraded",
-              coreStatus: "offline",
-              scope,
-              timestamp,
-              database: {
-                status: "offline",
-                latencyMs: 0,
-                version: "disabled",
-                databaseName: "legacy-core-disabled",
-                serverTime: timestamp,
-                sizePretty: "0 B",
-                error: "Neon CORE legado (DATABASE_URL) desativado operacionalmente.",
-              },
-              databases: integrity.databases,
-              tables: [],
-              externalServices: { anilist },
-              runtime,
-            });
-          }
-
           const sql = await getHikariAdminSql();
 
           if (scope === "core") {
@@ -502,9 +473,9 @@ export const Route = createFileRoute("/api/admin/health")({
             });
           }
 
-          // scope === "all": executa núcleo do banco e sonda externa em paralelo
+          // scope === "all": executa PostgreSQL administrativo e sonda externa em paralelo
           const [core, anilist] = await Promise.all([
-            collectCoreHealthDiagnostics(sql),
+            collectAdminHealthDiagnostics(sql),
             checkAniListHealth(),
           ]);
 
