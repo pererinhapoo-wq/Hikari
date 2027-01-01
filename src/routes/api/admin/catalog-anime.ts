@@ -175,80 +175,61 @@ export async function handlePostCatalogAnime(
       );
     }
 
-    // Kitsu recém-cadastrado pertence diretamente ao hikari-catalog.
-    // Antes de gravar, verificamos somente leitura se a identidade já existe no HIKARI ADMIN;
-    // registros antigos continuam sendo atualizados pelo fluxo PostgreSQL abaixo.
+    // Importação explícita do Kitsu é persistida diretamente no hikari-catalog.
+    // Não consultar nem gravar no PostgreSQL Admin neste caminho: ele continua
+    // reservado aos registros administrativos legados e às demais operações do Admin.
     const isKitsuCatalogImport =
       data.kitsuCatalogImport === true ||
       (data.id.startsWith("kitsu-") && Number.isSafeInteger(data.kitsuId) && Number(data.kitsuId) > 0);
     if (isKitsuCatalogImport) {
-      const legacySql = await (deps?.getSqlOverride ?? getHikariAdminSql)();
-      const legacyMatches = await legacySql.query<{ id: string }>(
-        `SELECT "id"
-         FROM "catalog_anime"
-         WHERE ($1 <> 'new' AND $1 NOT LIKE 'temp-%' AND "id" = $1)
-            OR ($2::int IS NOT NULL AND "anilistId" = $2)
-            OR ($3::int IS NOT NULL AND "malId" = $3)
-            OR ($4::int IS NOT NULL AND "kitsuId" = $4)
-         LIMIT 2;`,
-        [
-          data.id,
-          data.anilistId ?? null,
-          data.malId ?? null,
-          data.kitsuId ?? null,
-        ],
-      );
-
-      if (legacyMatches.length === 0) {
+      try {
+        const { saveKitsuAnimeMetadataToTurso } = await import("@/lib/turso-catalog-admin.server");
+        const result = await saveKitsuAnimeMetadataToTurso(data);
+        // A gravação já foi confirmada no hikari-catalog. Falha de cache não
+        // pode transformar um commit concluído em HTTP 500 e induzir reenvio.
+        let cacheInvalidation;
         try {
-          const { saveKitsuAnimeMetadataToTurso } = await import("@/lib/turso-catalog-admin.server");
-          const result = await saveKitsuAnimeMetadataToTurso(data);
-          // A gravação já foi confirmada no hikari-catalog. Falha de cache não
-          // pode transformar um commit concluído em HTTP 500 e induzir reenvio.
-          let cacheInvalidation;
-          try {
-            cacheInvalidation = await invalidateCatalogIndexAsync(
-              deps?.redisOverride,
-              "turso",
-            );
-          } catch (cacheError) {
-            console.warn(
-              "[api/admin/catalog-anime] Anime Kitsu salvo; invalidação de cache pendente:",
-              cacheError instanceof Error ? cacheError.message : cacheError,
-            );
-            cacheInvalidation = { ok: false, pending: true };
-          }
-          return Response.json({
-            ok: true,
-            neonCommitted: false,
-            tursoCommitted: true,
-            animeId: result.animeId,
-            reusedOriginalId: result.reusedOriginalId,
-            matchedBy: result.reusedOriginalId ? "external_id" : "kitsu_id",
-            aliases: [result.animeId],
-            cover: result.cover,
-            banner: result.banner,
-            updatedAt: result.updatedAt,
-            cacheInvalidation,
-            adminId,
-          });
-        } catch (tursoError) {
-          console.error(
-            "[api/admin/catalog-anime] Falha ao gravar novo anime Kitsu no hikari-catalog:",
-            tursoError,
+          cacheInvalidation = await invalidateCatalogIndexAsync(
+            deps?.redisOverride,
+            "turso",
           );
-          return Response.json(
-            {
-              error: tursoError instanceof Error
-                ? tursoError.message
-                : "Não foi possível gravar o anime no hikari-catalog.",
-              code: "TURSO_CATALOG_WRITE_FAILED",
-              neonCommitted: false,
-              tursoCommitted: false,
-            },
-            { status: 503 },
+        } catch (cacheError) {
+          console.warn(
+            "[api/admin/catalog-anime] Anime Kitsu salvo; invalidação de cache pendente:",
+            cacheError instanceof Error ? cacheError.message : cacheError,
           );
+          cacheInvalidation = { ok: false, pending: true };
         }
+        return Response.json({
+          ok: true,
+          neonCommitted: false,
+          tursoCommitted: true,
+          animeId: result.animeId,
+          reusedOriginalId: result.reusedOriginalId,
+          matchedBy: result.reusedOriginalId ? "external_id" : "kitsu_id",
+          aliases: [result.animeId],
+          cover: result.cover,
+          banner: result.banner,
+          updatedAt: result.updatedAt,
+          cacheInvalidation,
+          adminId,
+        });
+      } catch (tursoError) {
+        console.error(
+          "[api/admin/catalog-anime] Falha ao gravar novo anime Kitsu no hikari-catalog:",
+          tursoError,
+        );
+        return Response.json(
+          {
+            error: tursoError instanceof Error
+              ? tursoError.message
+              : "Não foi possível gravar o anime no hikari-catalog.",
+            code: "TURSO_CATALOG_WRITE_FAILED",
+            neonCommitted: false,
+            tursoCommitted: false,
+          },
+          { status: 503 },
+        );
       }
     }
 
