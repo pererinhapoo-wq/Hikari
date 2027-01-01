@@ -277,7 +277,7 @@ export async function handlePostCommentsEdit(
           commentsSql as Sql,
           commentId,
           {
-            coreSql: adminSql ?? undefined,
+            adminSql: adminSql ?? undefined,
             del: deps?.del,
             token: deps?.token,
             maintenancePermit,
