@@ -14,6 +14,7 @@ export function withRequestAuth<TResult>(
     createDatabase: createRequestAuthDatabase,
     createAuth: (database) => createAuth(database),
     fallbackAuth: auth,
+    operation: "better-auth-session",
     run,
   });
 }
