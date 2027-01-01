@@ -894,7 +894,7 @@ export async function executeGetNotifications(
         .filter((id): id is string => Boolean(id)),
     ),
   );
-  const animeMetaMap = await resolveAnimeMetadataMap(distinctAnimeIds, sql);
+  const animeMetaMap = await resolveAnimeMetadataMap(distinctAnimeIds);
 
   const unbundledNotifications: NotificationItem[] = items.map((r: RawNotificationRow) => {
     const rawAnimeId = r.animeId ? String(r.animeId) : null;
