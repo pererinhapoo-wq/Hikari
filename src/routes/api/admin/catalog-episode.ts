@@ -1303,7 +1303,7 @@ export async function handlePostCatalogEpisode(
         ...episodeDbResult.warnings,
         ...(isFirstTimePublished
           ? [
-              "Notificações não enviadas: o dispatcher atual lê catalog_episode, user_favorite, user_custom_list_item, user_watched_episode, user_anime_tracking e user, e grava notification no CORE. Não há cliente de notificações CORE2 separado; esses dados não podem ser consultados ou gravados pelo HIKARI ADMIN.",
+              "Notificações não enviadas: o fluxo de publicação ainda não aciona o dispatcher. O armazenamento de notificações já pertence ao OPERATIONS, mas a seleção dos destinatários ainda depende de dados de público e identidade que precisam ser lidos das bases específicas antes de ativar o envio.",
             ]
           : []),
       ],
