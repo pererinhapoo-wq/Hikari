@@ -411,12 +411,16 @@ function AdminHealthPage() {
                         ? "text-emerald-400"
                         : anilist?.status === "degraded"
                           ? "text-amber-300"
-                          : "text-rose-400",
+                          : anilist?.status === "skipped"
+                            ? "text-[var(--color-subtle)]"
+                            : "text-rose-400",
                   )}
                 >
                   {checkingExternal && !anilist?.checked
                     ? "VERIFICANDO..."
-                    : anilist?.status || "offline"}
+                    : anilist?.status === "skipped"
+                      ? "DESATIVADA"
+                      : anilist?.status || "offline"}
                 </span>
                 {anilist?.checked && (
                   <span className="studio-tabular text-xs text-[var(--color-muted)]">
@@ -433,8 +437,7 @@ function AdminHealthPage() {
             )}
 
             <p className="text-[11px] leading-relaxed text-[var(--color-subtle)]">
-              Utilizada para importação e enriquecimento automático de metadados dos animes.
-              Verificada de forma independente para não bloquear o diagnóstico do banco.
+              Integração desativada no Hikari. Nenhuma requisição é enviada à AniList durante o diagnóstico.
             </p>
           </div>
         </StudioPanel>
