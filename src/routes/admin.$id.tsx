@@ -2031,6 +2031,16 @@ function AdminEditor() {
     const initialForm = formRef.current;
     if (!initialForm || isSavingRef.current) return;
 
+    // Bloquear imediatamente: as consultas assíncronas de miniatura abaixo
+    // não podem permitir que dois cliques iniciem dois salvamentos.
+    isSavingRef.current = true;
+    setIsSaving(true);
+
+    const releasePreflightLock = () => {
+      isSavingRef.current = false;
+      setIsSaving(false);
+    };
+
     const currentRouteId = idRef.current;
     const currentImportId = importIdRef.current;
 
@@ -2067,11 +2077,16 @@ function AdminEditor() {
         ...pendingCandidateLookups.map((p) => p.catch(() => {})),
         hikariThumbManagerRef.current?.waitForPending() ?? Promise.resolve(),
         thumbInputHikariManagerRef.current?.waitForPending() ?? Promise.resolve(),
-      ]);
+      ]).catch((error) => {
+        console.warn("[admin] Falha ao concluir consultas de miniatura antes de salvar:", error);
+      });
     }
 
     const currentForm = formRef.current;
-    if (!currentForm || isSavingRef.current) return;
+    if (!currentForm) {
+      releasePreflightLock();
+      return;
+    }
 
     const genres = genreTextRef.current
       .split(",")
@@ -2087,6 +2102,7 @@ function AdminEditor() {
 
     if (!next.titleRomaji && !next.titleEnglish && !next.titleNative) {
       toast.error("Dê um título ao anime.");
+      releasePreflightLock();
       return;
     }
 
@@ -2104,19 +2120,19 @@ function AdminEditor() {
           toast.error(
             `Não foi possível salvar: Episódio ${ep.number} (Temporada ${season.number}) — ${hikariPlayerValidation.error}`,
           );
+          releasePreflightLock();
           return;
         }
         if (ep.published === true && !hasEpisodePlayableSource(ep)) {
           toast.error(
             `Não foi possível salvar: o Episódio ${ep.number} (Temporada ${season.number}) está marcado como Publicado sem nenhuma fonte de reprodução válida (Player 1 a Player 5 ou ID válido do Hikari Player).`,
           );
+          releasePreflightLock();
           return;
         }
       }
     }
 
-    isSavingRef.current = true;
-    setIsSaving(true);
     setAnimeSyncState("pending");
 
     let effectiveAnime: LocalAnime = {
