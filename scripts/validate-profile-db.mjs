@@ -25,6 +25,12 @@ export const EXPECTED_PROFILE_MIGRATIONS = [
 export const EXPECTED_PROFILE_MIGRATION = EXPECTED_PROFILE_MIGRATIONS[0];
 
 export const EXPECTED_PROFILE_DATA_TABLES = [
+  "user_favorite",
+  "user_anime_tracking",
+  "user_custom_list",
+  "user_custom_list_item",
+  "user_episode_progress",
+  "user_watched_episode",
 ];
 
 export const EXPECTED_PRIVACY_COLUMNS = [
@@ -44,12 +50,6 @@ export const FORBIDDEN_NON_PROFILE_TABLES = [
   "profile_report",
   "notification",
   "progress",
-  "user_favorite",
-  "user_anime_tracking",
-  "user_custom_list",
-  "user_custom_list_item",
-  "user_episode_progress",
-  "user_watched_episode",
   "user_block_generations",
   "core_social_outbox_events",
   "_migrations",
