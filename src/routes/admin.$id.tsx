@@ -360,6 +360,7 @@ function AdminEditor() {
   importIdRef.current = importId;
   const dirtyEpisodeIdsRef = useRef<Set<string>>(new Set());
   const explicitUserDirtyEpisodeIdsRef = useRef<Set<string>>(new Set());
+  const pendingKitsuEntitiesImportRef = useRef<number | null>(null);
   const dirtyMediaRef = useRef<{ cover: boolean; banner: boolean }>({
     cover: false,
     banner: false,
@@ -2346,6 +2347,43 @@ function AdminEditor() {
       }
     }
 
+    // 2.1. Importa relações do Kitsu somente depois que o admin salvou o anime.
+    // O endpoint grava entidades em uma transação no Turso Entities.
+    if (metadataSavedOnServer && pendingKitsuEntitiesImportRef.current) {
+      const kitsuId = pendingKitsuEntitiesImportRef.current;
+      try {
+        const token = getBearerToken();
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (token) headers.Authorization = "Bearer " + token;
+        const entitiesRes = await fetch("/api/admin/kitsu-entities", {
+          method: "POST",
+          headers,
+          credentials: "include",
+          body: JSON.stringify({ kitsuId }),
+        });
+        const entitiesJson = await entitiesRes.json().catch(() => ({})) as {
+          error?: string;
+          counts?: { characters?: number; voiceActors?: number; people?: number; studios?: number; companies?: number; staff?: number };
+        };
+        if (!entitiesRes.ok) {
+          throw new Error(entitiesJson.error || "Não foi possível importar as relações do Kitsu.");
+        }
+        pendingKitsuEntitiesImportRef.current = null;
+        const counts = entitiesJson.counts;
+        toast.success(
+          "Relações do Kitsu importadas: " + (counts?.characters ?? 0) + " personagens, " +
+          (counts?.voiceActors ?? 0) + " dubladores, " + (counts?.staff ?? 0) +
+          " vínculos de equipe e " + (counts?.studios ?? 0) + " estúdios.",
+        );
+      } catch (error) {
+        toast.error(
+          error instanceof Error
+            ? "Anime salvo, mas as relações do Kitsu ficaram pendentes: " + error.message
+            : "Anime salvo, mas não foi possível importar as relações do Kitsu. Salve novamente para tentar.",
+        );
+      }
+    }
+
     // 3. Persistência seletiva 1-para-1 apenas dos episódios alterados, adicionados ou pendentes no outbox
     try {
       const animeTitleLabel =
@@ -3381,6 +3419,7 @@ function AdminEditor() {
           form={metadataForm}
           onChange={set}
           onImportAnime={(anime) => {
+            pendingKitsuEntitiesImportRef.current = anime.kitsuId;
             setForm((current) => current ? {
               ...current,
               kitsuId: anime.kitsuId,
