@@ -220,7 +220,8 @@ export async function runProfileUserDataTransfer({
 const invokedPath = process.argv[1] ? fileURLToPath(import.meta.url) === process.argv[1] : false;
 if (invokedPath) {
   const mode = process.argv.includes("--apply") ? "apply" : process.argv.includes("--dry-run") ? "dry-run" : null;
-  if (!mode || process.argv.some((arg) => !["--apply", "--dry-run"].includes(arg))) {
+  const cliArgs = process.argv.slice(2);
+  if (!mode || cliArgs.some((arg) => !["--apply", "--dry-run"].includes(arg)) || cliArgs.length !== 1) {
     console.error("Uso: node scripts/backfill-profile-user-data.mjs --dry-run|--apply");
     process.exitCode = 2;
   } else {
