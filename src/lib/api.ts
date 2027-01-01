@@ -6503,17 +6503,16 @@ export const fetchHomeCatalog =
           error: err instanceof Error ? err.message : String(err),
           meta: { usedFallback: true },
         });
+        // Fail closed: sem catálogo local disponível, nenhuma fonte externa é pública.
         return {
           ...catalog,
-          todaySchedule: localTodaySchedule,
-          trending: filterPublicAnimes(catalog.trending, sharedVisCtx),
-          popular: filterPublicAnimes(catalog.popular, sharedVisCtx),
-          top: filterPublicAnimes(catalog.top, sharedVisCtx),
-          season: filterPublicAnimes(catalog.season, sharedVisCtx),
-          releases: filterPublicAnimes(catalog.releases, sharedVisCtx),
-          ...(heroItems.length > 0
-            ? { heroItems: filterPublicAnimes(heroItems, sharedVisCtx) }
-            : {}),
+          todaySchedule: [],
+          trending: [],
+          popular: [],
+          top: [],
+          season: [],
+          releases: [],
+          heroItems: [],
           emAltaItems: [],
         };
       }
