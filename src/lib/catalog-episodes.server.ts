@@ -1,5 +1,6 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
-import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
+import { type Sql } from "@/lib/db";
+import { getCoreCatalogSql, isCoreCatalogDatabaseConfigured } from "@/lib/catalog-db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   applyAuthoritativeEpisodeOverlay,
@@ -701,10 +702,10 @@ export async function executeGetCatalogEpisodes(
           });
 
           let result = tursoResult;
-          if (options?.coreSqlOverride || !isLegacyCoreDisabled()) try {
+          if (options?.coreSqlOverride || isCoreCatalogDatabaseConfigured()) try {
             const sql = options?.coreSqlOverride
               ? await options.coreSqlOverride()
-              : await getSql();
+              : await getCoreCatalogSql();
             const candidateIdsForComp = Array.from(
               new Set([cleanId, ...knownAliasIds, ...tursoResult.episodes.map((ep) => ep.animeId)])
             );
@@ -880,10 +881,10 @@ export async function executeGetCatalogEpisodes(
       }
 
       const dbStart = performance.now();
-      if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+      if (!options?.sqlOverride && !isCoreCatalogDatabaseConfigured()) {
         return { animeId: cleanId, seasons: [], episodes: [] };
       }
-      const sql = options?.sqlOverride ?? (await getSql());
+      const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
 
       const candidateIds = [...knownAliasIds];
       try {
