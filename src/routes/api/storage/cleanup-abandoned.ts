@@ -105,7 +105,6 @@ export async function handlePostCleanupAbandoned(
 
     const cleanupFn = deps.cleanupBlobs ?? deleteUnreferencedBlobsSafely;
     const result = await cleanupFn(managedUrls, {
-      sql,
       reason: "abandoned_session_upload",
     });
 
