@@ -3237,8 +3237,8 @@ export async function executeUpdateProfile(
   try {
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount] = await Promise.all([
-      socialCountFollowers(socialSql, userId, blockedList),
-      socialCountFollowing(socialSql, userId, blockedList),
+      socialCountFollowers(socialSqlForBlocks, userId, blockedList),
+      socialCountFollowing(socialSqlForBlocks, userId, blockedList),
     ]);
     followersCount = fCount;
     followingCount = ingCount;
