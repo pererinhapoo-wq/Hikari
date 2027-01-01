@@ -556,7 +556,9 @@ export async function evaluateUserPrivacy(
     } catch (err) {
       console.warn("[profile] SOCIAL indisponível ao avaliar privacidade:", err instanceof Error ? err.message : err);
       isFollower = false;
-      isBlocked = false;
+      // Sem SOCIAL não é possível validar bloqueios: mantém o perfil público
+      // acessível, mas restringe todas as seções e ações sociais por segurança.
+      isBlocked = true;
       isBlockedByMe = false;
       isBlockedByTarget = false;
     }
