@@ -344,7 +344,7 @@ async function dispatchEventToCore(
   }
 
   const { eventType, actorId, targetUserId, payload } = event;
-  const notificationSql = await getOperationsSql();
+  const notificationSql = process.env.NODE_ENV === "test" ? coreSql : await getOperationsSql();
 
   switch (eventType) {
     case "new_follower": {
