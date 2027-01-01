@@ -23,6 +23,7 @@ import {
   verifyTursoCatalogPrimaryReadiness,
 } from "@/lib/turso-catalog-config";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
+import { resolveHikariAdminDatabaseUrl } from "@/lib/hikari-admin-db.server";
 import {
   archiveTursoKitsuAnime,
   fetchTursoAdminAnimeDetail,
@@ -1243,4 +1244,25 @@ test("exclusão de anime Kitsu-only arquiva no hikari-catalog e preserva aliases
   } finally {
     catalogDb.close();
   }
+});
+
+
+test("PostgreSQL do Admin ignora Hyperdrive/CORE 1 e exige sua URL dedicada", () => {
+  const adminUrl = "postgresql://admin-database.example/neondb";
+  const coreUrl = "postgresql://core1-database.example/neondb";
+  assert.equal(
+    resolveHikariAdminDatabaseUrl({
+      HIKARI_ADMIN_DB_ENABLED: "true",
+      HIKARI_ADMIN_DATABASE_URL: adminUrl,
+      HYPERDRIVE: { connectionString: coreUrl },
+    }),
+    adminUrl,
+  );
+  assert.throws(
+    () => resolveHikariAdminDatabaseUrl({
+      HIKARI_ADMIN_DB_ENABLED: "true",
+      HYPERDRIVE: { connectionString: coreUrl },
+    }),
+    /HIKARI_ADMIN_DATABASE_URL não está configurado/,
+  );
 });
