@@ -42,16 +42,3 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
-
-      - name: Sincronizar token do hikari-episodes no Worker
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${TURSO_EPISODES_AUTH_TOKEN:-}" ]; then
-            echo "::error::O secret TURSO_EPISODES_AUTH_TOKEN não está disponível no GitHub Actions."
-            exit 1
-          fi
-          printf '%s' "$TURSO_EPISODES_AUTH_TOKEN" | npx wrangler secret put TURSO_EPISODES_AUTH_TOKEN --name hikari
