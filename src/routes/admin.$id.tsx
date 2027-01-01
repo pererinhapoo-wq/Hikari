@@ -3146,16 +3146,6 @@ function AdminEditor() {
     }
   }, []);
 
-  const handleClearAnimeOutbox = useCallback(() => {
-    if (!currentAnimeId) return;
-    clearOutboxForAnime(currentAnimeId);
-    if (currentServerCatalogId && currentServerCatalogId !== currentAnimeId) {
-      clearOutboxForAnime(currentServerCatalogId);
-    }
-    const remaining = readOutbox();
-    setOutboxOps(remaining);
-    toast.success("Pendências locais deste anime removidas. Os episódios já salvos no servidor foram preservados.");
-  }, [currentAnimeId, currentServerCatalogId]);
 
   const animeTitleRomaji = form?.titleRomaji ?? "";
   const animeTitleEnglish = form?.titleEnglish ?? "";
@@ -3183,6 +3173,16 @@ function AdminEditor() {
         (typeof o.payload?.animeId === "string" && ids.has(o.payload.animeId)),
     );
   }, [outboxOps, currentAnimeId, currentServerCatalogId]);
+  const handleClearAnimeOutbox = useCallback(() => {
+    if (!currentAnimeId) return;
+    clearOutboxForAnime(currentAnimeId);
+    if (currentServerCatalogId && currentServerCatalogId !== currentAnimeId) {
+      clearOutboxForAnime(currentServerCatalogId);
+    }
+    const remaining = readOutbox();
+    setOutboxOps(remaining);
+    toast.success("Pendências locais deste anime removidas. Os episódios já salvos no servidor foram preservados.");
+  }, [currentAnimeId, currentServerCatalogId]);
 
   const canDelete = useMemo(
     () =>
