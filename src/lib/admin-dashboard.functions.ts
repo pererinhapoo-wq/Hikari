@@ -437,14 +437,49 @@ export const searchAdminCatalog = createServerFn({
   .middleware([adminMiddleware])
   .validator(adminSearchSchema)
   .handler(async ({ data }) => {
-    const [sql, { executeSearchCatalog }] = await Promise.all([
+    const [sql, { executeSearchCatalog }, { searchTursoAdminCatalog }] = await Promise.all([
       (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
       import("@/lib/api"),
+      import("@/lib/turso-catalog-admin.server"),
     ]);
-    return await executeSearchCatalog(data, {
+    const legacyResult = await executeSearchCatalog(data, {
       allowBlocked: true,
       catalogSqlOverride: sql,
     });
+    let tursoItems: Awaited<ReturnType<typeof searchTursoAdminCatalog>> = [];
+    try {
+      tursoItems = await searchTursoAdminCatalog(data);
+    } catch (error) {
+      // A indisponibilidade do split Turso não pode esconder os registros legados do Admin.
+      console.warn("[admin catalog] Não foi possível consultar hikari-catalog:", error);
+    }
+
+    const knownKeys = new Set<string>();
+    for (const item of legacyResult.items) {
+      knownKeys.add(`id:${item.id}`);
+      if (item.anilistId) knownKeys.add(`anilist:${item.anilistId}`);
+      if (item.malId) knownKeys.add(`mal:${item.malId}`);
+      if (item.kitsuId) knownKeys.add(`kitsu:${item.kitsuId}`);
+    }
+    const additionalItems = tursoItems.filter((item) => {
+      const keys = [
+        `id:${item.id}`,
+        ...(item.anilistId ? [`anilist:${item.anilistId}`] : []),
+        ...(item.malId ? [`mal:${item.malId}`] : []),
+        ...(item.kitsuId ? [`kitsu:${item.kitsuId}`] : []),
+      ];
+      if (keys.some((key) => knownKeys.has(key))) return false;
+      for (const key of keys) knownKeys.add(key);
+      return true;
+    });
+
+    return {
+      ...legacyResult,
+      items: [...legacyResult.items, ...additionalItems],
+      total: (legacyResult.total ?? legacyResult.items.length) + additionalItems.length,
+      hasNext: Boolean(legacyResult.hasNext || tursoItems.length >= 50),
+      hasNextPage: Boolean(legacyResult.hasNextPage || tursoItems.length >= 50),
+    };
   });
 
 /**
@@ -456,6 +491,14 @@ export const fetchAdminAnimeDetail = createServerFn({
   .middleware([adminMiddleware])
   .validator(adminDetailIdSchema)
   .handler(async ({ data }) => {
+    const { fetchTursoAdminAnimeDetail } = await import("@/lib/turso-catalog-admin.server");
+    try {
+      const tursoAnime = await fetchTursoAdminAnimeDetail(data.id);
+      if (tursoAnime) return tursoAnime;
+    } catch (error) {
+      console.warn("[admin detail] Não foi possível consultar hikari-catalog:", error);
+    }
+
     const [sql, { executeFetchAnimeDetail }] = await Promise.all([
       (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
       import("@/lib/api"),
