@@ -60,6 +60,8 @@ export const VALID_ADMIN_STATUSES = [
 
 export const animeAdminPostSchema = z.object({
   id: z.string().trim().min(1, "id é obrigatório").max(128, "id muito longo"),
+  // Marcador interno do fluxo de criação Kitsu; não habilita sincronização Neon → Turso.
+  kitsuCatalogImport: z.boolean().optional(),
   title: z.string().max(255).optional().nullable(),
   titleRomaji: z.string().max(255).optional().nullable(),
   titleEnglish: z.string().max(255).optional().nullable(),
