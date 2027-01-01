@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, LegacyCoreDisabledError } from "@/lib/db";
+import { getOperationsSql } from "@/lib/operations-db";
+import { getCore2Sql } from "@/lib/core2-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import {
   executeGetNotifications,
@@ -33,13 +34,14 @@ export async function seedInitialDevNotifications(
       { id: "actor_sakura", name: "Sakura Haruno", nick: "sakura_h", avatar: "https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150" },
     ];
 
+    const identitySql = await getCore2Sql();
     const hasProfileDb = Boolean((deps?.readProfileUrl ?? readProfileDatabaseUrl)()) || Boolean(deps?.getProfileSql);
     const profileSql = hasProfileDb
       ? await (deps?.getProfileSql ?? getProfileSql)()
       : null;
 
     for (const a of actors) {
-      await sql`
+      await identitySql`
         insert into "user" ("id", "name", "email", "emailVerified", "image", "createdAt", "updatedAt")
         values (${a.id}, ${a.name}, ${a.id + "@test.com"}, true, ${a.avatar}, current_timestamp, current_timestamp)
         on conflict ("id") do update set "name" = ${a.name}, "image" = ${a.avatar}
@@ -129,8 +131,8 @@ export const Route = createFileRoute("/api/notifications")({
     handlers: {
       GET: async ({ request }) => {
         try {
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
+          const sql = await getOperationsSql();
+          const apiUser = await resolveApiUser(request);
 
           if (!apiUser?.id) {
             return Response.json(
@@ -178,7 +180,7 @@ export const Route = createFileRoute("/api/notifications")({
           return Response.json(
             { error: "Não foi possível carregar as notificações." },
             {
-              status: error instanceof LegacyCoreDisabledError ? 503 : 500,
+              status: 500,
               headers: {
                 "Cache-Control": "private, no-cache, no-store, must-revalidate",
               },
@@ -189,8 +191,8 @@ export const Route = createFileRoute("/api/notifications")({
 
       PATCH: async ({ request }) => {
         try {
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
+          const sql = await getOperationsSql();
+          const apiUser = await resolveApiUser(request);
 
           if (!apiUser?.id) {
             return Response.json(
@@ -265,7 +267,7 @@ export const Route = createFileRoute("/api/notifications")({
           return Response.json(
             { error: "Não foi possível atualizar a notificação." },
             {
-              status: error instanceof LegacyCoreDisabledError ? 503 : 500,
+              status: 500,
               headers: {
                 "Cache-Control": "private, no-cache, no-store, must-revalidate",
               },
@@ -276,8 +278,8 @@ export const Route = createFileRoute("/api/notifications")({
 
       DELETE: async ({ request }) => {
         try {
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
+          const sql = await getOperationsSql();
+          const apiUser = await resolveApiUser(request);
 
           if (!apiUser?.id) {
             return Response.json(
@@ -351,7 +353,7 @@ export const Route = createFileRoute("/api/notifications")({
           return Response.json(
             { error: "Não foi possível excluir a notificação." },
             {
-              status: error instanceof LegacyCoreDisabledError ? 503 : 500,
+              status: 500,
               headers: {
                 "Cache-Control": "private, no-cache, no-store, must-revalidate",
               },
