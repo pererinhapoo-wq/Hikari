@@ -56,6 +56,7 @@ import {
 import { Button } from "@/components/ui/button";
 import {
   clearAnimeParentConsolidationCache,
+  clearOutboxForAnime,
   markAnimeParentConfirmed,
   persistEpisode,
   persistEpisodeDelete,
@@ -3145,6 +3146,7 @@ function AdminEditor() {
     }
   }, []);
 
+
   const animeTitleRomaji = form?.titleRomaji ?? "";
   const animeTitleEnglish = form?.titleEnglish ?? "";
   const animeTitleNative = form?.titleNative ?? "";
@@ -3171,6 +3173,16 @@ function AdminEditor() {
         (typeof o.payload?.animeId === "string" && ids.has(o.payload.animeId)),
     );
   }, [outboxOps, currentAnimeId, currentServerCatalogId]);
+  const handleClearAnimeOutbox = useCallback(() => {
+    if (!currentAnimeId) return;
+    clearOutboxForAnime(currentAnimeId);
+    if (currentServerCatalogId && currentServerCatalogId !== currentAnimeId) {
+      clearOutboxForAnime(currentServerCatalogId);
+    }
+    const remaining = readOutbox();
+    setOutboxOps(remaining);
+    toast.success("Pendências locais deste anime removidas. Os episódios já salvos no servidor foram preservados.");
+  }, [currentAnimeId, currentServerCatalogId]);
 
   const canDelete = useMemo(
     () =>
@@ -3377,15 +3389,26 @@ function AdminEditor() {
               </p>
             </div>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={handleFlushOutbox}
-            className="h-9 border-amber-500/40 bg-amber-500/10 text-amber-100 hover:bg-amber-500/20"
-          >
-            Sincronizar agora
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={handleClearAnimeOutbox}
+              className="h-9 border-rose-500/40 bg-rose-500/10 text-rose-100 hover:bg-rose-500/20"
+            >
+              Remover pendências deste anime
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={handleFlushOutbox}
+              className="h-9 border-amber-500/40 bg-amber-500/10 text-amber-100 hover:bg-amber-500/20"
+            >
+              Sincronizar agora
+            </Button>
+          </div>
         </div>
       )}
 
