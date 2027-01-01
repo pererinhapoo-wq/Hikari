@@ -317,7 +317,7 @@ export async function handleDeleteCatalogSeason(
       try {
         if (deps?.cleanupBlobs) {
           await deps.cleanupBlobs(deletedThumbUrls, {
-            sql,
+            adminSql: sql,
             del: deps.del,
             token: deps.token,
             reason: "catalog_season_delete",
