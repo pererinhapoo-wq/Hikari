@@ -317,8 +317,8 @@ export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
       statement_timeout: 10000,
       keepAlive: false,
     });
-    await client.connect();
     try {
+      await client.connect();
       const result = await client.query(text, params);
       return result.rows as T[];
     } finally {
@@ -396,8 +396,8 @@ export async function withDatabaseTransaction<T>(
     statement_timeout: 10000,
     keepAlive: false,
   });
-  await client.connect();
   try {
+    await client.connect();
     await client.query("BEGIN");
     const txSql = toSql(async <R>(text: string, params: unknown[]) => {
       const res = await client.query(text, params);
