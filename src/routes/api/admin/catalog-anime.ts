@@ -47,6 +47,7 @@ export interface CatalogAnimeAdminDeps {
   envOverride?: CatalogFeatureFlagEnv;
   executeUpsert?: typeof executeAdminUpsertCatalogAnime;
   executeArchive?: typeof executeAdminArchiveCatalogAnime;
+  saveKitsuAnimeMetadata?: typeof import("@/lib/turso-catalog-admin.server").saveKitsuAnimeMetadataToTurso;
   redisOverride?: RedisEvalClient | null;
   withTransactionOverride?: typeof withHikariAdminTransaction;
   withEpisodeTransactionOverride?: typeof withEpisodeTransaction;
@@ -186,8 +187,10 @@ export async function handlePostCatalogAnime(
       (data.id.startsWith("kitsu-") && Number.isSafeInteger(data.kitsuId) && Number(data.kitsuId) > 0);
     if (isKitsuCatalogImport) {
       try {
-        const { saveKitsuAnimeMetadataToTurso } = await import("@/lib/turso-catalog-admin.server");
-        const result = await saveKitsuAnimeMetadataToTurso(data);
+        const saveKitsuAnimeMetadata =
+          deps?.saveKitsuAnimeMetadata ??
+          (await import("@/lib/turso-catalog-admin.server")).saveKitsuAnimeMetadataToTurso;
+        const result = await saveKitsuAnimeMetadata(data);
         let episodeDbConfirmed = false;
         if (hasShowInRecentWrite) {
           try {
