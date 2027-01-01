@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import {
   EXPECTED_PROFILE_COLUMNS,
+  EXPECTED_PROFILE_DATA_TABLES,
   assertReadOnlySql,
   extractSafeDatabaseIdentity,
   readRequiredProfileDatabaseUrl,
@@ -155,17 +156,23 @@ describe("Etapa 2B — Workflow e script read-only de validação PROFILE", () =
 
     const migratedPg = new PGlite();
     try {
-      const migrationSql = fs.readFileSync(
-        path.join(process.cwd(), "migrations", "profile", "0001_profile_base.sql"),
-        "utf8",
-      );
-      await migratedPg.exec(migrationSql);
+      for (const migration of [
+        "0001_profile_base.sql",
+        "0002_profile_user_data.sql",
+      ]) {
+        const migrationSql = fs.readFileSync(
+          path.join(process.cwd(), "migrations", "profile", migration),
+          "utf8",
+        );
+        await migratedPg.exec(migrationSql);
+      }
       await migratedPg.exec(`
         CREATE TABLE "_profile_migrations" (
           "name" text PRIMARY KEY,
           "applied_at" timestamptz NOT NULL DEFAULT now()
         );
-        INSERT INTO "_profile_migrations" ("name") VALUES ('0001_profile_base.sql');
+        INSERT INTO "_profile_migrations" ("name")
+        VALUES ('0001_profile_base.sql'), ('0002_profile_user_data.sql');
       `);
 
       const res = await runReadOnlyProfileValidation({
@@ -179,12 +186,17 @@ describe("Etapa 2B — Workflow e script read-only de validação PROFILE", () =
       assert.equal(res.metadata.migrationsTableExists, true);
       assert.deepEqual(
         res.metadata.appliedMigrations.map((m) => m.name),
-        ["0001_profile_base.sql"],
+        ["0001_profile_base.sql", "0002_profile_user_data.sql"],
       );
       assert.deepEqual(res.metadata.missingExpectedColumns, []);
       assert.equal(res.metadata.columnCount, EXPECTED_PROFILE_COLUMNS.length);
       assert.equal(res.metadata.hasForbiddenRoleColumn, false);
       assert.equal(res.metadata.hasCoreTables, false);
+      for (const table of EXPECTED_PROFILE_DATA_TABLES) {
+        assert.ok(res.metadata.publicTables.includes(table), `Expected PROFILE table ${table}`);
+      }
+      assert.deepEqual(res.metadata.unexpectedTables, []);
+      assert.deepEqual(res.metadata.forbiddenTablesFound, []);
       assert.deepEqual(res.metadata.primaryKeyColumns, ["userId"]);
       assert.equal(res.metadata.foreignKeyCount, 0);
       assert.equal(res.metadata.nickUniqueIndexExists, true);
