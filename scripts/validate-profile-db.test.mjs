@@ -11,6 +11,7 @@ import {
   readRequiredProfileDatabaseUrl,
   runReadOnlyProfileValidation,
   sanitizeConnectionError,
+  verifyPreApplyProfileState,
 } from "./validate-profile-db.mjs";
 
 function createPgliteReadOnlyPoolFactory(pg) {
@@ -32,6 +33,61 @@ function createPgliteReadOnlyPoolFactory(pg) {
 }
 
 describe("Etapa 2B — Workflow e script read-only de validação PROFILE", () => {
+  it("aceita PROFILE existente com 0001 aplicada e exige somente 0002 pendente", () => {
+    const metadata = {
+      profileTableExists: true,
+      migrationsTableExists: true,
+      appliedMigrations: [{ name: "0001_profile_base.sql" }],
+      publicTables: ["_profile_migrations", "profile"],
+      columnCount: EXPECTED_PROFILE_COLUMNS.length,
+      missingExpectedColumns: [],
+      hasForbiddenRoleColumn: false,
+      primaryKeyColumns: ["userId"],
+      nickUniqueIndexExists: true,
+      nickUniqueIndexValid: true,
+      accountTypeCheckValid: true,
+      missingPrivacyChecks: [],
+      foreignKeyCount: 0,
+      forbiddenTablesFound: [],
+      unexpectedTables: [],
+    };
+    const result = verifyPreApplyProfileState({
+      identity: { isNeonHost: true, hostname: "ep-profile.neon.tech", databaseName: "neondb" },
+      metadata,
+      localMigrationFiles: ["0001_profile_base.sql", "0002_profile_user_data.sql"],
+    });
+    assert.deepEqual(result, { ok: true, pendingMigrations: ["0002_profile_user_data.sql"] });
+  });
+
+  it("recusa PROFILE com migration 0002 já aplicada ou schema base divergente", () => {
+    const base = {
+      profileTableExists: true,
+      migrationsTableExists: true,
+      appliedMigrations: [{ name: "0001_profile_base.sql" }, { name: "0002_profile_user_data.sql" }],
+      publicTables: ["_profile_migrations", "profile"],
+      columnCount: EXPECTED_PROFILE_COLUMNS.length,
+      missingExpectedColumns: [],
+      hasForbiddenRoleColumn: false,
+      primaryKeyColumns: ["userId"],
+      nickUniqueIndexExists: true,
+      nickUniqueIndexValid: true,
+      accountTypeCheckValid: true,
+      missingPrivacyChecks: [],
+      foreignKeyCount: 0,
+      forbiddenTablesFound: [],
+      unexpectedTables: [],
+    };
+    const args = {
+      identity: { isNeonHost: true, hostname: "ep-profile.neon.tech", databaseName: "neondb" },
+      localMigrationFiles: ["0001_profile_base.sql", "0002_profile_user_data.sql"],
+    };
+    assert.throws(() => verifyPreApplyProfileState({ ...args, metadata: base }), /only PROFILE migration/);
+    assert.throws(() => verifyPreApplyProfileState({
+      ...args,
+      metadata: { ...base, appliedMigrations: [{ name: "0001_profile_base.sql" }], columnCount: 20 },
+    }), /Expected 21 columns/);
+  });
+
   it("1. validate-profile-db.yml usa somente workflow_dispatch, contents: read, secrets.DATABASE_URL_PROFILE isolado e zero comandos de escrita/--apply", () => {
     const workflowPath = path.join(
       process.cwd(),
