@@ -323,7 +323,7 @@ export async function archiveTursoKitsuAnime(
   options?: TursoAdminCatalogOptions,
 ): Promise<{ found: boolean; animeId: string }> {
   const requestedId = rawId.trim();
-  const kitsuMatch = /^kitsu-(\\d+)$/.exec(requestedId);
+  const kitsuMatch = /^kitsu-(\d+)$/.exec(requestedId);
   if (!kitsuMatch) {
     return { found: false, animeId: requestedId };
   }
