@@ -520,7 +520,8 @@ export async function evaluateUserPrivacy(
   let isBlockedByTarget = false;
 
   if (viewerUserId) {
-    const privacySocialSql = socialSqlOverride ?? (await getSocialSql());
+    try {
+      const privacySocialSql = socialSqlOverride ?? (await getSocialSql());
     const blockRows = await privacySocialSql<{
       isBlockedByOwner: boolean;
       isBlockedByViewer: boolean;
@@ -551,6 +552,13 @@ export async function evaluateUserPrivacy(
       } catch {
         isFollower = false;
       }
+    }
+    } catch (err) {
+      console.warn("[profile] SOCIAL indisponível ao avaliar privacidade:", err instanceof Error ? err.message : err);
+      isFollower = false;
+      isBlocked = false;
+      isBlockedByMe = false;
+      isBlockedByTarget = false;
     }
   }
 
@@ -1288,7 +1296,12 @@ export async function executeGetPublicProfile(
     viewerUserId && !privacy.isOwner && !privacy.isBlocked,
   );
   const checkViewerAdmin = Boolean(viewerUserId && !privacy.isOwner);
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  let socialSql: Sql | null = null;
+  try {
+    socialSql = socialSqlOverride ?? (await getSocialSql());
+  } catch (err) {
+    console.warn("[profile] SOCIAL indisponível; relações sociais omitidas:", err instanceof Error ? err.message : err);
+  }
 
   const profileSql = await resolveProfileSql(profileSqlOverride);
   const [viewerUserRows, viewerProfileRows, commentCount, blockedSet] = await Promise.all([
@@ -1301,7 +1314,9 @@ export async function executeGetPublicProfile(
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
-    getMutualBlockedUserIds(socialSql, row.userId, viewerUserId),
+    socialSql
+      ? getMutualBlockedUserIds(socialSql, row.userId, viewerUserId).catch(() => new Set<string>())
+      : Promise.resolve(new Set<string>()),
   ]);
   const coreMetaRows = [{
     viewerEmail: viewerUserRows[0]?.email ?? null,
@@ -1314,6 +1329,7 @@ export async function executeGetPublicProfile(
   let isFollowedBy = false;
 
   try {
+    if (!socialSql) throw new Error("SOCIAL indisponível");
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
@@ -1428,13 +1444,12 @@ export async function executeGetPublicProfileBundle(
   const checkPending = Boolean(viewerUserId && !privacy.isFollower && !privacy.isBlocked);
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
   const checkViewerAdmin = Boolean(viewerUserId);
-  const socialSql = socialSqlOverride ?? (await getSocialSql());
-  const favoritesProfileSql = canFetchFavorites
-    ? profileSqlOverride ?? (await getProfileSql())
-    : profileSqlOverride ?? sql;
-  const favoritesCatalogSql = canFetchFavorites
-    ? catalogSqlOverride ?? (await getCatalogSql())
-    : catalogSqlOverride ?? sql;
+  let socialSql: Sql | null = null;
+  try {
+    socialSql = socialSqlOverride ?? (await getSocialSql());
+  } catch (err) {
+    console.warn("[profile] SOCIAL indisponível; relações sociais omitidas:", err instanceof Error ? err.message : err);
+  }
 
   let trackingStatsFailed = false;
   let favoritesFailed = false;
@@ -1450,7 +1465,9 @@ export async function executeGetPublicProfileBundle(
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
-    getMutualBlockedUserIds(socialSql, row.userId, viewerUserId),
+    socialSql
+      ? getMutualBlockedUserIds(socialSql, row.userId, viewerUserId).catch(() => new Set<string>())
+      : Promise.resolve(new Set<string>()),
     canFetchTracking
       ? (async () => {
           const trackingProfileSql = profileSqlOverride ?? sql;
@@ -1471,11 +1488,15 @@ export async function executeGetPublicProfileBundle(
         })
       : Promise.resolve(createEmptyTrackingStatsSummary()),
     canFetchFavorites
-      ? executeGetPublicProfileFavorites(favoritesProfileSql, row.userId, viewerUserId, {
-          privacy,
-          profileSql: favoritesProfileSql,
-          catalogSql: favoritesCatalogSql,
-        }).catch((err) => {
+      ? (async () => {
+          const favoritesProfileSql = profileSqlOverride ?? (await getProfileSql());
+          const favoritesCatalogSql = catalogSqlOverride ?? (await getCatalogSql());
+          return executeGetPublicProfileFavorites(favoritesProfileSql, row.userId, viewerUserId, {
+            privacy,
+            profileSql: favoritesProfileSql,
+            catalogSql: favoritesCatalogSql,
+          });
+        })().catch((err) => {
           favoritesFailed = true;
           console.warn(
             "[profile] Falha parcial ao carregar favoritos no perfil público:",
@@ -1492,6 +1513,7 @@ export async function executeGetPublicProfileBundle(
   let isFollowedBy = false;
 
   try {
+    if (!socialSql) throw new Error("SOCIAL indisponível");
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
