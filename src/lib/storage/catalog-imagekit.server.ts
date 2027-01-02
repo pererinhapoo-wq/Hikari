@@ -93,12 +93,49 @@ export async function persistKitsuCatalogImage(
   if (!isAllowedKitsuImageUrl(cleanUrl)) return cleanUrl;
 
   const { privateKey } = getCatalogImageKitConfig();
-  const sourceResponse = await fetch(cleanUrl, {
-    method: "GET",
-    redirect: "error",
-    signal: AbortSignal.timeout(15_000),
-    headers: { Accept: "image/avif,image/webp,image/png,image/jpeg,image/gif" },
-  });
+
+  // Cloudflare Workers não aceita redirect: "error" sem a flag
+  // fetch_redirect_error. Seguimos redirects manualmente e validamos cada
+  // destino para manter a transferência restrita aos hosts do Kitsu.
+  let sourceUrl = cleanUrl;
+  let sourceResponse: Response | undefined;
+  for (let redirectCount = 0; redirectCount <= 3; redirectCount += 1) {
+    const response = await fetch(sourceUrl, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+      headers: { Accept: "image/avif,image/webp,image/png,image/jpeg,image/gif" },
+    });
+
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      if (redirectCount === 3) {
+        throw new Error("O Kitsu excedeu o limite de redirecionamentos da imagem.");
+      }
+      const location = response.headers.get("location");
+      if (!location) {
+        throw new Error("O Kitsu retornou um redirecionamento sem destino.");
+      }
+
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, sourceUrl).toString();
+      } catch {
+        throw new Error("O Kitsu retornou um destino de redirecionamento inválido.");
+      }
+      if (!isAllowedKitsuImageUrl(nextUrl)) {
+        throw new Error("O Kitsu tentou redirecionar a imagem para um host não permitido.");
+      }
+      sourceUrl = nextUrl;
+      continue;
+    }
+
+    sourceResponse = response;
+    break;
+  }
+
+  if (!sourceResponse) {
+    throw new Error("Não foi possível obter a imagem do Kitsu após os redirecionamentos.");
+  }
   if (!sourceResponse.ok) {
     throw new Error(`Não foi possível baixar a imagem do Kitsu (HTTP ${sourceResponse.status}).`);
   }
