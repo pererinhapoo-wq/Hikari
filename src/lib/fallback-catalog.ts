@@ -14,7 +14,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "進撃の巨人",
     },
     cover: "https://media.kitsu.app/anime/poster_images/7442/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/7442/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/7442/original.jpg",
     synopsis:
       "A humanidade vive cercada por enormes muralhas que a protegem de gigantescos titãs devoradores de homens. Mas a paz é quebrada quando uma criatura colossal destrói os muros.",
     score: 85,
@@ -38,7 +38,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "鬼滅の刃",
     },
     cover: "https://media.kitsu.app/anime/poster_images/41370/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/41370/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/41370/original.jpg",
     synopsis:
       "Tanjiro Kamado encontra sua família brutalmente assassinada por demônios e sua irmã Nezuko transformada em um deles. Ele embarca em uma jornada para encontrar uma cura e vingar os seus.",
     score: 86,
@@ -62,7 +62,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "呪術廻戦",
     },
     cover: "https://media.kitsu.app/anime/poster_images/42765/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/42765/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/42765/original.jpg",
     synopsis:
       "Ao engolir um dedo amaldiçoado para salvar seus amigos, o jovem Yuji Itadori se torna o receptáculo de Ryomen Sukuna, a mais poderosa maldição conhecida.",
     score: 87,
@@ -86,7 +86,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "葬送のフリーレン",
     },
     cover: "https://media.kitsu.app/anime/poster_images/46474/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/46474/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/46474/original.jpg",
     synopsis:
       "Após derrotar o Rei Demônio, o grupo de heróis se desfaz. A elfa Frieren, de vida quase eterna, parte em uma nova jornada para compreender os sentimentos humanos e as memórias do passado.",
     score: 93,
@@ -110,7 +110,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "ONE PIECE",
     },
     cover: "https://media.kitsu.app/anime/poster_images/12/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/12/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/12/original.jpg",
     synopsis:
       "Monkey D. Luffy navega pelos mares com sua tripulação em busca do lendário tesouro One Piece para se tornar o Rei dos Piratas.",
     score: 87,
@@ -134,7 +134,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "鋼の錬金術師 FULLMETAL ALCHEMIST",
     },
     cover: "https://media.kitsu.app/anime/poster_images/3936/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/3936/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/3936/original.jpg",
     synopsis:
       "Dois irmãos alquimistas pagam um preço trágico ao tentar ressuscitar a mãe e agora buscam a Pedra Filosofal para restaurar seus corpos.",
     score: 91,
@@ -158,7 +158,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "DEATH NOTE",
     },
     cover: "https://media.kitsu.app/anime/poster_images/1376/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/1376/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/1376/original.jpg",
     synopsis:
       "Um estudante brilhante encontra um caderno que mata qualquer pessoa cujo nome seja nele escrito, iniciando um duelo intelectual com um detetive genial.",
     score: 87,
@@ -182,7 +182,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "HUNTER×HUNTER",
     },
     cover: "https://media.kitsu.app/anime/poster_images/6448/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/6448/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/6448/original.jpg",
     synopsis:
       "Gon Freecss descobre que seu pai é um lendário Hunter e decide prestar o perigoso exame para se tornar um e encontrá-lo.",
     score: 90,
@@ -206,7 +206,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "SPY×FAMILY",
     },
     cover: "https://media.kitsu.app/anime/poster_images/45322/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/45322/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/45322/original.jpg",
     synopsis:
       "Um espião mestre precisa construir uma família falsa para uma missão ultra-secreta, sem saber que sua esposa é uma assassina e sua filha adotiva lê mentes.",
     score: 86,
@@ -230,7 +230,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "チェンソーマン",
     },
     cover: "https://media.kitsu.app/anime/poster_images/43806/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/43806/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/43806/original.jpg",
     synopsis:
       "Denji renasce como o Homem-Motosserra após se fundir com seu cachorro demônio Pochita e se torna um caçador de demônios oficial.",
     score: 85,
@@ -254,7 +254,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "俺だけレベルアップな件",
     },
     cover: "https://media.kitsu.app/anime/poster_images/46038/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/46038/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/46038/original.jpg",
     synopsis:
       "O caçador mais fraco da humanidade ganha acesso exclusivo a um sistema misterioso que lhe permite subir de nível sem limites.",
     score: 84,
@@ -278,7 +278,7 @@ export const FALLBACK_ANIMES: SlimAnime[] = [
       native: "サイバーパンク エッジランナーズ",
     },
     cover: "https://media.kitsu.app/anime/poster_images/43354/large.jpg",
-    banner: "https://media.kitsu.app/anime/cover_images/43354/large.jpg",
+    banner: "https://media.kitsu.app/anime/cover_images/43354/original.jpg",
     synopsis:
       "Um garoto de rua tentando sobreviver em uma cidade futurista obcecada por tecnologia e modificação corporal escolhe o caminho de se tornar um mercenário fora da lei.",
     score: 86,
