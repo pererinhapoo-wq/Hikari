@@ -320,6 +320,7 @@ export async function executeAdminUpsertCatalogAnime(
       anilistId: identityIds.inferredAnilistId,
       malId: identityIds.inferredMalId,
       kitsuId: identityIds.inferredKitsuId,
+      kitsuCatalogImport: data.kitsuCatalogImport === true,
       title: canonicalTitle,
       titleRomaji: data.titleRomaji,
       titleEnglish: data.titleEnglish,
