@@ -35,7 +35,7 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
           // O catálogo legado também possui IDs canônicos numéricos (ex.: "21366"),
           // além de UUIDs e IDs prefixados. A confirmação no PostgreSQL abaixo é
           // a validação autoritativa; não restringir o formato a UUID.
-          const isValidAnimeId = animeId.length > 0 && animeId.length <= 255 && !/[\\u0000-\\u001f\\u007f]/.test(animeId);
+          const isValidAnimeId = animeId.length > 0 && animeId.length <= 255 && !/[\x00-\x1f\x7f]/.test(animeId);
           if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0 || !isValidAnimeId) {
             return Response.json({
               error: "Informe um Kitsu ID válido e o ID canônico do anime no Hikari Admin.",
