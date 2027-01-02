@@ -572,7 +572,10 @@ export async function handlePostCatalogEpisode(
         });
       }
 
-      const published = Boolean(data.published && hasPlayableSource);
+      const published =
+        data.published === undefined
+          ? Boolean(existingRow?.published && hasPlayableSource)
+          : Boolean(data.published && hasPlayableSource);
       const title =
         (data.title && data.title.trim()) ||
         existingRow?.title ||
