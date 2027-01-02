@@ -858,7 +858,7 @@ export async function resolveCatalogDetailAliasesForId(
           };
         } else {
           const sql = await getCoreCatalogSql();
-          candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
+          candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId, { includeUserSnapshotFallback: false });
         }
       }
     } else if (!isCoreCatalogDatabaseConfigured()) {
@@ -869,7 +869,7 @@ export async function resolveCatalogDetailAliasesForId(
       };
     } else {
       const sql = await getCoreCatalogSql();
-      candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
+      candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId, { includeUserSnapshotFallback: false });
       if (!candidateInfo.row) {
         const refIds = extractOverlayExternalIds(lookupCleanId, null);
         if (
@@ -1498,7 +1498,7 @@ async function buildLocalAnimeFromDb(
       return null;
     }
     const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
-    let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
+    let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId, { includeUserSnapshotFallback: false });
     if (!candidateLookup.row && animeId.startsWith("local-")) {
       const adminIdentityMatch = await resolveAdminLocalAnimeCandidateFromCore(
         sql,
