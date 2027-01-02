@@ -1,9 +1,5 @@
 import type { Sql } from "@/lib/db";
 import { getHikariAdminSql, isHikariAdminDatabaseEnabled } from "@/lib/hikari-admin-db.server";
-import {
-  getCoreCatalogSql,
-  isCoreCatalogDatabaseConfigured,
-} from "@/lib/catalog-db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   getShowInRecentStateFromEpisodeDb,
@@ -352,16 +348,16 @@ export async function queryHomeRecentlyAddedFromDb(
       };
     }
 
-    if (!sqlOverride && !isCoreCatalogDatabaseConfigured()) {
+    if (!sqlOverride && !isHikariAdminDatabaseEnabled()) {
       return {
         status: "error",
         items: [],
         total: 0,
         errorCode: "CORE_CATALOG_DATABASE_UNCONFIGURED",
-        error: "HIKARI_CORE_CATALOG_DATABASE_URL não está configurada.",
+        error: "HIKARI_ADMIN_DATABASE_URL não está configurada.",
       };
     }
-    const sql = sqlOverride ?? (await getCoreCatalogSql());
+    const sql = sqlOverride ?? (await getHikariAdminSql());
     const visCtx =
       visCtxOverride ??
       (await resolveSafePublicVisibilityContext(sqlOverride, redisOverride));
