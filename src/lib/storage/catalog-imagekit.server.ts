@@ -97,10 +97,10 @@ export async function persistKitsuCatalogImage(
   // Cloudflare Workers não aceita redirect: "error" sem a flag
   // fetch_redirect_error. Seguimos redirects manualmente e validamos cada
   // destino para manter a transferência restrita aos hosts do Kitsu.
-  let sourceUrl = cleanUrl;
+  let currentImageUrl = cleanUrl;
   let sourceResponse: Response | undefined;
   for (let redirectCount = 0; redirectCount <= 3; redirectCount += 1) {
-    const response = await fetch(sourceUrl, {
+    const response = await fetch(currentImageUrl, {
       method: "GET",
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
@@ -118,14 +118,14 @@ export async function persistKitsuCatalogImage(
 
       let nextUrl: string;
       try {
-        nextUrl = new URL(location, sourceUrl).toString();
+        nextUrl = new URL(location, currentImageUrl).toString();
       } catch {
         throw new Error("O Kitsu retornou um destino de redirecionamento inválido.");
       }
       if (!isAllowedKitsuImageUrl(nextUrl)) {
         throw new Error("O Kitsu tentou redirecionar a imagem para um host não permitido.");
       }
-      sourceUrl = nextUrl;
+      currentImageUrl = nextUrl;
       continue;
     }
 
