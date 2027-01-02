@@ -8643,16 +8643,22 @@ export async function executeFetchAnimeDetail(
             : undefined;
 
       try {
-        const { buildLocalAnimeFromDb } = await import(
-          "@/lib/catalog-server-overlay.server"
-        );
+        const [
+          { buildLocalAnimeFromDb },
+          { getHikariAdminSql },
+        ] = await Promise.all([
+          import("@/lib/catalog-server-overlay.server"),
+          import("@/lib/hikari-admin-db.server"),
+        ]);
+        // IDs locais do Hikari pertencem ao PostgreSQL Admin. Não depender
+        // do CORE1/Turso para resolver metadados, capa e temporadas do /watch.
+        const adminSql =
+          options?.catalogSqlOverride ?? (await getHikariAdminSql());
         const localDetail = await buildLocalAnimeFromDb(id, {
           includeBlocked: false,
           visCtx: initialVisCtx,
           redisOverride,
-          ...(options?.catalogSqlOverride
-            ? { sqlOverride: options.catalogSqlOverride }
-            : {}),
+          sqlOverride: adminSql,
         });
         if (!localDetail) {
           return null;
@@ -8719,15 +8725,19 @@ export async function executeFetchAnimeDetail(
     }
 
     try {
-      const { buildLocalAnimeFromDb } = await import(
-        "@/lib/catalog-server-overlay.server"
-      );
+      const [
+        { buildLocalAnimeFromDb },
+        { getHikariAdminSql },
+      ] = await Promise.all([
+        import("@/lib/catalog-server-overlay.server"),
+        import("@/lib/hikari-admin-db.server"),
+      ]);
+      const adminSql =
+        options?.catalogSqlOverride ?? (await getHikariAdminSql());
       return await buildLocalAnimeFromDb(id, {
         includeBlocked: true,
         redisOverride,
-        ...(options?.catalogSqlOverride
-          ? { sqlOverride: options.catalogSqlOverride }
-          : {}),
+        sqlOverride: adminSql,
       });
     } catch {
       return null;
