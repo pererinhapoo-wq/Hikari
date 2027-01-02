@@ -725,6 +725,43 @@ export async function executeGetHomePublicEpisodes(options?: {
         });
       }
 
+      // O Admin é a fonte autoritativa dos episódios publicados; CORE 2 apenas
+      // complementa IDs de reprodução/miniaturas ausentes, sem alterar publicação.
+      if (
+        useAdminEpisodeSource &&
+        result.status !== "error" &&
+        Array.isArray(result.episodes) &&
+        isCore2FeatureEnabled("recent_episodes")
+      ) {
+        const missingIds = collectRecentEpisodeIdsNeedingHydration(
+          result.episodes,
+          { includeMissingThumbnail: true },
+        );
+        if (missingIds.length > 0) {
+          try {
+            const core2Sql = await getCore2Sql();
+            const core2Map = await loadRecentEpisodePlayerIdsFromCore2(
+              core2Sql,
+              missingIds,
+            );
+            if (core2Map.size > 0) {
+              result = {
+                ...result,
+                episodes: applyCore2RecentEpisodeHydration(
+                  result.episodes,
+                  core2Map,
+                ),
+              };
+            }
+          } catch (enrichErr) {
+            console.warn(
+              "[Hikari] Falha não crítica ao enriquecer episódios do Admin pelo CORE 2:",
+              enrichErr,
+            );
+          }
+        }
+      }
+
       if (
         result.status !== "error" &&
         requestEpoch === homePublicEpisodesCacheEpoch &&
