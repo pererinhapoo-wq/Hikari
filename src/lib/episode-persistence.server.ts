@@ -290,8 +290,9 @@ export async function upsertEpisodeMetadataInEpisodeDb(
      WHERE "animeId" = $1
        AND "seasonNumber" = $2
        AND "number" = $3
+       AND COALESCE("audio", ''::text) = $4
      LIMIT 1;`,
-    [cleanAnimeId, seasonNumber, episodeNumber],
+    [cleanAnimeId, seasonNumber, episodeNumber, effectiveAudioKey],
   );
   const existingBySlot = existingBySlotRows[0]
     ? mapRawMetadataRow(existingBySlotRows[0])
@@ -409,7 +410,7 @@ export async function upsertEpisodeMetadataInEpisodeDb(
        $5, $6, $7,
        false, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
      )
-     ON CONFLICT ("animeId", "seasonNumber", "number") DO UPDATE
+     ON CONFLICT ("animeId", "seasonNumber", "number", (COALESCE("audio", ''::text))) DO UPDATE
      SET
        "audio" = CASE
          WHEN $8::boolean THEN EXCLUDED."audio"
