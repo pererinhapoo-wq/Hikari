@@ -3816,23 +3816,21 @@ async function fetchKitsuEpisodesByKitsuId(
           : (expectedCount ?? firstItems.length);
       const maxPages = Math.min(5, Math.ceil(totalCount / pageLimit));
 
-      let allItems = [...firstItems];
-      if (maxPages > 1) {
-        const extraOffsets = Array.from(
-          { length: maxPages - 1 },
-          (_, i) => (i + 1) * pageLimit,
-        );
-        const extraResults = await Promise.allSettled(
-          extraOffsets.map((offset) =>
-            kitsuFetch<KitsuEpisodePage>(
-              `/anime/${kitsuId}/episodes?page[limit]=${pageLimit}&page[offset]=${offset}&sort=number`,
-            ),
-          ),
-        );
-        for (const res of extraResults) {
-          if (res.status === "fulfilled" && Array.isArray(res.value.data)) {
-            allItems = allItems.concat(res.value.data);
+      const allItems = [...firstItems];
+      // A fila compartilhada já limita o tráfego entre instâncias. Manter também
+      // a paginação deste anime sequencial evita rajadas e filas concorrentes.
+      for (let page = 1; page < maxPages; page += 1) {
+        const offset = page * pageLimit;
+        try {
+          const nextPage = await kitsuFetch<KitsuEpisodePage>(
+            `/anime/${kitsuId}/episodes?page[limit]=${pageLimit}&page[offset]=${offset}&sort=number`,
+          );
+          if (Array.isArray(nextPage.data)) {
+            allItems.push(...nextPage.data);
           }
+        } catch {
+          // Preserva as páginas já obtidas; o cache global reutilizará o que chegou.
+          break;
         }
       }
 

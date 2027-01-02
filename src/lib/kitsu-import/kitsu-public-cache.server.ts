@@ -60,18 +60,27 @@ async function waitForGlobalSlot(): Promise<void> {
     `UPDATE "hikari_kitsu_api_control"
      SET "next_request_at" = GREATEST(
        COALESCE("next_request_at", NOW()),
-       COALESCE("cooldown_until", NOW()),
        NOW()
      ) + ($1::int * INTERVAL '1 millisecond'),
      "updated_at" = NOW()
      WHERE "id" = 1
+       AND ("cooldown_until" IS NULL OR "cooldown_until" <= NOW())
      RETURNING "next_request_at", "cooldown_until", "lease_token", "lease_until"`,
     [MIN_GLOBAL_INTERVAL_MS],
   );
-  if (!row) throw new Error("Controle global do Kitsu indisponível.");
-  const cooldownAt = row.cooldown_until ? new Date(row.cooldown_until).getTime() : 0;
-  if (cooldownAt > Date.now()) {
-    throw new Error("Kitsu em pausa global após limite temporário; tente novamente mais tarde.");
+  if (!row) {
+    const [control] = await sql.query<GateRow>(
+      `SELECT "next_request_at", "cooldown_until", "lease_token", "lease_until"
+       FROM "hikari_kitsu_api_control" WHERE "id" = 1 LIMIT 1`,
+    );
+    if (!control) throw new Error("Controle global do Kitsu indisponível.");
+    const cooldownAt = control.cooldown_until
+      ? new Date(control.cooldown_until).getTime()
+      : 0;
+    if (cooldownAt > Date.now()) {
+      throw new Error("Kitsu em pausa global após limite temporário; tente novamente mais tarde.");
+    }
+    throw new Error("Não foi possível reservar um intervalo global do Kitsu.");
   }
   const slotAt = new Date(row.next_request_at ?? Date.now()).getTime() - MIN_GLOBAL_INTERVAL_MS;
   const wait = slotAt - Date.now();

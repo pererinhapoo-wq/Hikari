@@ -19,3 +19,8 @@ CREATE TABLE IF NOT EXISTS "hikari_kitsu_api_control" (
   "cooldown_until" TIMESTAMPTZ,
   "updated_at" TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+COMMENT ON TABLE "hikari_kitsu_api_cache" IS
+  'Cache compartilhado de respostas públicas Kitsu consumidas pelo site Hikari via TanStack Start.';
+COMMENT ON TABLE "hikari_kitsu_api_control" IS
+  'Controle global de intervalo, lease e cooldown 429 das chamadas públicas Kitsu do site.';
