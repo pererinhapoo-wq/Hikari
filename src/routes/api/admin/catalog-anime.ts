@@ -27,6 +27,7 @@ import {
   mergeEpisodeHistory,
   parseEpisodeHistoryArray,
 } from "@/lib/anime-identity";
+import { persistKitsuCatalogImage } from "@/lib/storage/catalog-imagekit.server";
 
 import {
   getConfiguredCatalogReadSource,
@@ -207,9 +208,36 @@ export async function handlePostCatalogAnime(
       );
     }
 
+    let catalogCover = data.cover;
+    let catalogBanner = data.banner;
+    if (isKitsuCatalogImport) {
+      try {
+        [catalogCover, catalogBanner] = await Promise.all([
+          persistKitsuCatalogImage(data.cover, Number(data.kitsuId), "cover"),
+          persistKitsuCatalogImage(data.banner, Number(data.kitsuId), "banner"),
+        ]);
+        sanitizeAdminCatalogImageUrl(catalogCover);
+        sanitizeAdminCatalogImageUrl(catalogBanner);
+      } catch (imageError) {
+        console.error("[api/admin/catalog-anime] Falha ao persistir imagens Kitsu no ImageKit:", imageError);
+        return Response.json(
+          {
+            error: "Não foi possível salvar as imagens do Kitsu no armazenamento do catálogo.",
+            code: "KITSU_IMAGE_PERSISTENCE_FAILED",
+          },
+          { status: 502 },
+        );
+      }
+    }
+
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.id);
     const adminData = isKitsuCatalogImport
-      ? { ...data, id: isUuid ? data.id : crypto.randomUUID() }
+      ? {
+          ...data,
+          id: isUuid ? data.id : crypto.randomUUID(),
+          cover: catalogCover,
+          banner: catalogBanner,
+        }
       : data;
 
     const corePayload = hasShowInRecentWrite
