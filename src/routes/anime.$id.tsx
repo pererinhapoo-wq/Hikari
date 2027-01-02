@@ -1098,6 +1098,7 @@ function AnimePageContent({
     if (
       remote?.id &&
       remote.id !== id &&
+      !id.startsWith("anilist-") &&
       (remote.resolvedFromAliasId === id ||
         Boolean(remote.resolvedAliasIds?.includes(id)) ||
         id.startsWith("local-"))
@@ -1115,6 +1116,7 @@ function AnimePageContent({
     if (
       remote?.id &&
       remote.id !== id &&
+      !id.startsWith("anilist-") &&
       (remote.resolvedFromAliasId === id ||
         Boolean(remote.resolvedAliasIds?.includes(id)))
     ) {
