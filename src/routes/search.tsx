@@ -32,8 +32,6 @@ import {
 } from "@/lib/api";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import {
-  getCachedAnimeSearch,
-  setCachedAnimeSearch,
   getCachedUserSearch,
   setCachedUserSearch,
   setKnownSearchViewerId,
@@ -202,21 +200,12 @@ export const Route =
         };
       }
 
-      let result = getCachedAnimeSearch(searchParams);
-      if (!result) {
-        const fetched = await runWithAdaptiveChallenge(() =>
-          searchCatalog({
-            data: searchParams,
-          }),
-        );
-        result = normalizeSearchResult(fetched, page);
-        const fetchedItems = (fetched as unknown as { items?: unknown } | null)?.items;
-        if (Array.isArray(fetchedItems)) {
-          setCachedAnimeSearch(searchParams, result);
-        }
-      } else {
-        result = normalizeSearchResult(result, page);
-      }
+      const fetched = await runWithAdaptiveChallenge(() =>
+        searchCatalog({
+          data: searchParams,
+        }),
+      );
+      const result = normalizeSearchResult(fetched, page);
 
       return {
         result,
