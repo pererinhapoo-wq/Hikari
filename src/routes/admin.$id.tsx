@@ -2358,7 +2358,7 @@ function AdminEditor() {
       if (isKitsuCatalogImport) {
         setAnimeSyncState("error");
         toast.error(
-          `Não foi possível gravar no hikari-catalog (${serverErrorStatus ?? "sem conexão"}): ${serverErrorMessage || "falha na comunicação com o servidor"}. O anime ficou apenas como rascunho local neste dispositivo; não foi cadastrado no catálogo. Os dados continuam preservados nesta tela.`,
+          `Não foi possível gravar no PostgreSQL Admin (${serverErrorStatus ?? "sem conexão"}): ${serverErrorMessage || "falha na comunicação com o servidor"}. O anime ficou apenas como rascunho local neste dispositivo; não foi cadastrado no catálogo oficial. Os dados continuam preservados nesta tela.`,
           { duration: 10000 },
         );
       } else if (serverErrorStatus === 401 || serverErrorStatus === 403) {
