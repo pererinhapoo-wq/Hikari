@@ -1181,9 +1181,10 @@ export async function executeGetWatchCatalogEpisodes(
     let redisRead: Awaited<
       ReturnType<typeof getRedisConventionalEnvelopeWithFence<CatalogEpisodesResult>>
     > | null = null;
+    let sql: Sql | null = null;
 
     try {
-      const sql = options?.sqlOverride ?? (await getHikariAdminSql());
+      sql = options?.sqlOverride ?? (await getHikariAdminSql());
       const {
         getServerPublicVisibilityContext,
         getAliasesForCanonicalFromVisibility,
@@ -1277,11 +1278,12 @@ export async function executeGetWatchCatalogEpisodes(
       const dbStart = performance.now();
       // O feed e a publicação usam o PostgreSQL do Admin; ler CORE 1 aqui
       // deixava o episódio visível no início, mas inexistente para o /watch.
+      const adminSql = sql ?? options?.sqlOverride ?? (await getHikariAdminSql());
       const candidateIds = [...knownAliasIds];
       let canonicalAnimeId = cleanId;
 
       try {
-        const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+        const candidateInfo = await resolveAnimeCandidateIdsFromDb(adminSql, cleanId);
         if (candidateInfo.canonicalId) {
           canonicalAnimeId = candidateInfo.canonicalId;
         }
@@ -1299,7 +1301,7 @@ export async function executeGetWatchCatalogEpisodes(
       }
 
       const [episodeRows, seasonRows] = await Promise.all([
-        sql.query<CatalogEpisodeItem>(
+        adminSql.query<CatalogEpisodeItem>(
           `SELECT
              e."id",
              e."animeId",
@@ -1339,7 +1341,7 @@ export async function executeGetWatchCatalogEpisodes(
            ORDER BY e."seasonNumber" ASC, e."number" ASC;`,
           [candidateIds],
         ),
-        sql.query<CatalogSeasonItem>(
+        adminSql.query<CatalogSeasonItem>(
           `SELECT
              s."animeId",
              s."number",
