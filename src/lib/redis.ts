@@ -9789,7 +9789,7 @@ export function buildBrowseRedisKey(params: {
   ].join(":");
   const prefix =
     params.section === "season"
-      ? "hikari:browse:season-kitsu:v1:"
+      ? "hikari:browse:season-kitsu:v2:"
       : BROWSE_REDIS_KEY_PREFIX;
   return `${prefix}${fnv1aHex(scope)}`;
 }
