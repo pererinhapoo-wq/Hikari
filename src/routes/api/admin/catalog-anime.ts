@@ -664,8 +664,17 @@ export async function handleDeleteCatalogAnime(
         const { archiveTursoKitsuAnime } = await import("@/lib/turso-catalog-admin.server");
         const tursoArchive = await archiveTursoKitsuAnime(animeId);
         if (tursoArchive.found) {
-          const [catalogIndex, homeRecent] = await Promise.all([
+          const [catalogIndex, catalogEpisodes, homeEpisodes, homeRecent] = await Promise.all([
             invalidateCatalogIndexAsync(deps?.redisOverride, "turso"),
+            invalidateCatalogEpisodesCacheScopedAsync({
+              animeIds: [animeId, tursoArchive.animeId],
+              sourceScope: "turso",
+              redisOverride: deps?.redisOverride,
+            }),
+            invalidateHomePublicEpisodesCacheAsync({
+              redisOverride: deps?.redisOverride,
+              sourceScope: "turso",
+            }),
             invalidateHomeRecentlyAddedCacheAsync({
               redisOverride: deps?.redisOverride,
               sourceScope: "turso",
@@ -683,9 +692,11 @@ export async function handleDeleteCatalogAnime(
             archived: true,
             cacheInvalidation: {
               catalogIndex,
+              catalogEpisodes,
+              homeEpisodes,
               homeRecentlyAdded: homeRecent,
               sitemap,
-              ok: catalogIndex.ok && homeRecent.ok && sitemap.ok,
+              ok: catalogIndex.ok && catalogEpisodes.ok && homeEpisodes.ok && homeRecent.ok && sitemap.ok,
             },
             adminId,
           });
