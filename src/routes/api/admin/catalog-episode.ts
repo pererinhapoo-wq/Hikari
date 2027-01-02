@@ -249,46 +249,7 @@ export async function handlePostCatalogEpisode(
     failurePhase = "admin_database_connection";
     const sql = await (deps?.getSql ?? getHikariAdminSql)();
 
-    // Persistência autoritativa do escopo no HIKARI EPISODE STORAGE.
-    // Nunca faz fallback silencioso para DATABASE_URL quando a nova variável estiver ausente.
-    failurePhase = "episode_storage_transaction";
-    const episodeDbResult = await (deps?.withEpisodeTransaction ?? withEpisodeTransaction)(
-      async (epTx) =>
-        upsertEpisodeMetadataInEpisodeDb(epTx, {
-          id: data.id,
-          animeId: data.animeId,
-          animeTitle: data.animeTitle ?? null,
-          seasonNumber: data.seasonNumber,
-          number: data.number,
-          ...(data.audio !== undefined ? { audio: data.audio } : {}),
-          ...(hasHikariPlayerField
-            ? {
-                hikariPlayerEpisodeId: hikariPlayerValidation.value,
-                explicitClearHikariPlayerEpisodeId: hasExplicitHikariClear,
-              }
-            : {}),
-          ...(data.thumbnail !== undefined
-            ? {
-                thumbnail: data.thumbnail,
-                explicitClearThumbnail: hasExplicitThumbnailClear,
-              }
-            : hasExplicitThumbnailClear
-              ? {
-                  thumbnail: null,
-                  explicitClearThumbnail: true,
-                }
-              : {}),
-        }),
-    );
-    const authoritativeRow = episodeDbResult.row;
-    const hasNonScopedVideoWrite = Boolean(
-      data.replaceSources ||
-        data.videoUrl?.trim() ||
-        data.videoUrl2?.trim() ||
-        data.videoUrl3?.trim() ||
-        data.videoUrl4?.trim() ||
-        data.videoUrl5?.trim(),
-    );
+    // PostgreSQL Admin é a única fonte de verdade para episódio, publicação e ID do player.
 
     let txOutcome;
     try {
@@ -943,7 +904,7 @@ export async function handlePostCatalogEpisode(
              ELSE "catalog_episode"."publishedAt"
            END,
            "updatedAt" = CURRENT_TIMESTAMP
-         RETURNING "id", "thumbnail", "published", "publishedAt", "createdAt", "hikari_player_episode_id" AS "hikariPlayerEpisodeId", "audio", "opening_start_seconds" AS "openingStartSeconds", "opening_end_seconds" AS "openingEndSeconds", "badge_lancamento" AS "badgeLancamento", "badge_novo" AS "badgeNovo", "badge_final" AS "badgeFinal", "authorId";`,
+         RETURNING "id", "animeId", "seasonNumber", "number", "thumbnail", "published", "publishedAt", "createdAt", "hikari_player_episode_id" AS "hikariPlayerEpisodeId", "audio", "opening_start_seconds" AS "openingStartSeconds", "opening_end_seconds" AS "openingEndSeconds", "badge_lancamento" AS "badgeLancamento", "badge_novo" AS "badgeNovo", "badge_final" AS "badgeFinal", "authorId";`,
         [
           canonicalId,
           canonicalAnimeId,
@@ -1015,55 +976,8 @@ export async function handlePostCatalogEpisode(
       };
       });
     } catch (coreErr) {
-      if (
-        coreErr instanceof SourceValidationError ||
-        coreErr instanceof EpisodeHttpError
-      ) {
-        throw coreErr;
-      }
-      // Se a operação envolve apenas campos do escopo do novo Neon e o Neon antigo estiver indisponível,
-      // confirma com transparência a gravação já efetivada no novo banco sem simular escrita no CORE.
-      if (!hasNonScopedVideoWrite && data.published !== true) {
-        console.warn(
-          "[api/admin/catalog-episode] CORE indisponível após gravação confirmada no novo Neon:",
-          coreErr instanceof Error ? coreErr.message : String(coreErr),
-        );
-        return Response.json({
-          ok: true,
-          episodeDbConfirmed: true,
-          coreConfirmed: false,
-          coreUnavailable: true,
-          thumbnail: authoritativeRow.thumbnail,
-          published: false,
-          hikariPlayerEpisodeId: authoritativeRow.hikariPlayerEpisodeId,
-          audio: authoritativeRow.audio,
-          episodeId: authoritativeRow.id,
-          canonicalId: authoritativeRow.id,
-          animeId: authoritativeRow.animeId,
-          reconciled: authoritativeRow.id !== data.id,
-          previousId: data.id,
-          adminId,
-          warnings: episodeDbResult.warnings,
-        });
-      }
-      console.error(
-        "[api/admin/catalog-episode] Novo Neon confirmou metadados, mas CORE falhou ao salvar fontes/publicação:",
-        coreErr instanceof Error ? coreErr.message : String(coreErr),
-      );
-      return Response.json(
-        {
-          ok: false,
-          episodeDbConfirmed: true,
-          coreConfirmed: false,
-          error:
-            "Metadados gravados no novo Neon, mas o banco principal do catálogo está indisponível para salvar fontes/publicação.",
-          code: "CORE_UNAVAILABLE_AFTER_EPISODE_DB_COMMIT",
-          episodeId: authoritativeRow.id,
-          hikariPlayerEpisodeId: authoritativeRow.hikariPlayerEpisodeId,
-          thumbnail: authoritativeRow.thumbnail,
-        },
-        { status: 503 },
-      );
+      // Sem commit no PostgreSQL Admin, nada foi publicado. Nunca confirmar sucesso parcial.
+      throw coreErr;
     }
 
     const {
@@ -1114,6 +1028,14 @@ export async function handlePostCatalogEpisode(
           final: savedRow.badgeFinal,
         })
       : badgesPatch.recentBadges;
+
+    const authoritativeRow = {
+      id: savedRow?.id ?? effectiveId,
+      animeId: savedRow?.animeId ?? canonicalAnimeId,
+      thumbnail: finalThumbnail,
+      hikariPlayerEpisodeId: finalHikariPlayerEpisodeId,
+      audio: finalAudio,
+    };
 
     // Fallback fail-open pós-commit: se houver ID válido do Hikari Player
     // e nenhuma thumbnail definida/existente/limpa manualmente, tenta recuperar `poster_url`.
@@ -1305,7 +1227,6 @@ export async function handlePostCatalogEpisode(
       adminId,
       notifiedFollowers: false,
       warnings: [
-        ...episodeDbResult.warnings,
         ...(isFirstTimePublished
           ? [
               "Notificações não enviadas: o fluxo de publicação ainda não aciona o dispatcher. O armazenamento de notificações já pertence ao OPERATIONS, mas a seleção dos destinatários ainda depende de dados de público e identidade que precisam ser lidos das bases específicas antes de ativar o envio.",
