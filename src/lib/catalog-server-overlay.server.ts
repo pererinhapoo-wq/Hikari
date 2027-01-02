@@ -1,6 +1,5 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
-import { getCoreCatalogSql, isCoreCatalogDatabaseConfigured } from "@/lib/catalog-db";
-import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+import { getHikariAdminSql, isHikariAdminDatabaseEnabled } from "@/lib/hikari-admin-db.server";
 import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
@@ -290,6 +289,14 @@ export async function loadCatalogIndex(options?: {
     now - cachedCatalogIndex.timestamp < CATALOG_INDEX_TTL_MS
       ? cachedCatalogIndex
       : null;
+  if (!sqlOverride && activeSource === "neon" && l1Snapshot) {
+    emitCacheDiagnostic({
+      domain: "catalog_index",
+      event: "l1_hit",
+      count: l1Snapshot.data.byId.size,
+    });
+    return l1Snapshot.data;
+  }
   const l1RequestEpoch = catalogIndexCacheEpoch;
   const l1VisEpoch = currentVisEpoch;
   let prefetchedRedisMiss: Extract<
@@ -400,7 +407,7 @@ export async function loadCatalogIndex(options?: {
   const currentFlight = (async (): Promise<CatalogIndex | null> => {
     const startMs = performance.now();
     try {
-      const redisRead = sqlOverride
+      const redisRead = sqlOverride || activeSource === "neon"
         ? null
         : prefetchedRedisMiss ??
           (await getRedisCatalogIndexWithFence({
@@ -447,10 +454,10 @@ export async function loadCatalogIndex(options?: {
       let usedTursoSchemaFallback = false;
 
       const queryNeonCatalogIndexRows = async () => {
-        if (!sqlOverride && !isCoreCatalogDatabaseConfigured()) {
+        if (!sqlOverride && !isHikariAdminDatabaseEnabled()) {
           return [];
         }
-        const sql = sqlOverride ?? (await getCoreCatalogSql());
+        const sql = sqlOverride ?? (await getHikariAdminSql());
         const buildCatalogIndexQuery = (
           includeOriginCols: boolean,
           includeShowInRecent: boolean,
@@ -1325,7 +1332,7 @@ export async function applyDbCatalogOverlayToHome(
   const top = enrichList(catalog.top);
   const resolvedSeasonCode = catalog.seasonCode ?? currentAnimeSeason().season;
   const season = mergeCurrentSeasonDbItems(
-    enrichList(catalog.season, false),
+    enrichList(catalog.season),
     resolvedSeasonCode,
     catalog.seasonYear,
     { index, visCtx },

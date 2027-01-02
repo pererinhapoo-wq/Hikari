@@ -1,3 +1,5 @@
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+
 const CATALOG_COVER_FOLDER = "hikari/catalog/anime/covers";
 const CATALOG_BANNER_FOLDER = "hikari/catalog/anime/banners";
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
