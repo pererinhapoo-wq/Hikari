@@ -1,5 +1,6 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getCoreCatalogSql, isCoreCatalogDatabaseConfigured } from "@/lib/catalog-db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
@@ -1327,7 +1328,108 @@ export async function applyDbCatalogOverlayToHome(
   };
 }
 
-export async function buildLocalAnimeFromDb(
+export async function resolveAdminLocalAnimeCandidateFromCore(
+  coreSql: Sql,
+  localAnimeId: string,
+): Promise<Awaited<ReturnType<typeof resolveAnimeCandidateIdsFromDb>> | null> {
+  if (!localAnimeId.startsWith("local-")) return null;
+
+  try {
+    // O Admin permanece como fonte de escrita. Esta consulta é somente leitura:
+    // usa a identidade externa publicada para localizar o registro correspondente no CORE,
+    // sem copiar nem modificar dados entre bancos.
+    const adminSql = await getHikariAdminSql();
+    const adminRows = await adminSql.query<{
+      id: string;
+      title: string;
+      titleRomaji: string | null;
+      titleEnglish: string | null;
+      titleNative: string | null;
+      anilistId: number | null;
+      malId: number | null;
+      kitsuId: number | null;
+      format: string | null;
+      year: number | null;
+      hidden: boolean;
+      duplicate_of_id: string | null;
+    }>(
+      `SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative",
+              "anilistId", "malId", "kitsuId", "format", "year",
+              "hidden", "duplicate_of_id"
+       FROM "catalog_anime"
+       WHERE "id" = $1 AND "archived_at" IS NULL
+       LIMIT 1;`,
+      [localAnimeId],
+    );
+    const adminAnime = adminRows[0];
+    if (!adminAnime || adminAnime.hidden) return null;
+
+    const hasExternalIdentity = Boolean(
+      adminAnime.anilistId || adminAnime.malId || adminAnime.kitsuId,
+    );
+    if (!hasExternalIdentity) return null;
+
+    const identity = {
+      id: localAnimeId,
+      title: adminAnime.title,
+      titleRomaji: adminAnime.titleRomaji,
+      titleEnglish: adminAnime.titleEnglish,
+      titleNative: adminAnime.titleNative,
+      anilistId: adminAnime.anilistId,
+      malId: adminAnime.malId,
+      kitsuId: adminAnime.kitsuId,
+      format: adminAnime.format,
+      year: adminAnime.year,
+      duplicateOfId: adminAnime.duplicate_of_id,
+      isDubbed: inferIsDubbedFromTitles({
+        id: localAnimeId,
+        title: adminAnime.title,
+        titleRomaji: adminAnime.titleRomaji,
+        titleEnglish: adminAnime.titleEnglish,
+        titleNative: adminAnime.titleNative,
+        duplicateOfId: adminAnime.duplicate_of_id,
+      }),
+    };
+
+    const preferredIds = [
+      adminAnime.anilistId ? `anilist-${adminAnime.anilistId}` : null,
+      adminAnime.malId ? `mal-${adminAnime.malId}` : null,
+      adminAnime.kitsuId ? `kitsu-${adminAnime.kitsuId}` : null,
+    ].filter((value): value is string => Boolean(value));
+
+    for (const preferredId of preferredIds) {
+      const match = await findCanonicalCatalogAnime(
+        coreSql,
+        { ...identity, id: preferredId },
+        { includeUserSnapshotFallback: false },
+      );
+      if (!match.canonicalId || !match.row || match.ambiguous) continue;
+
+      return {
+        canonicalId: match.canonicalId,
+        candidateIds: Array.from(
+          new Set([
+            localAnimeId,
+            match.canonicalId,
+            ...match.aliasIds,
+            ...preferredIds,
+          ]),
+        ),
+        resolvedFromAliasId: localAnimeId,
+        row: match.row,
+      };
+    }
+  } catch (error) {
+    console.warn(
+      "[catalog-overlay] Não foi possível resolver ID local pelo PostgreSQL Admin:",
+      error instanceof Error ? error.message : error,
+    );
+  }
+
+  return null;
+}
+
+async function buildLocalAnimeFromDb(
   animeId: string,
   options?: {
     includeBlocked?: boolean;
@@ -1397,6 +1499,15 @@ export async function buildLocalAnimeFromDb(
     }
     const sql = options?.sqlOverride ?? (await getCoreCatalogSql());
     let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
+    if (!candidateLookup.row && animeId.startsWith("local-")) {
+      const adminIdentityMatch = await resolveAdminLocalAnimeCandidateFromCore(
+        sql,
+        animeId,
+      );
+      if (adminIdentityMatch) {
+        candidateLookup = adminIdentityMatch;
+      }
+    }
     if (!candidateLookup.row) {
       const refIds = extractOverlayExternalIds(animeId, null);
       if (
