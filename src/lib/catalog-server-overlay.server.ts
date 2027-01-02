@@ -1332,7 +1332,7 @@ export async function applyDbCatalogOverlayToHome(
   const top = enrichList(catalog.top);
   const resolvedSeasonCode = catalog.seasonCode ?? currentAnimeSeason().season;
   const season = mergeCurrentSeasonDbItems(
-    enrichList(catalog.season, false),
+    enrichList(catalog.season),
     resolvedSeasonCode,
     catalog.seasonYear,
     { index, visCtx },
