@@ -67,10 +67,7 @@ async function inspectPostgresStructuredReferences(
        ON t.table_schema = c.table_schema AND t.table_name = c.table_name
      WHERE c.table_schema = 'public'
        AND t.table_type = 'BASE TABLE'
-       AND (
-         c.data_type IN ('json', 'jsonb')
-         OR c.column_name IN ('animeSnapshot', 'episode_history', 'metadata', 'payload')
-       )
+       AND c.column_name IN ('animeSnapshot', 'episode_history', 'metadata', 'payload')
      ORDER BY c.table_name, c.column_name`,
   );
   const patterns = identifiers.map((id) => `%${id}%`);
@@ -186,13 +183,23 @@ export const Route = createFileRoute("/api/admin/anime-identity-migration")({
             getCore2Sql(),
           ]);
 
-          const sourceEpisodeIds = await adminSql.query<{ id: string }>(
-            `SELECT "id" FROM "catalog_episode" WHERE "animeId" = $1 ORDER BY "seasonNumber", "number", "audio", "id"`,
+          const sourceEpisodes = await adminSql.query<{
+            id: string;
+            hikari_player_episode_id: string | null;
+          }>(
+            `SELECT "id", "hikari_player_episode_id"
+             FROM "catalog_episode"
+             WHERE "animeId" = $1
+             ORDER BY "seasonNumber", "number", "audio", "id"`,
             [oldId],
           );
-          const episodeIds = sourceEpisodeIds.map((row) => String(row.id)).filter(Boolean);
+          const episodeIds = sourceEpisodes.map((row) => String(row.id)).filter(Boolean);
+          const playerEpisodeIds = sourceEpisodes
+            .map((row) => String(row.hikari_player_episode_id ?? "").trim())
+            .filter(Boolean);
+          const episodeReferenceIds = [...new Set([...episodeIds, ...playerEpisodeIds])];
 
-          const identityTokens = [oldId, ...episodeIds];
+          const identityTokens = [oldId, ...episodeReferenceIds];
           const [
             adminRefs, profileRefs, commentsRefs, operationsRefs, core2Refs,
             adminEpisodeRefs, profileEpisodeRefs, commentsEpisodeRefs, operationsEpisodeRefs, core2EpisodeRefs,
@@ -204,11 +211,11 @@ export const Route = createFileRoute("/api/admin/anime-identity-migration")({
             inspectPostgresReferences(commentsSql, oldId),
             inspectPostgresReferences(operationsSql, oldId),
             inspectPostgresReferences(core2Sql, oldId),
-            inspectPostgresEpisodeReferences(adminSql, episodeIds),
-            inspectPostgresEpisodeReferences(profileSql, episodeIds),
-            inspectPostgresEpisodeReferences(commentsSql, episodeIds),
-            inspectPostgresEpisodeReferences(operationsSql, episodeIds),
-            inspectPostgresEpisodeReferences(core2Sql, episodeIds),
+            inspectPostgresEpisodeReferences(adminSql, episodeReferenceIds),
+            inspectPostgresEpisodeReferences(profileSql, episodeReferenceIds),
+            inspectPostgresEpisodeReferences(commentsSql, episodeReferenceIds),
+            inspectPostgresEpisodeReferences(operationsSql, episodeReferenceIds),
+            inspectPostgresEpisodeReferences(core2Sql, episodeReferenceIds),
             inspectPostgresStructuredReferences(adminSql, identityTokens),
             inspectPostgresStructuredReferences(profileSql, identityTokens),
             inspectPostgresStructuredReferences(commentsSql, identityTokens),
@@ -276,7 +283,8 @@ export const Route = createFileRoute("/api/admin/anime-identity-migration")({
             sourceAnime: sourceAnime[0] ?? null,
             targetAnime: targetAnime[0] ?? null,
             adminAliases: aliasRows,
-            sourceEpisodeIds,
+            sourceEpisodeIds: episodeIds,
+            sourcePlayerEpisodeIds: playerEpisodeIds,
             episodeReferences: {
               admin: adminEpisodeRefs,
               profile: profileEpisodeRefs,
@@ -309,7 +317,7 @@ export const Route = createFileRoute("/api/admin/anime-identity-migration")({
               core2: core2Refs.reduce((sum, item) => sum + item.count, 0),
               entities: entitiesRefs.reduce((sum, item) => sum + item.count, 0),
             },
-            note: "Prévia somente leitura. Inventaria animeId, episodeId/hikari_player_episode_id e ocorrências textuais em colunas JSON/JSONB ou snapshots nos cinco bancos, além do calendário e episódios do CORE2. Cache externo ainda exige validação específica antes de qualquer migração.",
+            note: "Prévia somente leitura. Inventaria animeId, episodeId/hikari_player_episode_id e ocorrências textuais nos campos nomeados de snapshots/metadata nos cinco bancos, além do calendário e episódios do CORE2. Cache externo ainda exige validação específica antes de qualquer migração.",
           });
         } catch (error) {
           if (error instanceof CrossSiteRequestError) {
