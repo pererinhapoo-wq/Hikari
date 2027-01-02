@@ -1,4 +1,5 @@
 import type { Sql } from "@/lib/db";
+import { getHikariAdminSql, isHikariAdminDatabaseEnabled } from "@/lib/hikari-admin-db.server";
 import {
   getCoreCatalogSql,
   isCoreCatalogDatabaseConfigured,
@@ -634,6 +635,37 @@ export async function queryHomeRecentlyAddedFromDb(
   }
 }
 
+async function resolveAdminShowInRecentState(): Promise<ShowInRecentAuthoritativeState> {
+  if (!isHikariAdminDatabaseEnabled()) {
+    throw new Error("HIKARI_ADMIN_DATABASE_URL não está habilitado para Recém-Adicionados.");
+  }
+  const adminSql = await getHikariAdminSql();
+  const rows = await adminSql.query<{ id: string; showInRecent: unknown }>(
+    `SELECT "id", "show_in_recent" AS "showInRecent"
+     FROM "catalog_anime"
+     WHERE "archived_at" IS NULL AND "show_in_recent" IS NOT NULL;`,
+  );
+  const enabledSet = new Set<string>();
+  const disabledSet = new Set<string>();
+  for (const row of rows) {
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    const value = row.showInRecent;
+    if (value === true || value === 1 || value === "1" || value === "true") {
+      enabledSet.add(id);
+    } else if (value === false || value === 0 || value === "0" || value === "false") {
+      disabledSet.add(id);
+    }
+  }
+  const enabledIds = Array.from(enabledSet).sort();
+  return {
+    enabledIds,
+    enabledSet,
+    disabledSet,
+    enabledIdsKey: enabledIds.join("\n"),
+  };
+}
+
 export async function executeGetHomeRecentlyAdded(options?: {
   sqlOverride?: Sql;
   redisOverride?: RedisEvalClient | null;
@@ -641,74 +673,29 @@ export async function executeGetHomeRecentlyAdded(options?: {
   episodeSqlOverride?: Sql;
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
-  const activeSource: CatalogReadSource = options?.sqlOverride
-    ? "neon"
-    : getConfiguredCatalogReadSource();
-
-  // Passo 1 obrigatório: consultar sempre o estado autoritativo no banco EPISODES
-  // antes de aceitar L1, L2/Redis, CORE CATALOG ou Turso.
-  const authRes = await resolveAuthoritativeShowInRecentState(
-    options?.episodeSqlOverride,
-  );
-  if (!authRes.ok) {
-    if (!options?.bypassCache) {
-      const currentVisEpoch = getSharedPublicVisibilityEpoch();
-      const staleL1 = cachedHomeRecentlyAddedResultBySource.get(activeSource);
-      if (
-        staleL1 &&
-        staleL1.visEpoch === currentVisEpoch &&
-        staleL1.data.status !== "error"
-      ) {
-        emitCacheDiagnostic({
-          domain: "home_recently_added",
-          event: "l1_hit",
-          status:
-            authRes.result.status === "error" && authRes.result.errorCode
-              ? `stale_fallback_${authRes.result.errorCode}`
-              : "stale_fallback_episode_db_error",
-        });
-        return staleL1.data;
-      }
-
-      try {
-        const redisRead = await getRedisHomeRecentlyAddedWithFence(
-          options?.redisOverride,
-          activeSource,
-        );
-        if (redisRead.status === "hit" && redisRead.data) {
-          const visCtx = await resolveSafePublicVisibilityContext(
-            options?.sqlOverride,
-            options?.redisOverride,
-            activeSource,
-          );
-          const filtered = applyPublicVisibilityFilter(redisRead.data.items, visCtx);
-          emitCacheDiagnostic({
-            domain: "home_recently_added",
-            event: "l2_hit",
-            status:
-              authRes.result.status === "error" && authRes.result.errorCode
-                ? `stale_fallback_${authRes.result.errorCode}`
-                : "stale_fallback_episode_db_error",
-          });
-          return filtered.length === redisRead.data.items.length
-            ? {
-                status: redisRead.data.status,
-                items: redisRead.data.items,
-                total: redisRead.data.total,
-              }
-            : {
-                status: filtered.length > 0 ? "success" : "empty",
-                items: filtered,
-                total: filtered.length,
-              };
-        }
-      } catch {
-        // Falha no cache L2 durante indisponibilidade do Episode DB mantém fail-closed abaixo.
-      }
+  // A seleção é controlada exclusivamente pelo PostgreSQL administrativo.
+  // Overrides de Episode Storage permanecem apenas para testes legados.
+  const activeSource: CatalogReadSource = "neon";
+  let catalogSqlOverride = options?.sqlOverride;
+  let authState: ShowInRecentAuthoritativeState;
+  try {
+    if (options?.episodeSqlOverride) {
+      const legacyAuth = await resolveAuthoritativeShowInRecentState(options.episodeSqlOverride);
+      if (!legacyAuth.ok) return legacyAuth.result;
+      authState = legacyAuth.state;
+    } else {
+      catalogSqlOverride = catalogSqlOverride ?? (await getHikariAdminSql());
+      authState = await resolveAdminShowInRecentState();
     }
-    return authRes.result;
+  } catch (error) {
+    return {
+      status: "error",
+      items: [],
+      total: 0,
+      errorCode: "ADMIN_RECENT_STATE_ERROR",
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
-  const authState = authRes.state;
   if (authState.enabledIds.length === 0) {
     return {
       status: "empty",
@@ -719,7 +706,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
 
 
   if (options?.bypassCache) {
-    if (activeSource === "turso") {
+    if (false) {
       const dbStart = performance.now();
       try {
         const { getTursoHomeRecentlyAdded } = await import(
@@ -752,7 +739,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       }
     }
     return queryHomeRecentlyAddedFromDb(
-      options.sqlOverride,
+      catalogSqlOverride,
       undefined,
       options.redisOverride,
       options.episodeSqlOverride,
@@ -808,7 +795,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       }
     } else {
       const visCtx = await resolveSafePublicVisibilityContext(
-        options.sqlOverride,
+        catalogSqlOverride,
         options.redisOverride,
         activeSource,
       );
@@ -857,7 +844,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
         redisRead.data.enabledIdsKey === authState.enabledIdsKey
       ) {
         const visCtx = await resolveSafePublicVisibilityContext(
-          options?.sqlOverride,
+          catalogSqlOverride,
           options?.redisOverride,
           activeSource,
         );
@@ -904,14 +891,14 @@ export async function executeGetHomeRecentlyAdded(options?: {
       });
 
       const visCtx = await resolveSafePublicVisibilityContext(
-        options?.sqlOverride,
+        catalogSqlOverride,
         options?.redisOverride,
         activeSource,
       );
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeRecentlyAddedResult;
-      if (activeSource === "turso") {
+      if (false) {
         const dbStart = performance.now();
         try {
           const { getTursoHomeRecentlyAdded } = await import(
@@ -941,7 +928,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
         }
       } else {
         result = await queryHomeRecentlyAddedFromDb(
-          options?.sqlOverride,
+          catalogSqlOverride,
           visCtx,
           options?.redisOverride,
           options?.episodeSqlOverride,
