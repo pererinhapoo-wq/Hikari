@@ -3680,7 +3680,7 @@ function AnimePageContent({
       <section className="relative z-20 -mx-4 sm:-mx-6">
         <div
           key={`banner-${anime.id}`}
-          className="relative max-sm:h-[22rem] max-sm:min-[380px]:h-[24rem] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden"
+          className="relative max-sm:aspect-[11/8] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden"
         >
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#151126] via-[#0d0b18] to-bg" />
           {shouldRenderDesktopCoverBlur ? (
