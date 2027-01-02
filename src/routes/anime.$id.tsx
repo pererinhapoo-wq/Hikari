@@ -3680,7 +3680,7 @@ function AnimePageContent({
       <section className="relative z-20 -mx-4 sm:-mx-6">
         <div
           key={`banner-${anime.id}`}
-          className="relative h-[310px] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden"
+          className="relative h-[400px] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden"
         >
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#151126] via-[#0d0b18] to-bg" />
           {shouldRenderDesktopCoverBlur ? (
@@ -3764,7 +3764,7 @@ function AnimePageContent({
                     activeMobileBannerState?.initialObjectPosition ?? "50% 24%",
                 }}
                 className={cn(
-                  "size-full object-cover object-center max-sm:!object-center sm:!object-center transition-[object-position,opacity] duration-500",
+                  "size-full object-cover object-center max-sm:!object-[50%_40%] sm:!object-center transition-[object-position,opacity] duration-500",
                   !effectiveMobileSourceUrl && "max-sm:hidden",
                   !validDesktopBannerUrl && "sm:hidden",
                 )}
@@ -3773,13 +3773,13 @@ function AnimePageContent({
           ) : null}
 
           {/* Sombra superior suave para contraste */}
-          <div className="pointer-events-none absolute inset-x-0 top-0 max-sm:h-12 sm:h-28 bg-gradient-to-b from-black/60 via-black/20 to-transparent sm:from-black/50 sm:via-black/15" />
+          <div className="pointer-events-none absolute inset-x-0 top-0 max-sm:h-20 sm:h-28 bg-gradient-to-b from-black/60 via-black/20 to-transparent sm:from-black/50 sm:via-black/15" />
 
           {/* Vinheta lateral sutil */}
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-bg/15 via-transparent to-bg/10" />
 
           {/* Degradê inferior suave integrando com o fundo dark da página */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 max-sm:h-16 sm:h-36 max-sm:bg-[linear-gradient(to_top,var(--color-bg)_0%,color-mix(in_srgb,var(--color-bg)_88%,transparent)_24%,color-mix(in_srgb,var(--color-bg)_44%,transparent)_60%,transparent_100%)] sm:bg-gradient-to-t sm:from-bg sm:via-bg/25 sm:to-transparent" />
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 max-sm:h-40 sm:h-36 max-sm:bg-[linear-gradient(to_top,var(--color-bg)_0%,color-mix(in_srgb,var(--color-bg)_88%,transparent)_24%,color-mix(in_srgb,var(--color-bg)_44%,transparent)_60%,transparent_100%)] sm:bg-gradient-to-t sm:from-bg sm:via-bg/25 sm:to-transparent" />
         </div>
 
         <div className="relative z-10 max-sm:-mt-40 max-sm:min-[380px]:-mt-44 sm:-mt-28 md:-mt-32 px-4 sm:px-6">
