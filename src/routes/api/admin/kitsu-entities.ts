@@ -3,6 +3,12 @@ import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { KitsuApiClient, sanitizeKitsuErrorMessage } from "@/lib/kitsu-import/kitsu-client.server";
+import {
+  getOrFetchKitsuEntityBundle,
+  KitsuApiGateBusyError,
+  KitsuAnimeNotFoundError,
+  KitsuIncompleteRelationsError,
+} from "@/lib/kitsu-import/kitsu-entity-cache.server";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
 import { buildKitsuEntityStatements } from "@/lib/kitsu-import/importer.server";
 import { getTursoEntitiesClient } from "@/lib/turso-entities";
@@ -35,8 +41,7 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
             }, { status: 400 });
           }
 
-          // Nunca associar entidades apenas com um ID recebido do navegador:
-          // confirmar que o UUID existe no PostgreSQL Admin e pertence ao Kitsu ID informado.
+          // O UUID precisa existir no PostgreSQL Admin e pertencer ao Kitsu ID informado.
           const adminSql = await getHikariAdminSql();
           const [adminAnime] = await adminSql.query<{ id: string }>(
             `SELECT "id" FROM "catalog_anime"
@@ -64,31 +69,35 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
             }, { status: 503 });
           }
 
-          const kitsu = new KitsuApiClient();
-          const anime = await kitsu.fetchAnimeById(kitsuId);
-          if (!anime.item) {
-            return Response.json({ error: "Anime não encontrado no Kitsu." }, { status: 404 });
-          }
+          // Cache persistente no PostgreSQL Admin. O gate global evita rajadas
+          // de imports simultâneos em diferentes instâncias do Cloudflare Worker.
+          const { payload, cacheHit } = await getOrFetchKitsuEntityBundle(kitsuId, async () => {
+            const kitsu = new KitsuApiClient();
+            // Sequencial para respeitar o intervalo do cliente e não abrir quatro
+            // rajadas paralelas contra a API externa.
+            const anime = await kitsu.fetchAnimeById(kitsuId);
+            if (!anime.item) throw new KitsuAnimeNotFoundError();
 
-          const [characters, staff, productions] = await Promise.all([
-            kitsu.fetchAnimeCharacters(kitsuId),
-            kitsu.fetchAnimeStaff(kitsuId),
-            kitsu.fetchAnimeProductions(kitsuId),
-          ]);
-          const relations = [
-            ["personagens/dubladores", characters],
-            ["equipe técnica", staff],
-            ["estúdios/produtoras", productions],
-          ] as const;
-          const incomplete = relations
-            .filter(([, result]) => result.truncated || result.incompleteResponse || result.maxPagesReachedWithoutEndConfirmation)
-            .map(([label]) => label);
-          if (incomplete.length > 0) {
-            return Response.json({
-              error: "O Kitsu retornou relações incompletas. Nenhuma entidade foi gravada; tente novamente.",
-              incomplete,
-            }, { status: 502 });
-          }
+            const characters = await kitsu.fetchAnimeCharacters(kitsuId);
+            const staff = await kitsu.fetchAnimeStaff(kitsuId);
+            const productions = await kitsu.fetchAnimeProductions(kitsuId);
+            const relations = [
+              ["personagens/dubladores", characters],
+              ["equipe técnica", staff],
+              ["estúdios/produtoras", productions],
+            ] as const;
+            const incomplete = relations
+              .filter(([, result]) => result.truncated || result.incompleteResponse || result.maxPagesReachedWithoutEndConfirmation)
+              .map(([label]) => label);
+            if (incomplete.length > 0) throw new KitsuIncompleteRelationsError(incomplete);
+
+            return { anime, characters, staff, productions };
+          });
+
+          const anime = payload.anime as Awaited<ReturnType<KitsuApiClient["fetchAnimeById"]>>;
+          const characters = payload.characters as Awaited<ReturnType<KitsuApiClient["fetchAnimeCharacters"]>>;
+          const staff = payload.staff as Awaited<ReturnType<KitsuApiClient["fetchAnimeStaff"]>>;
+          const productions = payload.productions as Awaited<ReturnType<KitsuApiClient["fetchAnimeProductions"]>>;
 
           const bundle = mapKitsuAnimeBundle({
             anime: anime.item,
@@ -101,30 +110,22 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
             productionsIncluded: productions.included,
             episodesData: [],
           });
-          // Todas as relações devem apontar para o ID efetivamente salvo no catálogo Admin.
+          // Todas as relações apontam para o UUID efetivamente salvo no Admin.
           bundle.animeCharacters = bundle.animeCharacters.map((relation) => ({ ...relation, animeId }));
           bundle.voiceActors = bundle.voiceActors.map((relation) => ({ ...relation, animeId }));
           bundle.animeStudios = bundle.animeStudios.map((relation) => ({ ...relation, animeId }));
           bundle.animeCompanies = bundle.animeCompanies.map((relation) => ({ ...relation, animeId }));
           bundle.staff = bundle.staff.map((relation) => ({ ...relation, animeId }));
           const statements = buildKitsuEntityStatements(bundle);
-          if (statements.length === 0) {
-            return Response.json({
-              ok: true,
-              kitsuId,
-              counts: { characters: 0, voiceActors: 0, people: 0, studios: 0, companies: 0, staff: 0 },
-              warnings: bundle.warnings,
-            });
+          if (statements.length > 0) {
+            // Um único batch transacional evita subrequests por entidade no Workers Free.
+            await client.batch(statements, "write");
           }
-
-          // Envia todas as relações em um único batch transacional HTTP.
-          // Executar tx.execute() em loop gera uma subrequest por entidade e
-          // ultrapassa o limite de 50 subrequests do Workers Free.
-          await client.batch(statements, "write");
 
           return Response.json({
             ok: true,
             kitsuId,
+            cache: cacheHit ? "hit" : "miss",
             counts: {
               characters: bundle.characters.length,
               voiceActors: bundle.voiceActors.length,
@@ -141,6 +142,15 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
           }
           if (error instanceof AdminGuardError) {
             return Response.json({ error: error.message }, { status: error.status });
+          }
+          if (error instanceof KitsuApiGateBusyError) {
+            return Response.json({ error: error.message, code: "KITSU_IMPORT_BUSY" }, { status: 503 });
+          }
+          if (error instanceof KitsuAnimeNotFoundError) {
+            return Response.json({ error: error.message }, { status: 404 });
+          }
+          if (error instanceof KitsuIncompleteRelationsError) {
+            return Response.json({ error: error.message, incomplete: error.incomplete }, { status: 502 });
           }
           console.error("[api/admin/kitsu-entities] Erro:", error);
           return Response.json({
