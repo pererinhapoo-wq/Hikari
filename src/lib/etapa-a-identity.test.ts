@@ -613,4 +613,47 @@ describe("Hikari Etapa A — Anime Identity & Duplication Prevention Suite", () 
     // não possuem chave confiável para correlação e não devem ser mescladas cegamente para evitar contaminação de obras distintas.
     // A solução segura adotada é o cliente atribuir ou reter um ID local persistente determinístico (ex.: local-<UUID>).
   });
+  it("Teste 22 — Importação Kitsu: mantém UUID Hikari e bloqueia reutilização por AniList/MAL legado", async () => {
+    const sql = await getSql();
+    const legacyId = "kitsu-uuid-regression-legacy";
+    const anilistId = 9900021;
+    const malId = 9900021;
+    const kitsuId = 9900022;
+    const hikariId = "123e4567-e89b-42d3-a456-426614174001";
+
+    await executeAdminUpsertCatalogAnime({
+      id: legacyId,
+      title: "Kitsu UUID Regression Anime",
+      format: "TV",
+      year: 2026,
+      anilistId,
+      malId,
+    });
+
+    await assert.rejects(
+      () =>
+        executeAdminUpsertCatalogAnime({
+          id: hikariId,
+          kitsuCatalogImport: true,
+          title: "Kitsu UUID Regression Anime",
+          format: "TV",
+          year: 2026,
+          anilistId,
+          malId,
+          kitsuId,
+        }),
+      (error: unknown) =>
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ANIME_IDENTITY_CONFLICT",
+    );
+
+    const rows = await sql`
+      SELECT "id", "kitsuId"
+      FROM "catalog_anime"
+      WHERE "id" = ${hikariId} OR "kitsuId" = ${kitsuId}
+    `;
+    assert.equal(rows.length, 0, "Importação conflitante não deve criar registro nem transferir a identidade legada.");
+  });
+
 });
