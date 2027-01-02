@@ -10393,10 +10393,9 @@ export async function executeBrowseCatalog(
   const visibleItems = filterPublicAnimes(result.items, visCtx);
 
   try {
-    const {
-      appendCurrentSeasonDbItems,
-      applyDbCatalogOverlayToSlimList,
-    } = await import("@/lib/catalog-server-overlay.server");
+    const { applyDbCatalogOverlayToSlimList } = await import(
+      "@/lib/catalog-server-overlay.server"
+    );
     let overlaid = await applyDbCatalogOverlayToSlimList(visibleItems, {
       visCtx,
       redisOverride: options?.redisOverride,
