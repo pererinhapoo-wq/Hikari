@@ -6460,7 +6460,11 @@ export const fetchHomeCatalog =
         );
         const overlaid = await applyDbCatalogOverlayToHome(
           { ...catalog, todaySchedule: [] },
-          { visCtx: sharedVisCtx, includeUnmatched: true },
+          {
+            visCtx: sharedVisCtx,
+            includeUnmatched: true,
+            excludeMatched: true,
+          },
         );
         emitCacheDiagnostic({
           domain: "home",
@@ -6484,12 +6488,14 @@ export const fetchHomeCatalog =
                 heroItems: await applyDbCatalogOverlayToSlimList(heroItems, {
                   visCtx: sharedVisCtx,
                   includeUnmatched: true,
+                  excludeMatched: true,
                 }),
               }
             : {}),
           emAltaItems: await applyDbCatalogOverlayToSlimList(emAltaItems, {
             visCtx: sharedVisCtx,
             includeUnmatched: true,
+            excludeMatched: true,
           }),
         };
       } catch (err) {
@@ -7337,6 +7343,7 @@ export async function executeSearchCatalog(
       visCtx,
       redisOverride: options?.redisOverride,
       includeUnmatched: true,
+      excludeMatched: true,
     });
     const finalItems = sortByHasEpisodeFirst(overlaid);
     emitCacheDiagnostic({
@@ -10393,6 +10400,7 @@ export async function executeBrowseCatalog(
       visCtx,
       redisOverride: options?.redisOverride,
       includeUnmatched: true,
+      excludeMatched: true,
     });
     if (data.section === "season") {
       if (page === 1 && !genre) {
