@@ -46,7 +46,6 @@ import {
 import { invalidateAnimeSearchCache } from "@/lib/search-client-cache";
 import { normalizeSearchResult } from "@/lib/search-result-normalization";
 import { selectRecentKitsuTrending } from "@/lib/home-kitsu-trending";
-import { fetchKitsuPublicJson } from "@/lib/kitsu-import/kitsu-public-cache.server";
 
 import {
   getEmergencyFallbackCatalog,
@@ -151,6 +150,10 @@ const loadPublicVisibilityServer = createServerOnlyFn(() =>
 
 const loadHomeEpisodesServer = createServerOnlyFn(() =>
   import("@/lib/home-episodes"),
+);
+
+const loadKitsuPublicCacheServer = createServerOnlyFn(() =>
+  import("@/lib/kitsu-import/kitsu-public-cache.server"),
 );
 
 const loadAniListProxyServer = createServerOnlyFn(() =>
@@ -6087,6 +6090,7 @@ async function _fetchHomeFromJikan(): Promise<HomeCatalog> {
 }
 
 async function kitsuFetch<T>(path: string): Promise<T> {
+  const { fetchKitsuPublicJson } = await loadKitsuPublicCacheServer();
   return fetchKitsuPublicJson<T>(path);
 }
 
