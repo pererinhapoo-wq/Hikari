@@ -130,7 +130,7 @@ test("validateAdminTargetEnv bloqueia colisão com TODOS os outros bancos do Hik
   assert.deepEqual(ok.comparedGuards, ISOLATED_ADMIN_GUARD_VARS);
 });
 
-test("migrations/admin/ cria exatamente as 11 tabelas, extensão pg_trgm, trigger anti-ciclo e constraints de forma idempotente", async () => {
+test("migrations/admin/ cria as 11 tabelas-base e as tabelas auxiliares Kitsu, extensão pg_trgm, trigger anti-ciclo e constraints de forma idempotente", async () => {
   const pg = new PGlite({ extensions: { pg_trgm } });
   await pg.waitReady;
   try {
@@ -153,6 +153,7 @@ test("migrations/admin/ cria exatamente as 11 tabelas, extensão pg_trgm, trigge
       "0005_catalog_anime_recent_badges.sql",
       "0006_admin_reports.sql",
       "0007_feedback.sql",
+      "0008_kitsu_entity_cache.sql",
     ]);
 
     const applyFirst = await runBootstrapAdminDb({
@@ -175,6 +176,7 @@ test("migrations/admin/ cria exatamente as 11 tabelas, extensão pg_trgm, trigge
       "0005_catalog_anime_recent_badges.sql",
       "0006_admin_reports.sql",
       "0007_feedback.sql",
+      "0008_kitsu_entity_cache.sql",
     ]);
 
     // Apenas as 11 tabelas administrativas + _admin_migrations (sem tabelas de auth/social/calendário)
@@ -184,7 +186,12 @@ test("migrations/admin/ cria exatamente as 11 tabelas, extensão pg_trgm, trigge
     const tableNames = tablesRes.rows.map((r) => r.table_name);
     assert.deepEqual(
       tableNames,
-      [...ADMIN_REQUIRED_TABLES, ADMIN_MIGRATIONS_TABLE].sort(),
+      [
+        ...ADMIN_REQUIRED_TABLES,
+        "admin_kitsu_entity_cache",
+        "admin_kitsu_api_gate",
+        ADMIN_MIGRATIONS_TABLE,
+      ].sort(),
     );
 
     // Conferir todas as colunas exigidas nas tabelas administrativas
