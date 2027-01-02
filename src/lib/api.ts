@@ -156,6 +156,10 @@ const loadKitsuPublicCacheServer = createServerOnlyFn(() =>
   import("@/lib/kitsu-import/kitsu-public-cache.server"),
 );
 
+const loadCatalogImageKitServer = createServerOnlyFn(() =>
+  import("@/lib/storage/catalog-imagekit.server"),
+);
+
 const loadAniListProxyServer = createServerOnlyFn(() =>
   import("@/routes/api-anilist"),
 );
@@ -6216,6 +6220,62 @@ function mapKitsuSlim(
   };
 }
 
+async function mapKitsuSlimWithImages(
+  item: KitsuAnimeItem,
+  genres: string[] = [],
+): Promise<SlimAnime> {
+  const mapped = mapKitsuSlim(item, genres);
+  const kitsuId = Number(item.id);
+  if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0) return mapped;
+
+  const attr = item.attributes ?? {};
+  const posterUrl =
+    attr.posterImage?.large ||
+    attr.posterImage?.medium ||
+    attr.posterImage?.original ||
+    attr.posterImage?.small ||
+    "";
+  const bannerUrl =
+    attr.coverImage?.large ||
+    attr.coverImage?.original ||
+    attr.coverImage?.small ||
+    "";
+
+  const isTemporarySignedUrl = (value: string) => {
+    try {
+      return new URL(value).searchParams.has("X-Amz-Signature");
+    } catch {
+      return false;
+    }
+  };
+  if (!isTemporarySignedUrl(posterUrl) && !isTemporarySignedUrl(bannerUrl)) {
+    return mapped;
+  }
+
+  try {
+    const { persistKitsuTemporaryCatalogImage } =
+      await loadCatalogImageKitServer();
+    const [cover, banner] = await Promise.all([
+      isTemporarySignedUrl(posterUrl)
+        ? persistKitsuTemporaryCatalogImage(posterUrl, kitsuId, "cover")
+        : Promise.resolve(mapped.cover),
+      isTemporarySignedUrl(bannerUrl)
+        ? persistKitsuTemporaryCatalogImage(bannerUrl, kitsuId, "banner")
+        : Promise.resolve(mapped.banner),
+    ]);
+    if (typeof cover === "string") mapped.cover = cover;
+    if (typeof banner === "string") mapped.banner = banner;
+  } catch (error) {
+    console.warn(
+      "[Hikari] Não foi possível persistir imagem temporária do Kitsu no ImageKit:",
+      error instanceof Error ? error.message : error,
+    );
+    if (isTemporarySignedUrl(posterUrl)) mapped.cover = "";
+    if (isTemporarySignedUrl(bannerUrl)) mapped.banner = "";
+  }
+  return mapped;
+}
+
 async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
   const { season, year } = currentAnimeSeason();
   // Mantém a visibilidade do catálogo apenas para a seção Temporada.
@@ -6238,10 +6298,13 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
   ).catch(() => ({ data: [] as KitsuAnimeItem[] }));
 
   // Em Alta usa os resultados recentes do Kitsu sem filtragem do catálogo local.
-  const trendingItems = (trending.data ?? []).map(mapKitsuSlim);
-  const popularItems = (popular.data ?? []).map(mapKitsuSlim);
+  const [trendingItems, popularItems, mappedSeasonItems] = await Promise.all([
+    Promise.all((trending.data ?? []).map((item) => mapKitsuSlimWithImages(item))),
+    Promise.all((popular.data ?? []).map((item) => mapKitsuSlimWithImages(item))),
+    Promise.all((seasonList.data ?? []).map((item) => mapKitsuSlimWithImages(item))),
+  ]);
   const seasonItems = filterPublicAnimes(
-    (seasonList.data ?? []).map(mapKitsuSlim),
+    mappedSeasonItems,
     visCtx,
   ).filter((item) => matchesAnimeSeasonYear(item, season, year));
 
@@ -6318,7 +6381,9 @@ async function fetchBrowseFromKitsu(
       data?: KitsuAnimeItem[];
     }>(path);
 
-    const rawItems = (json.data ?? []).map(mapKitsuSlim);
+    const rawItems = await Promise.all(
+      (json.data ?? []).map((item) => mapKitsuSlimWithImages(item)),
+    );
     const scopedItems =
       section === "season"
         ? rawItems.filter((item) =>
@@ -6368,7 +6433,7 @@ export const fetchHomeCatalog =
   }).handler(
     async () => {
       const { todayKey } = getTodayRangeSaoPaulo();
-      const key = `home:local-catalog-only:v2:${todayKey}`;
+      const key = `home:local-catalog-only:v3:${todayKey}`;
       const startedAt = performance.now();
       let homeSourceStatus = "l1_hit";
       const visCtxPromise = getSafePublicVisibilityCtx();
@@ -6424,11 +6489,15 @@ export const fetchHomeCatalog =
         visCtxPromise,
       ]);
 
-      const emAltaItems = selectRecentKitsuTrending(
+      const currentYear =
+        rawCatalog.seasonYear ?? new Date().getUTCFullYear();
+      const emAltaCandidates = selectRecentKitsuTrending(
         rawCatalog.trending,
         rawCatalog.popular,
-        rawCatalog.seasonYear ?? new Date().getUTCFullYear(),
+        currentYear,
+        40,
       );
+      const emAltaItems = emAltaCandidates.slice(0, 18);
       const heroItems = await Promise.all([
         import("@/lib/home-hero.server"),
       ])
@@ -6492,11 +6561,47 @@ export const fetchHomeCatalog =
                 }),
               }
             : {}),
-          emAltaItems: await applyDbCatalogOverlayToSlimList(emAltaItems, {
-            visCtx: sharedVisCtx,
-            includeUnmatched: true,
-            excludeMatched: true,
-          }),
+          emAltaItems: await (async () => {
+            const overlayOptions = {
+              visCtx: sharedVisCtx,
+              includeUnmatched: true,
+              excludeMatched: true,
+            };
+            let candidates = [...emAltaCandidates];
+            let visible = await applyDbCatalogOverlayToSlimList(
+              candidates,
+              overlayOptions,
+            );
+
+            // Os primeiros resultados podem estar todos cadastrados no Admin.
+            // Avança páginas populares cacheadas até preencher Em Alta sem
+            // recolocar nenhum registro já existente no banco.
+            for (
+              let offset = 20;
+              visible.length < 18 && offset <= 80;
+              offset += 20
+            ) {
+              const page = await kitsuFetch<{ data?: KitsuAnimeItem[] }>(
+                `/anime?sort=-userCount&page[limit]=20&page[offset]=${offset}`,
+              ).catch(() => ({ data: [] as KitsuAnimeItem[] }));
+              if (!page.data?.length) break;
+
+              const extra = await Promise.all(
+                page.data.map((item) => mapKitsuSlimWithImages(item)),
+              );
+              candidates = selectRecentKitsuTrending(
+                [...candidates, ...extra],
+                [],
+                currentYear,
+                120,
+              );
+              visible = await applyDbCatalogOverlayToSlimList(
+                candidates,
+                overlayOptions,
+              );
+            }
+            return visible.slice(0, 18);
+          })(),
         };
       } catch (err) {
         console.warn("[Hikari] Falha ao mesclar catálogo do banco na Home:", err);
@@ -6824,7 +6929,9 @@ async function searchKitsu(
       data?: KitsuAnimeItem[];
     }>(path);
 
-    const rawItems = (json.data ?? []).map(mapKitsuSlim);
+    const rawItems = await Promise.all(
+      (json.data ?? []).map((item) => mapKitsuSlimWithImages(item)),
+    );
     const filtered = options?.allowBlocked
       ? rawItems
       : filterPublicAnimes(rawItems, await getSafePublicVisibilityCtx());
@@ -8366,7 +8473,7 @@ async function fetchKitsuDetail(kitsuId: number): Promise<Anime> {
         .filter(Boolean),
     ),
   );
-  const slim = mapKitsuSlim(item, genres);
+  const slim = await mapKitsuSlimWithImages(item, genres);
 
   const episodesTask = fetchKitsuEpisodesByKitsuId(
     kitsuId,
