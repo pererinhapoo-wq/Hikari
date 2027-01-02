@@ -42,6 +42,10 @@ const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
 );
 
+const loadHikariAdminDatabase = createServerOnlyFn(() =>
+  import("@/lib/hikari-admin-db.server"),
+);
+
 export interface HomeEpisodeRow {
   id: string;
   animeId: string;
@@ -494,7 +498,7 @@ export async function executeGetHomePublicEpisodes(options?: {
     ? "neon"
     : getActiveRedisCatalogSource();
 
-  const cacheKey = `v2:${activeSource}:${limit}:${offset}`;
+  const cacheKey = `v3:${activeSource}:${limit}:${offset}`;
   const redisOverride = options?.redisOverride;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
@@ -621,7 +625,27 @@ export async function executeGetHomePublicEpisodes(options?: {
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
-      if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+      const adminDatabase = !options?.sqlOverride
+        ? await loadHikariAdminDatabase()
+        : null;
+      if (adminDatabase?.isHikariAdminDatabaseEnabled()) {
+        const dbStart = performance.now();
+        const adminSql = await adminDatabase.getHikariAdminSql();
+        const adminVisCtx = await getServerPublicVisibilityContext(adminSql);
+        result = await queryHomePublicEpisodesFromDb(limit, offset, {
+          visCtx: adminVisCtx,
+          redisOverride,
+          sqlOverride: adminSql,
+        });
+        emitCacheDiagnostic({
+          domain: "home_episodes",
+          event: "admin_query",
+          key: cacheKey,
+          count: result.total,
+          durationMs: performance.now() - dbStart,
+          meta: { limit, offset },
+        });
+      } else if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
         const dbStart = performance.now();
         try {
           const { getTursoHomePublicEpisodes } = await loadTursoCatalogRead();
