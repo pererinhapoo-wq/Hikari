@@ -2,8 +2,8 @@ import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 
 const FRESH_TTL_HOURS = 6;
 const STALE_TTL_DAYS = 30;
-const MIN_GLOBAL_INTERVAL_MS = 750;
-const LEASE_MS = 360_000;
+const MIN_GLOBAL_INTERVAL_MS = 1_000;
+const LEASE_MS = 30_000;
 const WAIT_MS = 25_000;
 const POLL_MS = 400;
 const REQUEST_TIMEOUT_MS = 12_000;
@@ -69,9 +69,12 @@ async function waitForGlobalSlot(): Promise<void> {
     [MIN_GLOBAL_INTERVAL_MS],
   );
   if (!row) throw new Error("Controle global do Kitsu indisponível.");
-  const slotAt = new Date(row.next_request_at ?? Date.now()).getTime() - MIN_GLOBAL_INTERVAL_MS;
   const cooldownAt = row.cooldown_until ? new Date(row.cooldown_until).getTime() : 0;
-  const wait = Math.max(slotAt, cooldownAt) - Date.now();
+  if (cooldownAt > Date.now()) {
+    throw new Error("Kitsu em pausa global após limite temporário; tente novamente mais tarde.");
+  }
+  const slotAt = new Date(row.next_request_at ?? Date.now()).getTime() - MIN_GLOBAL_INTERVAL_MS;
+  const wait = slotAt - Date.now();
   if (wait > 0) await sleep(wait);
 }
 
