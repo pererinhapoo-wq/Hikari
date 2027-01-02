@@ -196,7 +196,7 @@ function pickBestImage(
   if (!image) return null;
   const candidates =
     prefer === "banner"
-      ? [image.large, image.original, image.small, image.medium]
+      ? [image.original, image.large, image.medium, image.small]
       : prefer === "person"
         ? [image.large, image.original, image.medium, image.small]
         : [image.large, image.medium, image.original, image.small];
