@@ -928,9 +928,10 @@ describe("Hikari Episode Storage (showInRecent) — integração isolada com moc
     );
   });
 
-  it("18. Importação Kitsu persiste alteração explícita de Recém-Adicionados no Episode Storage", async () => {
+  it("18. Importação Kitsu gera UUID Hikari no PostgreSQL Admin e preserva Recém-Adicionados", async () => {
     const epMock = createMockEpisodeSql({});
     const redis = new ScopedMockRedis();
+    let savedAnimeId = "";
     const req = new Request("http://localhost/api/admin/catalog-anime", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -950,26 +951,34 @@ describe("Hikari Episode Storage (showInRecent) — integração isolada com moc
         assertSameSite: () => {},
         requireAdmin: async () => "admin-1",
         redisOverride: redis,
-        withEpisodeTransactionOverride: async (fn) => fn(epMock.sql),
-        saveKitsuAnimeMetadata: async () => ({
-          animeId: "kitsu-123",
-          cover: null,
-          banner: null,
-          updatedAt: Date.now(),
-          reusedOriginalId: false,
-        }),
+        executeUpsert: async (payload) => {
+          savedAnimeId = payload.id;
+          epMock.state.set(payload.id, true);
+          return {
+            animeId: payload.id,
+            reusedOriginalId: false,
+            matchedBy: "kitsu_id",
+            aliases: [payload.id],
+            cover: null,
+            banner: null,
+            updatedAt: Date.now(),
+          };
+        },
       },
     );
 
     assert.equal(res.status, 200);
-    assert.equal(epMock.state.get("kitsu-123"), true);
+    assert.match(savedAnimeId, /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    assert.equal(epMock.state.get(savedAnimeId), true);
     const json = (await res.json()) as {
       ok: boolean;
-      episodeDbConfirmed?: boolean;
+      neonCommitted?: boolean;
+      animeId?: string;
       showInRecent?: boolean;
     };
     assert.equal(json.ok, true);
-    assert.equal(json.episodeDbConfirmed, true);
+    assert.equal(json.neonCommitted, true);
+    assert.equal(json.animeId, savedAnimeId);
     assert.equal(json.showInRecent, true);
     assert.ok(
       redis.invalidatedKeys.includes(
