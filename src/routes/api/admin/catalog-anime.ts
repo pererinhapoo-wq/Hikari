@@ -7,10 +7,7 @@ import {
   withHikariAdminTransaction,
 } from "@/lib/hikari-admin-db.server";
 import { withEpisodeTransaction } from "@/lib/episode-db";
-import {
-  EpisodeMetadataConflictError,
-  upsertAnimeShowInRecentInEpisodeDb,
-} from "@/lib/episode-persistence.server";
+import { EpisodeMetadataConflictError } from "@/lib/episode-persistence.server";
 import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateCatalogIndexAsync } from "@/lib/catalog-server-overlay.server";
@@ -210,30 +207,32 @@ export async function handlePostCatalogAnime(
           deps?.saveKitsuAnimeMetadata ??
           (await import("@/lib/turso-catalog-admin.server")).saveKitsuAnimeMetadataToTurso;
         const result = await saveKitsuAnimeMetadata(data);
-        let episodeDbConfirmed = false;
+        let adminSelectionSaved = false;
         if (hasShowInRecentWrite) {
           try {
-            await (deps?.withEpisodeTransactionOverride ?? withEpisodeTransaction)(
-              async (epTx) =>
-                upsertAnimeShowInRecentInEpisodeDb(
-                  epTx,
-                  result.animeId,
-                  data.showInRecent as boolean,
-                  data.title || data.titleRomaji || data.titleEnglish || result.animeId,
-                ),
+            await (deps?.executeUpsert ?? executeAdminUpsertCatalogAnime)(
+              { ...data, id: result.animeId },
+              {
+                ...(deps?.redisOverride !== undefined
+                  ? { redisOverride: deps.redisOverride }
+                  : {}),
+                ...(deps?.withTransactionOverride
+                  ? { withTransactionOverride: deps.withTransactionOverride }
+                  : {}),
+              },
             );
-            episodeDbConfirmed = true;
-          } catch (episodeError) {
+            adminSelectionSaved = true;
+          } catch (adminError) {
             console.error(
-              "[api/admin/catalog-anime] Anime Kitsu salvo no Turso, mas showInRecent falhou no Episode Storage:",
-              episodeError,
+              "[api/admin/catalog-anime] Anime Kitsu salvo no Turso, mas a seleção do Admin falhou:",
+              adminError,
             );
             return Response.json(
               {
-                error: "O anime foi salvo no hikari-catalog, mas não foi possível confirmar Recém-Adicionados no Episode Storage.",
-                code: "EPISODE_DB_RECENT_WRITE_FAILED",
+                error: "O anime foi salvo no hikari-catalog, mas não foi possível confirmar a seleção no PostgreSQL administrativo.",
+                code: "ADMIN_RECENT_WRITE_FAILED",
                 tursoCommitted: true,
-                episodeDbConfirmed: false,
+                adminCommitted: false,
                 animeId: result.animeId,
               },
               { status: 503 },
@@ -256,7 +255,7 @@ export async function handlePostCatalogAnime(
           cacheInvalidation = { ok: false, pending: true };
         }
         let recentCacheInvalidation;
-        if (episodeDbConfirmed) {
+        if (adminSelectionSaved) {
           recentCacheInvalidation = await invalidateHomeRecentlyAddedAllScopesAsync(
             deps?.redisOverride,
           );
@@ -265,8 +264,8 @@ export async function handlePostCatalogAnime(
           ok: true,
           neonCommitted: false,
           tursoCommitted: true,
-          ...(episodeDbConfirmed
-            ? { episodeDbConfirmed: true, showInRecent: data.showInRecent }
+          ...(adminSelectionSaved
+            ? { adminCommitted: true, showInRecent: data.showInRecent }
             : {}),
           ...(recentCacheInvalidation
             ? { recentCacheInvalidation }
@@ -298,20 +297,6 @@ export async function handlePostCatalogAnime(
           { status: 503 },
         );
       }
-    }
-
-    let authoritativeShowInRecent: { animeId: string; showInRecent: boolean } | null = null;
-    if (hasShowInRecentWrite) {
-      authoritativeShowInRecent = await (
-        deps?.withEpisodeTransactionOverride ?? withEpisodeTransaction
-      )(async (epTx) =>
-        upsertAnimeShowInRecentInEpisodeDb(
-          epTx,
-          data.id,
-          data.showInRecent as boolean,
-          data.title || data.titleRomaji || data.titleEnglish || data.id,
-        ),
-      );
     }
 
     const corePayload = hasShowInRecentWrite
@@ -350,46 +335,6 @@ export async function handlePostCatalogAnime(
         },
       );
     } catch (coreErr) {
-      if (hasShowInRecentWrite && authoritativeShowInRecent) {
-        const cacheInvalidationAfterEpisodeCommit =
-          await invalidateShowInRecentCaches();
-        const hasOtherCatalogEdits = Boolean(
-          data.coverExplicitlyEdited ||
-            data.bannerExplicitlyEdited ||
-            data.badgesExplicitlyEdited ||
-            (Array.isArray(data.seasons) && data.seasons.length > 0),
-        );
-        if (!hasOtherCatalogEdits) {
-          console.warn(
-            "[api/admin/catalog-anime] CORE indisponível após gravar showInRecent no novo Neon:",
-            coreErr instanceof Error ? coreErr.message : String(coreErr),
-          );
-          return Response.json({
-            ok: true,
-            episodeDbConfirmed: true,
-            coreConfirmed: false,
-            coreUnavailable: true,
-            neonCommitted: false,
-            animeId: authoritativeShowInRecent.animeId,
-            showInRecent: authoritativeShowInRecent.showInRecent,
-            cacheInvalidation: cacheInvalidationAfterEpisodeCommit,
-            adminId,
-          });
-        }
-        return Response.json(
-          {
-            ok: false,
-            episodeDbConfirmed: true,
-            coreConfirmed: false,
-            showInRecent: authoritativeShowInRecent.showInRecent,
-            cacheInvalidation: cacheInvalidationAfterEpisodeCommit,
-            error:
-              "showInRecent foi gravado no novo Neon, mas o catálogo principal está indisponível para concluir as demais alterações.",
-            code: "CORE_UNAVAILABLE_AFTER_EPISODE_DB_COMMIT",
-          },
-          { status: 503 },
-        );
-      }
       throw coreErr;
     }
 
@@ -419,10 +364,10 @@ export async function handlePostCatalogAnime(
       ok: true,
       neonCommitted: true,
       coreConfirmed: true,
-      ...(authoritativeShowInRecent
+      ...(hasShowInRecentWrite
         ? {
-            episodeDbConfirmed: true,
-            showInRecent: authoritativeShowInRecent.showInRecent,
+            adminCommitted: true,
+            showInRecent: data.showInRecent,
           }
         : {}),
       animeId: result.animeId,
