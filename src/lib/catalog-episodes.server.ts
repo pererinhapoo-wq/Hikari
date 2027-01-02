@@ -2,11 +2,6 @@ import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { getCoreCatalogSql, isCoreCatalogDatabaseConfigured } from "@/lib/catalog-db";
-import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
-import {
-  applyAuthoritativeEpisodeOverlay,
-  getEpisodesMetadataForAnimeFromEpisodeDb,
-} from "@/lib/episode-persistence.server";
 import { normalizeEpisodeAudio } from "@/lib/types";
 import {
   normalizeCountryOfOrigin,
@@ -804,27 +799,6 @@ export async function executeGetCatalogEpisodes(
             console.warn("[Hikari] Falha não crítica ao complementar episódios do anime no Neon:", compErr);
           }
 
-          if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
-            try {
-              const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
-              const epIds = Array.from(
-                new Set([cleanId, ...knownAliasIds, ...result.episodes.map((ep) => ep.animeId)]),
-              );
-              const authRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, epIds);
-              if (authRows.length > 0) {
-                result = {
-                  ...result,
-                  episodes: applyAuthoritativeEpisodeOverlay(result.episodes, authRows),
-                };
-              }
-            } catch (epOverlayErr) {
-              console.warn(
-                "[Hikari] Falha ao aplicar overlay autoritativo do novo Neon (Turso):",
-                epOverlayErr instanceof Error ? epOverlayErr.message : String(epOverlayErr),
-              );
-            }
-          }
-
           const candidateIds = Array.from(
             new Set([cleanId, ...knownAliasIds, ...result.episodes.map((ep) => ep.animeId)]),
           );
@@ -1009,24 +983,7 @@ export async function executeGetCatalogEpisodes(
         ),
       ]);
 
-      let mergedEpisodeRows = episodeRows;
-      if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
-        try {
-          const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
-          const authRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, candidateIds);
-          if (authRows.length > 0) {
-            mergedEpisodeRows = applyAuthoritativeEpisodeOverlay(episodeRows, authRows);
-          }
-        } catch (epOverlayErr) {
-          if (wantUnpublished) {
-            throw epOverlayErr;
-          }
-          console.warn(
-            "[Hikari] Falha ao aplicar overlay autoritativo do novo Neon:",
-            epOverlayErr instanceof Error ? epOverlayErr.message : String(epOverlayErr),
-          );
-        }
-      }
+      const mergedEpisodeRows = episodeRows;
 
       const result: CatalogEpisodesResult = {
         animeId: cleanId,
@@ -1365,24 +1322,7 @@ export async function executeGetWatchCatalogEpisodes(
         durationMs: performance.now() - dbStart,
       });
 
-      let watchEpisodeRows = episodeRows;
-      if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
-        try {
-          const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
-          const authRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, candidateIds);
-          if (authRows.length > 0) {
-            watchEpisodeRows = applyAuthoritativeEpisodeOverlay(episodeRows, authRows);
-          }
-        } catch (epOverlayErr) {
-          if (isAdmin) {
-            throw epOverlayErr;
-          }
-          console.warn(
-            "[Hikari] Falha ao aplicar overlay autoritativo do novo Neon (watch):",
-            epOverlayErr instanceof Error ? epOverlayErr.message : String(epOverlayErr),
-          );
-        }
-      }
+      const watchEpisodeRows = episodeRows;
 
       if (isAdmin) {
         return {
