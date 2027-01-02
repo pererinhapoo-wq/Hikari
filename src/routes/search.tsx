@@ -171,6 +171,20 @@ export const Route =
       const page = catalogDeps.page ?? 1;
       const searchParams = { ...catalogDeps, page };
 
+      // Não consulta o Kitsu para fragmentos curtos; resultados locais
+      // continuam sendo filtrados no cliente pela query da URL.
+      if (searchParams.q?.trim() && searchParams.q.trim().length < 3) {
+        return {
+          result: {
+            items: [],
+            page,
+            hasNext: false,
+            source: "kitsu" as const,
+          },
+          genres: [] as string[],
+        };
+      }
+
       let result = getCachedAnimeSearch(searchParams);
       if (!result) {
         const fetched = await runWithAdaptiveChallenge(() =>
