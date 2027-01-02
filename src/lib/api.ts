@@ -6270,8 +6270,8 @@ async function mapKitsuSlimWithImages(
       "[Hikari] Não foi possível persistir imagem temporária do Kitsu no ImageKit:",
       error instanceof Error ? error.message : error,
     );
-    if (isTemporarySignedUrl(posterUrl)) mapped.cover = "";
-    if (isTemporarySignedUrl(bannerUrl)) mapped.banner = "";
+    if (isTemporarySignedUrl(posterUrl)) mapped.cover = posterUrl;
+    if (isTemporarySignedUrl(bannerUrl)) mapped.banner = bannerUrl;
   }
   return mapped;
 }
@@ -6433,7 +6433,7 @@ export const fetchHomeCatalog =
   }).handler(
     async () => {
       const { todayKey } = getTodayRangeSaoPaulo();
-      const key = `home:local-catalog-only:v3:${todayKey}`;
+      const key = `home:local-catalog-only:v4:${todayKey}`;
       const startedAt = performance.now();
       let homeSourceStatus = "l1_hit";
       const visCtxPromise = getSafePublicVisibilityCtx();
@@ -7337,7 +7337,7 @@ export async function executeSearchCatalog(
     }
   }
 
-  const key = `search:v6:${JSON.stringify({
+  const key = `search:v7:${JSON.stringify({
     ...normalizedData,
     q: normalizedData.q?.toLowerCase(),
   })}`;
@@ -10449,8 +10449,8 @@ export async function executeBrowseCatalog(
 
   const key =
     data.section === "season"
-      ? `browse:season-kitsu:v1:${season}:${year}:${genre ?? "all"}:${page}`
-      : `browse:v2:${data.section}:${season}:${year}:${genre ?? "all"}:${page}`;
+      ? `browse:season-kitsu:v2:${season}:${year}:${genre ?? "all"}:${page}`
+      : `browse:v3:${data.section}:${season}:${year}:${genre ?? "all"}:${page}`;
   let sourceStatus = "l1_hit";
 
   const result = await withCache<SearchResult>(
