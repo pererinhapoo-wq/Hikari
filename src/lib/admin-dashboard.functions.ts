@@ -254,12 +254,6 @@ export async function fetchAdminCatalogSyncMetaFromDb(
   const { toTimestampMs } = await import(
     "@/lib/catalog-server-overlay.server"
   );
-  const { getEpisodeSql, isEpisodeDatabaseConfigured } = await import(
-    "@/lib/episode-db"
-  );
-  const { getAnimesShowInRecentMapFromEpisodeDb } = await import(
-    "@/lib/episode-persistence.server"
-  );
 
   const hasIdsFilter =
     input?.ids !== undefined ||
@@ -362,19 +356,7 @@ export async function fetchAdminCatalogSyncMetaFromDb(
     return [];
   }
 
-  let authoritativeShowInRecentMap: Map<string, boolean> | null = null;
-  if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
-    const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
-    authoritativeShowInRecentMap = await getAnimesShowInRecentMapFromEpisodeDb(
-      epSql,
-      rows.map((r) => r.id),
-    );
-  }
-
   return rows.map((row) => {
-    const authShowInRecent = authoritativeShowInRecentMap?.has(row.id)
-      ? authoritativeShowInRecentMap.get(row.id)
-      : undefined;
     return {
       id: row.id,
       anilistId: row.anilistId ?? null,
@@ -387,18 +369,21 @@ export async function fetchAdminCatalogSyncMetaFromDb(
       titleEnglish: row.titleEnglish ?? null,
       titleNative: row.titleNative ?? null,
       hidden: Boolean(row.hidden),
-      ...(typeof authShowInRecent === "boolean"
-        ? { showInRecent: authShowInRecent }
-        : {}),
+      ...(typeof row.show_in_recent === "boolean"
+        ? { showInRecent: row.show_in_recent }
+        : row.show_in_recent === 1 || row.show_in_recent === "1"
+          ? { showInRecent: true }
+          : row.show_in_recent === 0 || row.show_in_recent === "0"
+            ? { showInRecent: false }
+            : {}),
       updatedAt: toTimestampMs(row.updatedAt),
     };
   });
 }
 
 /**
- * Retorna metadados essenciais de capa/banner/título salvos no PostgreSQL
- * e `showInRecent` autoritativo do Hikari Episode Storage (`HIKARI_EPISODE_DATABASE_URL`).
- * Falhas de consulta propagam erro para não mascarar estado desatualizado como vazio.
+ * Retorna metadados e a seleção `showInRecent` diretamente do PostgreSQL administrativo.
+ * O Episode Storage não pode sobrescrever a escolha feita no Admin.
  */
 export const getAdminCatalogSyncMeta = createServerFn({
   method: "GET",
