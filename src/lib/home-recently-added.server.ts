@@ -33,9 +33,6 @@ import {
   type RedisInvalidationResult,
 } from "@/lib/redis";
 import {
-  getConfiguredCatalogReadSource,
-  isTursoSchemaNotReadyError,
-  logTursoSchemaFallbackWarning,
   type CatalogReadSource,
 } from "@/lib/turso-catalog-config";
 import type { SlimAnime } from "@/lib/types";
@@ -706,38 +703,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
 
 
   if (options?.bypassCache) {
-    if (false) {
-      const dbStart = performance.now();
-      try {
-        const { getTursoHomeRecentlyAdded } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        const res = await getTursoHomeRecentlyAdded({
-          bypassCache: true,
-          allowedAnimeIds: authState.enabledIds,
-        });
-        emitCacheDiagnostic({
-          domain: "home_recently_added",
-          event: res.status === "error" ? "turso_query_error" : "turso_query",
-          count: res.total,
-          durationMs: performance.now() - dbStart,
-          ...(res.status === "error" && res.error ? { error: res.error } : {}),
-        });
-        if (res.status === "error" && res.errorCode === "SCHEMA_NOT_READY") {
-          logTursoSchemaFallbackWarning("home_recently_added", res.error);
-        }
-        return res;
-      } catch (tursoErr: unknown) {
-        emitCacheDiagnostic({
-          domain: "home_recently_added",
-          event: "turso_query_error",
-          durationMs: performance.now() - dbStart,
-          error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
-        });
-        if (isTursoSchemaNotReadyError(tursoErr)) logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
-        throw tursoErr;
-      }
-    }
     return queryHomeRecentlyAddedFromDb(
       catalogSqlOverride,
       undefined,
@@ -898,36 +863,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeRecentlyAddedResult;
-      if (false) {
-        const dbStart = performance.now();
-        try {
-          const { getTursoHomeRecentlyAdded } = await import(
-            "@/lib/turso-catalog-read.server"
-          );
-          result = await getTursoHomeRecentlyAdded({
-            visCtx,
-            allowedAnimeIds: authState.enabledIds,
-          });
-          emitCacheDiagnostic({
-            domain: "home_recently_added",
-            event: result.status === "error" ? "turso_query_error" : "turso_query",
-            count: result.total,
-            durationMs: performance.now() - dbStart,
-            ...(result.status === "error" && result.error ? { error: result.error } : {}),
-          });
-          if (result.status === "error" && result.errorCode === "SCHEMA_NOT_READY") logTursoSchemaFallbackWarning("home_recently_added", result.error);
-        } catch (tursoErr: unknown) {
-          emitCacheDiagnostic({
-            domain: "home_recently_added",
-            event: "turso_query_error",
-            durationMs: performance.now() - dbStart,
-            error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
-          });
-          if (isTursoSchemaNotReadyError(tursoErr)) logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
-          throw tursoErr;
-        }
-      } else {
-        result = await queryHomeRecentlyAddedFromDb(
+      result = await queryHomeRecentlyAddedFromDb(
           catalogSqlOverride,
           visCtx,
           options?.redisOverride,
