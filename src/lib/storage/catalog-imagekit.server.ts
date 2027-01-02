@@ -1,5 +1,3 @@
-import { StorageConfigurationError } from "./image-storage";
-
 const CATALOG_COVER_FOLDER = "hikari/catalog/anime/covers";
 const CATALOG_BANNER_FOLDER = "hikari/catalog/anime/banners";
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -20,9 +18,8 @@ function getCatalogImageKitConfig() {
   const urlEndpoint = process.env.IMAGEKIT_CATALOG_URL_ENDPOINT?.trim();
 
   if (!publicKey || !privateKey || !urlEndpoint) {
-    throw new StorageConfigurationError(
+    throw new Error(
       "ImageKit do catálogo não configurado. Defina IMAGEKIT_CATALOG_PUBLIC_KEY, IMAGEKIT_CATALOG_PRIVATE_KEY e IMAGEKIT_CATALOG_URL_ENDPOINT.",
-      503,
     );
   }
 
@@ -30,10 +27,10 @@ function getCatalogImageKitConfig() {
   try {
     endpoint = new URL(urlEndpoint);
   } catch {
-    throw new StorageConfigurationError("IMAGEKIT_CATALOG_URL_ENDPOINT inválido.", 503);
+    throw new Error("IMAGEKIT_CATALOG_URL_ENDPOINT inválido.");
   }
   if (endpoint.protocol !== "https:" || !(endpoint.hostname === "imagekit.io" || endpoint.hostname.endsWith(".imagekit.io"))) {
-    throw new StorageConfigurationError("IMAGEKIT_CATALOG_URL_ENDPOINT deve ser um endpoint HTTPS do ImageKit.", 503);
+    throw new Error("IMAGEKIT_CATALOG_URL_ENDPOINT deve ser um endpoint HTTPS do ImageKit.");
   }
 
   return { publicKey, privateKey, urlEndpoint: endpoint.origin };
