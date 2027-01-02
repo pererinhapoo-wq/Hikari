@@ -32,16 +32,18 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
           const animeId = typeof (body as { animeId?: unknown } | null)?.animeId === "string"
             ? (body as { animeId: string }).animeId.trim()
             : "";
-          const isHikariUuid =
-            /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(animeId);
-          if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0 || !isHikariUuid) {
+          // O catálogo legado também possui IDs canônicos numéricos (ex.: "21366"),
+          // além de UUIDs e IDs prefixados. A confirmação no PostgreSQL abaixo é
+          // a validação autoritativa; não restringir o formato a UUID.
+          const isValidAnimeId = animeId.length > 0 && animeId.length <= 255 && !/[\x00-\x1f\x7f]/.test(animeId);
+          if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0 || !isValidAnimeId) {
             return Response.json({
-              error: "Informe um Kitsu ID válido e o UUID oficial do anime no Hikari Admin.",
+              error: "Informe um Kitsu ID válido e o ID canônico do anime no Hikari Admin.",
               code: "INVALID_HIKARI_ANIME_ID",
             }, { status: 400 });
           }
 
-          // O UUID precisa existir no PostgreSQL Admin e pertencer ao Kitsu ID informado.
+          // O ID canônico precisa existir no PostgreSQL Admin e pertencer ao Kitsu ID informado.
           const adminSql = await getHikariAdminSql();
           const [adminAnime] = await adminSql.query<{ id: string }>(
             `SELECT "id" FROM "catalog_anime"
