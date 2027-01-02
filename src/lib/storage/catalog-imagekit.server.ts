@@ -32,7 +32,7 @@ function getCatalogImageKitConfig() {
   } catch {
     throw new StorageConfigurationError("IMAGEKIT_CATALOG_URL_ENDPOINT inválido.", 503);
   }
-  if (endpoint.protocol !== "https:" || !endpoint.hostname.endsWith("imagekit.io")) {
+  if (endpoint.protocol !== "https:" || !(endpoint.hostname === "imagekit.io" || endpoint.hostname.endsWith(".imagekit.io"))) {
     throw new StorageConfigurationError("IMAGEKIT_CATALOG_URL_ENDPOINT deve ser um endpoint HTTPS do ImageKit.", 503);
   }
 
@@ -135,7 +135,7 @@ export async function persistKitsuCatalogImage(
   }
 
   const uploadedUrl = new URL(result.url);
-  if (uploadedUrl.protocol !== "https:" || !uploadedUrl.hostname.endsWith("imagekit.io")) {
+  if (uploadedUrl.protocol !== "https:" || !(uploadedUrl.hostname === "imagekit.io" || uploadedUrl.hostname.endsWith(".imagekit.io"))) {
     throw new Error("O ImageKit retornou uma URL de imagem inválida.");
   }
   return result.url;
