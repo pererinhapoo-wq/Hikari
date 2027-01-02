@@ -8463,21 +8463,49 @@ export async function executeFetchAnimeDetail(
     return null;
   }
 
-  if (id.startsWith("anilist-")) {
-    id = id.replace("anilist-", "").trim();
-  }
-
+  const requestedId = id;
   const initialVisCtx = allowBlocked
     ? EMPTY_PUBLIC_VISIBILITY_CONTEXT
     : await getSafePublicVisibilityCtx(redisOverride);
 
-  if (!allowBlocked) {
-    if (
-      isPubliclyBlockedId(rawId, initialVisCtx) ||
-      isPubliclyBlockedId(id, initialVisCtx)
-    ) {
-      return null;
+  if (!allowBlocked && isPubliclyBlockedId(requestedId, initialVisCtx)) {
+    return null;
+  }
+
+  // Resolve IDs legados pelo alias do PostgreSQL Admin antes de consultar fontes externas.
+  if (requestedId.startsWith("anilist-") && !options?.skipLocalDbFallback) {
+    try {
+      const [{ getHikariAdminSql }, { applyDbCatalogOverlayToDetail }] =
+        await Promise.all([
+          import("@/lib/hikari-admin-db.server"),
+          import("@/lib/catalog-server-overlay.server"),
+        ]);
+      const adminSql = await getHikariAdminSql();
+      const adminDetail = await applyDbCatalogOverlayToDetail(
+        null,
+        requestedId,
+        {
+          includeBlocked: allowBlocked,
+          ...(allowBlocked ? {} : { visCtx: initialVisCtx }),
+          redisOverride,
+          sqlOverride: adminSql,
+        },
+      );
+      if (adminDetail) {
+        return allowBlocked
+          ? adminDetail
+          : filterPublicAnimeDetail(adminDetail, initialVisCtx);
+      }
+    } catch (error) {
+      console.warn(
+        "[Hikari] Falha ao resolver alias AniList no PostgreSQL Admin:",
+        error instanceof Error ? error.message : error,
+      );
     }
+  }
+
+  if (id.startsWith("anilist-")) {
+    id = id.replace("anilist-", "").trim();
   }
 
   const key = `detail:v7:${id}`;
