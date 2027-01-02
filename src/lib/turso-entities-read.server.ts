@@ -53,10 +53,9 @@ function getEntitiesClient(options?: EntitiesReadOptions): Client | null {
   if (options?.entitiesClientOverride !== undefined) {
     return options.entitiesClientOverride;
   }
-  // hikari-entities fica desativado no runtime de produção.
-  // envOverride permanece disponível apenas para testes controlados.
-  if (!options?.envOverride) return null;
-  return getTursoEntitiesClient({ envOverride: options.envOverride });
+  return getTursoEntitiesClient({
+    ...(options?.envOverride ? { envOverride: options.envOverride } : {}),
+  });
 }
 
 function getCatalogClient(options?: EntitiesReadOptions): Client | null {
@@ -69,7 +68,6 @@ function getCatalogClient(options?: EntitiesReadOptions): Client | null {
 }
 
 export function isFourDbEntitiesRuntimeReady(envOverride?: TursoEntitiesEnv): boolean {
-  if (!envOverride) return false;
   return (
     readTursoEntitiesConfig(envOverride).configured &&
     readTursoCatalogPrimaryConfig(
