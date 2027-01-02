@@ -997,6 +997,7 @@ async function findMatchingTombstoneAliasesDetailed(
   const malId = parsePositiveIntId(input.malId);
   const kitsuId = parsePositiveIntId(input.kitsuId);
   const normTitles = collectNormalizedTitles(input);
+  const inputDubbed = inferIsDubbedFromTitles(input);
 
   // Explicit Kitsu imports must never be captured by AniList/MAL IDs or title matches.
   // Reuse only an active row with the exact Kitsu ID; otherwise keep the incoming Hikari UUID.
@@ -1012,7 +1013,9 @@ async function findMatchingTombstoneAliasesDetailed(
         AND "archived_at" IS NULL
       LIMIT 2
     `;
-    const compatibleKitsuRows = kitsuRows.filter((row) => rowIsDubbed(row) === isDubbed);
+    const compatibleKitsuRows = inputDubbed === null
+      ? kitsuRows
+      : kitsuRows.filter((row) => rowIsDubbed(row) === inputDubbed);
     if (compatibleKitsuRows.length === 1) {
       const row = compatibleKitsuRows[0]!;
       return {
@@ -1048,7 +1051,6 @@ async function findMatchingTombstoneAliasesDetailed(
       mergedEpisodeHistory: [],
     };
   }
-  const inputDubbed = inferIsDubbedFromTitles(input);
 
   const tombstones = await sql<CatalogAnimeIdAliasRow>`
     SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
