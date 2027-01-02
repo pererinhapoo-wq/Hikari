@@ -1,0 +1,175 @@
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+
+const FRESH_TTL_HOURS = 6;
+const STALE_TTL_DAYS = 30;
+const MIN_GLOBAL_INTERVAL_MS = 750;
+const LEASE_MS = 30_000;
+const WAIT_MS = 25_000;
+const POLL_MS = 400;
+const REQUEST_TIMEOUT_MS = 12_000;
+
+type CacheRow<T> = { payload: T; fetched_at: string };
+type GateRow = { lease_token: string | null; lease_until: string | null; next_request_at: string | null; cooldown_until: string | null };
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function cacheKey(path: string): string {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  if (normalized.length > 1800 || /[\r\n]/.test(normalized)) {
+    throw new Error("Caminho Kitsu inválido.");
+  }
+  return normalized;
+}
+
+async function readCache<T>(path: string, freshOnly: boolean): Promise<T | null> {
+  const sql = await getHikariAdminSql();
+  const ttl = freshOnly
+    ? `NOW() - (${FRESH_TTL_HOURS}::int * INTERVAL '1 hour')`
+    : `NOW() - (${STALE_TTL_DAYS}::int * INTERVAL '1 day')`;
+  const [row] = await sql.query<CacheRow<T>>(
+    `SELECT "payload", "fetched_at" FROM "hikari_kitsu_api_cache"
+     WHERE "cache_key" = $1 AND "fetched_at" >= ${ttl} LIMIT 1`,
+    [path],
+  );
+  return row?.payload ?? null;
+}
+
+async function acquireGate(token: string): Promise<boolean> {
+  const sql = await getHikariAdminSql();
+  const rows = await sql.query<{ id: number }>(
+    `INSERT INTO "hikari_kitsu_api_control"
+       ("id", "lease_token", "lease_until", "next_request_at", "cooldown_until", "updated_at")
+     VALUES (1, $1::uuid, NOW() + ($2::int * INTERVAL '1 millisecond'), NOW(), NULL, NOW())
+     ON CONFLICT ("id") DO UPDATE SET
+       "lease_token" = EXCLUDED."lease_token",
+       "lease_until" = EXCLUDED."lease_until",
+       "updated_at" = NOW()
+     WHERE "hikari_kitsu_api_control"."lease_until" IS NULL
+        OR "hikari_kitsu_api_control"."lease_until" < NOW()
+     RETURNING "id"`,
+    [token, LEASE_MS],
+  );
+  return rows.length > 0;
+}
+
+async function waitForGlobalSlot(): Promise<void> {
+  const sql = await getHikariAdminSql();
+  const [row] = await sql.query<GateRow>(
+    `UPDATE "hikari_kitsu_api_control"
+     SET "next_request_at" = GREATEST(
+       COALESCE("next_request_at", NOW()),
+       COALESCE("cooldown_until", NOW()),
+       NOW()
+     ) + ($1::int * INTERVAL '1 millisecond'),
+     "updated_at" = NOW()
+     WHERE "id" = 1
+     RETURNING "next_request_at", "cooldown_until", "lease_token", "lease_until"`,
+    [MIN_GLOBAL_INTERVAL_MS],
+  );
+  if (!row) throw new Error("Controle global do Kitsu indisponível.");
+  const slotAt = new Date(row.next_request_at ?? Date.now()).getTime() - MIN_GLOBAL_INTERVAL_MS;
+  const cooldownAt = row.cooldown_until ? new Date(row.cooldown_until).getTime() : 0;
+  const wait = Math.max(slotAt, cooldownAt) - Date.now();
+  if (wait > 0) await sleep(wait);
+}
+
+async function releaseGate(token: string): Promise<void> {
+  const sql = await getHikariAdminSql();
+  await sql.query(
+    `UPDATE "hikari_kitsu_api_control"
+     SET "lease_token" = NULL, "lease_until" = NULL, "updated_at" = NOW()
+     WHERE "id" = 1 AND "lease_token" = $1::uuid`,
+    [token],
+  );
+}
+
+async function setCooldown(token: string, retryAfterMs: number): Promise<void> {
+  const sql = await getHikariAdminSql();
+  await sql.query(
+    `UPDATE "hikari_kitsu_api_control"
+     SET "cooldown_until" = GREATEST(COALESCE("cooldown_until", NOW()), NOW() + ($2::int * INTERVAL '1 millisecond')),
+         "updated_at" = NOW()
+     WHERE "id" = 1 AND "lease_token" = $1::uuid`,
+    [token, Math.max(1_000, Math.min(retryAfterMs, 300_000))],
+  );
+}
+
+function retryAfterMs(value: string | null): number {
+  if (!value) return 60_000;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(300_000, seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(1_000, Math.min(300_000, date - Date.now())) : 60_000;
+}
+
+async function fetchKitsuJson<T>(path: string, token: string): Promise<T> {
+  await waitForGlobalSlot();
+  const url = new URL(path, "https://kitsu.io/api/edge");
+  if (url.origin !== "https://kitsu.io" || !url.pathname.startsWith("/api/edge/")) {
+    throw new Error("Destino Kitsu inválido.");
+  }
+  const response = await fetch(url, {
+    headers: { Accept: "application/vnd.api+json", "User-Agent": "Hikari/1.0" },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (response.status === 429) {
+    await setCooldown(token, retryAfterMs(response.headers.get("retry-after")));
+    throw new Error("Kitsu atingiu o limite temporário de requisições.");
+  }
+  if (!response.ok) throw new Error(`Kitsu HTTP ${response.status}.`);
+  return (await response.json()) as T;
+}
+
+/**
+ * Cache público compartilhado no PostgreSQL Admin. Só faz chamadas externas
+ * após obter o gate global; em falhas, devolve dados stale quando disponíveis.
+ */
+export async function fetchKitsuPublicJson<T>(rawPath: string): Promise<T> {
+  if (typeof window !== "undefined") throw new Error("Kitsu público é server-only.");
+  const path = cacheKey(rawPath);
+  const fresh = await readCache<T>(path, true);
+  if (fresh !== null) return fresh;
+
+  const stale = await readCache<T>(path, false);
+  const token = crypto.randomUUID();
+  const startedAt = Date.now();
+  let acquired = false;
+
+  while (!acquired && Date.now() - startedAt < WAIT_MS) {
+    acquired = await acquireGate(token);
+    if (!acquired) {
+      const appeared = await readCache<T>(path, true);
+      if (appeared !== null) return appeared;
+      await sleep(POLL_MS);
+    }
+  }
+  if (!acquired) {
+    if (stale !== null) return stale;
+    throw new Error("Fila global do Kitsu ocupada; tente novamente em instantes.");
+  }
+
+  try {
+    const secondRead = await readCache<T>(path, true);
+    if (secondRead !== null) return secondRead;
+
+    try {
+      const payload = await fetchKitsuJson<T>(path, token);
+      const sql = await getHikariAdminSql();
+      await sql.query(
+        `INSERT INTO "hikari_kitsu_api_cache" ("cache_key", "payload", "fetched_at", "created_at", "updated_at")
+         VALUES ($1, $2::jsonb, NOW(), NOW(), NOW())
+         ON CONFLICT ("cache_key") DO UPDATE SET
+           "payload" = EXCLUDED."payload", "fetched_at" = NOW(), "updated_at" = NOW()`,
+        [path, JSON.stringify(payload)],
+      );
+      return payload;
+    } catch (error) {
+      if (stale !== null) return stale;
+      throw error;
+    }
+  } finally {
+    await releaseGate(token);
+  }
+}
