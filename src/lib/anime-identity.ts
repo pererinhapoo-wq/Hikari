@@ -1459,6 +1459,7 @@ export async function findCanonicalCatalogAnime(
 export async function resolveAnimeCandidateIdsFromDb(
   sql: Sql,
   inputId: string,
+  options?: { includeUserSnapshotFallback?: boolean },
 ): Promise<{
   canonicalId: string;
   candidateIds: string[];
@@ -1470,7 +1471,11 @@ export async function resolveAnimeCandidateIdsFromDb(
     return { canonicalId: "", candidateIds: [], row: null };
   }
 
-  const lookup = await findCanonicalCatalogAnime(sql, { id: cleanId });
+  const lookup = await findCanonicalCatalogAnime(
+    sql,
+    { id: cleanId },
+    { includeUserSnapshotFallback: options?.includeUserSnapshotFallback },
+  );
   const ids = new Set<string>([cleanId]);
 
   if (lookup.canonicalId && lookup.row) {
