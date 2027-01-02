@@ -45,7 +45,14 @@ function isAllowedKitsuImageUrl(value: string): boolean {
       host.endsWith(".kitsu.io") ||
       host === "kitsu.app" ||
       host.endsWith(".kitsu.app");
-    return url.protocol === "https:" && isKitsuHost && !url.username && !url.password;
+    const isKitsuSignedMediaHost =
+      host === "kitsu-production-media.s3.us-west-002.backblazeb2.com";
+    return (
+      url.protocol === "https:" &&
+      (isKitsuHost || isKitsuSignedMediaHost) &&
+      !url.username &&
+      !url.password
+    );
   } catch {
     return false;
   }
@@ -136,4 +143,52 @@ export async function persistKitsuCatalogImage(
     throw new Error("O ImageKit retornou uma URL de imagem inválida.");
   }
   return result.url;
+}
+
+/**
+ * Persiste URLs temporárias assinadas do Kitsu uma única vez no ImageKit
+ * exclusivo do catálogo e guarda o endereço durável no cache PostgreSQL Admin.
+ */
+export async function persistKitsuTemporaryCatalogImage(
+  sourceUrl: string | null | undefined,
+  kitsuId: number,
+  kind: CatalogImageKind,
+): Promise<string | null | undefined> {
+  if (typeof sourceUrl !== "string" || !sourceUrl.trim()) return sourceUrl;
+  const cleanUrl = sourceUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch {
+    return cleanUrl;
+  }
+  if (!parsed.searchParams.has("X-Amz-Signature")) return cleanUrl;
+  if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0) {
+    throw new Error("Kitsu ID inválido para persistir a imagem.");
+  }
+
+  const cacheKey = `imagekit:catalog:kitsu:${kitsuId}:${kind}`;
+  const sql = await getHikariAdminSql();
+  const [cached] = await sql.query<{ payload: { url?: string } | null }>(
+    `SELECT "payload" FROM "hikari_kitsu_api_cache"
+     WHERE "cache_key" = $1 LIMIT 1`,
+    [cacheKey],
+  );
+  const cachedUrl = cached?.payload?.url?.trim();
+  if (cachedUrl) return cachedUrl;
+
+  const uploadedUrl = await persistKitsuCatalogImage(cleanUrl, kitsuId, kind);
+  if (!uploadedUrl || uploadedUrl === cleanUrl) return uploadedUrl;
+
+  await sql.query(
+    `INSERT INTO "hikari_kitsu_api_cache"
+       ("cache_key", "payload", "fetched_at", "created_at", "updated_at")
+     VALUES ($1, $2::jsonb, NOW(), NOW(), NOW())
+     ON CONFLICT ("cache_key") DO UPDATE SET
+       "payload" = EXCLUDED."payload",
+       "fetched_at" = NOW(),
+       "updated_at" = NOW()`,
+    [cacheKey, JSON.stringify({ url: uploadedUrl })],
+  );
+  return uploadedUrl;
 }
