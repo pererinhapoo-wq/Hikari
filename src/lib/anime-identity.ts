@@ -999,59 +999,6 @@ async function findMatchingTombstoneAliasesDetailed(
   const normTitles = collectNormalizedTitles(input);
   const inputDubbed = inferIsDubbedFromTitles(input);
 
-  // Explicit Kitsu imports must never be captured by AniList/MAL IDs or title matches.
-  // Reuse only an active row with the exact Kitsu ID; otherwise keep the incoming Hikari UUID.
-  if (input.kitsuCatalogImport && kitsuId !== null) {
-    const kitsuRows = await sql<CatalogAnimeIdentityRow>`
-      SELECT "id", "title", "anilistId", "malId", "kitsuId",
-             "titleRomaji", "titleEnglish", "titleNative",
-             "cover", "banner", "synopsis", "format", "status",
-             "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
-             "country_of_origin", "duplicate_of_id"
-      FROM "catalog_anime"
-      WHERE "kitsuId" = ${kitsuId}
-        AND "archived_at" IS NULL
-      LIMIT 2
-    `;
-    const compatibleKitsuRows = inputDubbed === null
-      ? kitsuRows
-      : kitsuRows.filter((row) => rowIsDubbed(row) === inputDubbed);
-    if (compatibleKitsuRows.length === 1) {
-      const row = compatibleKitsuRows[0]!;
-      return {
-        targetId: row.id,
-        reusedOriginalId: row.id !== requestedId,
-        matchedBy: "active_external",
-        sourceOldIds: [],
-        mergedEpisodeHistory: parseEpisodeHistoryArray(row.episode_history),
-      };
-    }
-    if (compatibleKitsuRows.length > 1) {
-      return {
-        targetId: requestedId || `local-${crypto.randomUUID()}`,
-        reusedOriginalId: false,
-        matchedBy: "new",
-        sourceOldIds: [],
-        mergedEpisodeHistory: [],
-        ambiguous: true,
-        conflictingCandidateIds: compatibleKitsuRows.map((row) => row.id),
-      };
-    }
-
-    // AniList/MAL são metadados externos, nunca identidade canônica de uma importação Kitsu.
-    // Se outro registro ativo já possuir esses IDs, executeUpsert detectará a colisão
-    // e retornará conflito explícito; não reutilize silenciosamente o ID legado.
-    return {
-      targetId: requestedId && requestedId.toLowerCase() !== "new"
-        ? requestedId
-        : crypto.randomUUID(),
-      reusedOriginalId: false,
-      matchedBy: "new",
-      sourceOldIds: [],
-      mergedEpisodeHistory: [],
-    };
-  }
-
   const tombstones = await sql<CatalogAnimeIdAliasRow>`
     SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
            "title_norm", "format", "year", "is_dubbed", "episode_history",
@@ -1790,6 +1737,61 @@ export async function resolveReregistrationTargetId(
         mergedEpisodeHistory: prevHist,
       };
     }
+  }
+
+  // Importação explícita do Kitsu: o Kitsu ID é a identidade externa autoritativa.
+  // Não reutilizar silenciosamente registros por AniList/MAL ou por título.
+  if (input.kitsuCatalogImport && kitsuId !== null) {
+    const kitsuRows = await sql<CatalogAnimeIdentityRow>`
+      SELECT "id", "title", "anilistId", "malId", "kitsuId",
+             "titleRomaji", "titleEnglish", "titleNative",
+             "cover", "banner", "synopsis", "format", "status",
+             "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+             "country_of_origin", "duplicate_of_id"
+      FROM "catalog_anime"
+      WHERE "kitsuId" = ${kitsuId}
+        AND "archived_at" IS NULL
+      LIMIT 2
+    `;
+    const inputDubbed = inferIsDubbedFromTitles(input);
+    const compatibleKitsuRows = inputDubbed === null
+      ? kitsuRows
+      : kitsuRows.filter((row) => rowIsDubbed(row) === inputDubbed);
+
+    if (compatibleKitsuRows.length === 1) {
+      const row = compatibleKitsuRows[0]!;
+      return {
+        targetId: row.id,
+        reusedOriginalId: row.id !== requestedId,
+        matchedBy: "active_external",
+        sourceOldIds: [],
+        mergedEpisodeHistory: parseEpisodeHistoryArray(row.episode_history),
+      };
+    }
+
+    if (compatibleKitsuRows.length > 1) {
+      return {
+        targetId: requestedId || `local-${crypto.randomUUID()}`,
+        reusedOriginalId: false,
+        matchedBy: "new",
+        sourceOldIds: [],
+        mergedEpisodeHistory: [],
+        ambiguous: true,
+        conflictingCandidateIds: compatibleKitsuRows.map((row) => row.id),
+      };
+    }
+
+    // AniList/MAL são metadados externos, nunca identidade canônica de uma importação Kitsu.
+    // Colisões desses IDs serão reportadas pelo executeUpsert como conflito explícito.
+    return {
+      targetId: requestedId && requestedId.toLowerCase() !== "new"
+        ? requestedId
+        : crypto.randomUUID(),
+      reusedOriginalId: false,
+      matchedBy: "new",
+      sourceOldIds: [],
+      mergedEpisodeHistory: [],
+    };
   }
 
   // 2. Verificar correspondência ativa via aliases, identificadores externos ou título.
