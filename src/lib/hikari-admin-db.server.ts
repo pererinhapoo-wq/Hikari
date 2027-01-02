@@ -14,6 +14,15 @@ export class HikariAdminDatabaseConfigurationError extends Error {
   }
 }
 
+export function isHikariAdminDatabaseEnabled(
+  env: HikariAdminDatabaseEnv = getDbRuntimeEnv() as HikariAdminDatabaseEnv,
+): boolean {
+  return (
+    env.HIKARI_ADMIN_DB_ENABLED?.trim().toLowerCase() === "true" &&
+    Boolean(env.HIKARI_ADMIN_DATABASE_URL?.trim())
+  );
+}
+
 export function resolveHikariAdminDatabaseUrl(
   env: HikariAdminDatabaseEnv = getDbRuntimeEnv() as HikariAdminDatabaseEnv,
 ): string {
