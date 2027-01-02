@@ -1,0 +1,40 @@
+name: Hikari Kitsu Global - Build Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/lib/api.ts"
+      - "src/lib/kitsu-import/kitsu-public-cache.server.ts"
+      - "migrations/admin/0009_kitsu_public_api_cache.sql"
+      - "scripts/bootstrap-admin-db.test.mjs"
+      - ".github/workflows/kitsu-global-validation.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm install
+
+      - name: Testar bootstrap do PostgreSQL Admin
+        run: node --test scripts/bootstrap-admin-db.test.mjs
+
+      - name: Build TanStack Start para Cloudflare
+        env:
+          VITE_TURNSTILE_SITE_KEY: ${{ secrets.VITE_TURNSTILE_SITE_KEY }}
+        run: npm run build
