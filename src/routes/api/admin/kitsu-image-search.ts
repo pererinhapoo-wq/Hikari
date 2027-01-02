@@ -18,10 +18,13 @@ function cleanText(value: unknown): string {
   return typeof value === "string" ? value.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() : "";
 }
 
-function imageUrl(value: unknown): string | null {
+function imageUrl(value: unknown, preferOriginal = false): string | null {
   if (!value || typeof value !== "object") return null;
   const image = value as Record<string, unknown>;
-  for (const key of ["large", "original", "medium", "small"]) {
+  const keys = preferOriginal
+    ? ["original", "large", "medium", "small"]
+    : ["large", "medium", "original", "small"];
+  for (const key of keys) {
     const candidate = image[key];
     if (typeof candidate === "string" && /^https:\/\//i.test(candidate)) return candidate;
   }
@@ -113,7 +116,7 @@ export const Route = createFileRoute("/api/admin/kitsu-image-search")({
               titleNative,
               synopsis: cleanText(attrs.synopsis) || cleanText(attrs.description),
               coverUrl: imageUrl(attrs.posterImage),
-              bannerUrl: imageUrl(attrs.coverImage),
+              bannerUrl: imageUrl(attrs.coverImage, true),
               format: cleanText(attrs.subtype).toUpperCase() || "TV",
               status: mapStatus(attrs.status),
               episodesCount: Number.isSafeInteger(episodeCount) && episodeCount > 0 ? episodeCount : null,
