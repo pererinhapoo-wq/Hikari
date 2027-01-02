@@ -5,6 +5,22 @@ const GATE_LEASE_MINUTES = 10;
 const GATE_WAIT_MS = 60_000;
 const POLL_INTERVAL_MS = 1_000;
 
+export class KitsuAnimeNotFoundError extends Error {
+  constructor() {
+    super("Anime não encontrado no Kitsu.");
+    this.name = "KitsuAnimeNotFoundError";
+  }
+}
+
+export class KitsuIncompleteRelationsError extends Error {
+  readonly incomplete: string[];
+  constructor(incomplete: string[]) {
+    super("O Kitsu retornou relações incompletas. Nenhuma entidade foi gravada; tente novamente.");
+    this.name = "KitsuIncompleteRelationsError";
+    this.incomplete = incomplete;
+  }
+}
+
 export interface KitsuEntityCachePayload {
   anime: { item: unknown; included: unknown[] };
   characters: { data: unknown[]; included: unknown[]; truncated: boolean; incompleteResponse: boolean; maxPagesReachedWithoutEndConfirmation: boolean };
