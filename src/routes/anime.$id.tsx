@@ -3004,10 +3004,12 @@ function AnimePageContent({
       },
     );
 
-    if (!isHydratedClient || !remote?.resolvedMobileBanner) {
+    if (!isHydratedClient) {
       return null;
     }
 
+    // As alternativas conhecidas localmente devem ser aplicadas já na hidratação,
+    // mesmo quando o payload remoto não contém resolvedMobileBanner.
     if (syncResolved) {
       return {
         forId: animeId,
