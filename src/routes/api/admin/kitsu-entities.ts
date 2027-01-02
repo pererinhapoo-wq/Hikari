@@ -5,6 +5,7 @@ import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { KitsuApiClient, sanitizeKitsuErrorMessage } from "@/lib/kitsu-import/kitsu-client.server";
 import {
   getOrFetchKitsuEntityBundle,
+  KitsuApiGateBusyError,
   KitsuAnimeNotFoundError,
   KitsuIncompleteRelationsError,
 } from "@/lib/kitsu-import/kitsu-entity-cache.server";
@@ -141,6 +142,9 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
           }
           if (error instanceof AdminGuardError) {
             return Response.json({ error: error.message }, { status: error.status });
+          }
+          if (error instanceof KitsuApiGateBusyError) {
+            return Response.json({ error: error.message, code: "KITSU_IMPORT_BUSY" }, { status: 503 });
           }
           if (error instanceof KitsuAnimeNotFoundError) {
             return Response.json({ error: error.message }, { status: 404 });
