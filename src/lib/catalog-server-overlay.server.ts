@@ -737,6 +737,7 @@ export async function resolveCatalogDetailAliasesForId(
   options?: {
     visCtx?: VisibilityIndexContext;
     catalogIndex?: CatalogIndex | null;
+    skipCatalogIndex?: boolean;
     redisOverride?: RedisEvalClient | null;
   },
 ): Promise<string[]> {
@@ -786,16 +787,18 @@ export async function resolveCatalogDetailAliasesForId(
           : getServerPublicVisibilityContext(undefined, {
               redisOverride: options?.redisOverride,
             }).catch(() => EMPTY_PUBLIC_VISIBILITY_CONTEXT),
-      options?.catalogIndex !== undefined
-        ? Promise.resolve(options.catalogIndex)
-        : activeSource === "turso"
-          ? loadCatalogIndex({
-              redisOverride: options?.redisOverride,
-              sourceOverride: activeSource,
-            })
-          : loadCatalogIndex({ redisOverride: options?.redisOverride }).catch(
-              () => null,
-            ),
+      options?.skipCatalogIndex
+        ? Promise.resolve(null)
+        : options?.catalogIndex !== undefined
+          ? Promise.resolve(options.catalogIndex)
+          : activeSource === "turso"
+            ? loadCatalogIndex({
+                redisOverride: options?.redisOverride,
+                sourceOverride: activeSource,
+              })
+            : loadCatalogIndex({ redisOverride: options?.redisOverride }).catch(
+                () => null,
+              ),
     ]);
 
     const mappedCanonical =
