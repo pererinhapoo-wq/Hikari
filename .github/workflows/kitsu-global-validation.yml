@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "src/lib/api.ts"
+      - "src/routes/api/admin/kitsu-image-search.ts"
       - "src/lib/kitsu-import/kitsu-public-cache.server.ts"
       - "migrations/admin/0009_kitsu_public_api_cache.sql"
       - "scripts/bootstrap-admin-db.test.mjs"
