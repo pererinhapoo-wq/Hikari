@@ -112,6 +112,16 @@ export const SPECIFIC_SEASON_MOBILE_ALTERNATIVES: Record<
     expectedYear: 2025,
     format: "TV",
   },
+  // Kizumonogatari I: Tekketsu-hen (AniList ID 21291 / Kitsu 11405)
+  // Arte mobile oficial do Kitsu; a proporção visual é respeitada pelo tamanho natural da imagem.
+  "21291": {
+    url: "https://media.kitsu.app/anime/cover_images/11405/original.jpg",
+    aspect: 1.5,
+    source: "kitsu-season",
+    initialObjectPosition: "50% 24%",
+    expectedYear: 2016,
+    format: "MOVIE",
+  },
   // Kizumonogatari III: Reiketsu-hen (AniList ID 21400 / MAL ID 31758 / Kitsu 11407)
   // Imagem de referência aprovada: Kitsu 11407 (1280x911, proporção 1.405:1), enquadramento 50% 24%
   "21400": {
