@@ -1244,8 +1244,9 @@ export async function applyDbCatalogOverlayToSlimList(
             redisOverride: options?.redisOverride,
           }),
   ]);
-  // O catálogo público é uma allowlist: fontes externas não podem publicar
-  // títulos que não estejam cadastrados e visíveis no catálogo local.
+  // Por padrão, o catálogo local continua sendo uma allowlist.
+  // Fluxos explicitamente integrados ao Kitsu Global podem manter resultados
+  // externos não cadastrados, sempre respeitando o contexto de visibilidade.
   if (!index) {
     if (includeBlocked) {
       return items.map((item) => ({
