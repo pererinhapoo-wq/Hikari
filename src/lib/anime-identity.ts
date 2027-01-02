@@ -1034,6 +1034,48 @@ async function findMatchingTombstoneAliasesDetailed(
         conflictingCandidateIds: compatibleKitsuRows.map((row) => row.id),
       };
     }
+
+    // An AniList/MAL match may be a legacy row for this same anime. Reuse it rather
+    // than creating a second active row that would violate the external-ID constraint.
+    const legacyExternalRows = await sql<CatalogAnimeIdentityRow>`
+      SELECT "id", "title", "anilistId", "malId", "kitsuId",
+             "titleRomaji", "titleEnglish", "titleNative",
+             "cover", "banner", "synopsis", "format", "status",
+             "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+             "country_of_origin", "duplicate_of_id"
+      FROM "catalog_anime"
+      WHERE "archived_at" IS NULL
+        AND (
+          (${parsePositiveIntId(input.anilistId)}::integer IS NOT NULL
+            AND "anilistId" = ${parsePositiveIntId(input.anilistId)})
+          OR (${parsePositiveIntId(input.malId)}::integer IS NOT NULL
+            AND "malId" = ${parsePositiveIntId(input.malId)})
+        )
+      LIMIT 3
+    `;
+    const compatibleLegacyRows = legacyExternalRows.filter((row) => rowIsDubbed(row) === isDubbed);
+    if (compatibleLegacyRows.length === 1) {
+      const row = compatibleLegacyRows[0]!;
+      return {
+        targetId: row.id,
+        reusedOriginalId: row.id !== requestedId,
+        matchedBy: "active_external",
+        sourceOldIds: [],
+        mergedEpisodeHistory: parseEpisodeHistoryArray(row.episode_history),
+      };
+    }
+    if (compatibleLegacyRows.length > 1) {
+      return {
+        targetId: requestedId || `local-${crypto.randomUUID()}`,
+        reusedOriginalId: false,
+        matchedBy: "new",
+        sourceOldIds: [],
+        mergedEpisodeHistory: [],
+        ambiguous: true,
+        conflictingCandidateIds: compatibleLegacyRows.map((row) => row.id),
+      };
+    }
+
     return {
       targetId: requestedId && requestedId.toLowerCase() !== "new"
         ? requestedId
