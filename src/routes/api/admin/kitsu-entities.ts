@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { KitsuApiClient, sanitizeKitsuErrorMessage } from "@/lib/kitsu-import/kitsu-client.server";
@@ -25,8 +26,29 @@ export const Route = createFileRoute("/api/admin/kitsu-entities")({
           const animeId = typeof (body as { animeId?: unknown } | null)?.animeId === "string"
             ? (body as { animeId: string }).animeId.trim()
             : "";
-          if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0 || !animeId || animeId.length > 200) {
-            return Response.json({ error: "ID Kitsu ou ID canônico do anime inválido." }, { status: 400 });
+          const isHikariUuid =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(animeId);
+          if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0 || !isHikariUuid) {
+            return Response.json({
+              error: "Informe um Kitsu ID válido e o UUID oficial do anime no Hikari Admin.",
+              code: "INVALID_HIKARI_ANIME_ID",
+            }, { status: 400 });
+          }
+
+          // Nunca associar entidades apenas com um ID recebido do navegador:
+          // confirmar que o UUID existe no PostgreSQL Admin e pertence ao Kitsu ID informado.
+          const adminSql = await getHikariAdminSql();
+          const [adminAnime] = await adminSql.query<{ id: string }>(
+            `SELECT "id" FROM "catalog_anime"
+             WHERE "id" = $1 AND "kitsuId" = $2
+             LIMIT 1`,
+            [animeId, kitsuId],
+          );
+          if (!adminAnime) {
+            return Response.json({
+              error: "O anime não foi encontrado no PostgreSQL Admin com esse Kitsu ID. Salve o anime antes de importar personagens e relações.",
+              code: "HIKARI_ANIME_NOT_CONFIRMED",
+            }, { status: 409 });
           }
 
           const client = getTursoEntitiesClient();
