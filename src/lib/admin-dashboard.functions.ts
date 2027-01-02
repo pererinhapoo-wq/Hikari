@@ -248,7 +248,7 @@ export type AdminCatalogSyncMetaInput = z.infer<
 export async function fetchAdminCatalogSyncMetaFromDb(
   sql: Sql,
   input?: AdminCatalogSyncMetaInput,
-  options?: { episodeSqlOverride?: Sql },
+  _options?: { episodeSqlOverride?: Sql },
 ): Promise<AdminCatalogSyncMetaItem[]> {
   const { stripCatalogImageVersion } = await import("@/lib/image-utils");
   const { toTimestampMs } = await import(
