@@ -1216,6 +1216,7 @@ export async function applyDbCatalogOverlayToSlimList(
   items: SlimAnime[],
   options?: {
     includeBlocked?: boolean;
+    includeUnmatched?: boolean;
     visCtx?: VisibilityIndexContext;
     catalogIndex?: CatalogIndex | null;
     redisOverride?: RedisEvalClient | null;
@@ -1226,6 +1227,7 @@ export async function applyDbCatalogOverlayToSlimList(
     return items;
   }
   const includeBlocked = Boolean(options?.includeBlocked);
+  const includeUnmatched = Boolean(options?.includeUnmatched);
   const [index, visCtx] = await Promise.all([
     options?.catalogIndex !== undefined
       ? Promise.resolve(options.catalogIndex)
@@ -1242,20 +1244,23 @@ export async function applyDbCatalogOverlayToSlimList(
             redisOverride: options?.redisOverride,
           }),
   ]);
-  // O catálogo público é uma allowlist: fontes externas não podem publicar
-  // títulos que não estejam cadastrados e visíveis no catálogo local.
+  // Por padrão, o catálogo local continua sendo uma allowlist.
+  // Fluxos explicitamente integrados ao Kitsu Global podem manter resultados
+  // externos não cadastrados, sempre respeitando o contexto de visibilidade.
   if (!index) {
-    if (!includeBlocked) return [];
-    return items.map((item) => ({
-      ...item,
-      hasEpisode: false,
-      isDubbed: false,
-    }));
+    if (includeBlocked) {
+      return items.map((item) => ({
+        ...item,
+        hasEpisode: false,
+        isDubbed: false,
+      }));
+    }
+    return includeUnmatched ? filterPublicAnimes(items, visCtx) : [];
   }
 
   const next = items.flatMap((item) => {
     const match = findMatchingRow(index, item);
-    if (!match) return [];
+    if (!match) return includeUnmatched ? [item] : [];
     return [mergeRowIntoSlim(item, match)];
   });
 
@@ -1265,6 +1270,7 @@ export async function applyDbCatalogOverlayToSlimList(
 export async function applyDbCatalogOverlayToHome(
   catalog: HomeCatalog,
   options?: {
+    includeUnmatched?: boolean;
     visCtx?: VisibilityIndexContext;
     catalogIndex?: CatalogIndex | null;
     redisOverride?: RedisEvalClient | null;
@@ -1281,12 +1287,16 @@ export async function applyDbCatalogOverlayToHome(
         }),
   ]);
 
+  const includeUnmatched = Boolean(options?.includeUnmatched);
   const enrichList = (list: SlimAnime[]): SlimAnime[] => {
-    if (!index) return [];
+    if (!index) {
+      return includeUnmatched ? filterPublicAnimes(list, visCtx) : [];
+    }
     return filterPublicAnimes(
       list.flatMap((item) => {
         const match = findMatchingRow(index, item);
-        return match ? [mergeRowIntoSlim(item, match)] : [];
+        if (!match) return includeUnmatched ? [item] : [];
+        return [mergeRowIntoSlim(item, match)];
       }),
       visCtx,
     );

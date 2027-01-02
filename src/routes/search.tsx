@@ -26,6 +26,7 @@ import {
 } from "react";
 
 import {
+  fetchBrowse,
   fetchGenres,
   searchCatalog,
 } from "@/lib/api";
@@ -181,6 +182,27 @@ export const Route =
             hasNext: false,
             source: "kitsu" as const,
           },
+          genres: [] as string[],
+        };
+      }
+
+      const hasBrowseFilters = Boolean(
+        searchParams.genre ||
+        searchParams.year ||
+        searchParams.format ||
+        searchParams.status ||
+        searchParams.sort
+      );
+
+      // A página de exploração começa por Em Alta, usando o endpoint Kitsu
+      // compartilhado e cacheado no servidor TanStack Start.
+      if (!searchParams.q && !hasBrowseFilters) {
+        const fetched = await fetchBrowse({
+          data: { section: "trending", page },
+        });
+        const result = normalizeSearchResult(fetched, page);
+        return {
+          result,
           genres: [] as string[],
         };
       }
@@ -953,8 +975,16 @@ function SearchPage() {
 
     const rawQuery = (search.q ?? "").trim();
 
+    const hasLocalSearchOrFilters = Boolean(
+      rawQuery ||
+      search.genre ||
+      search.year ||
+      search.format ||
+      search.status
+    );
+
     const localHits =
-      currentPage === 1
+      currentPage === 1 && hasLocalSearchOrFilters
         ? overlayList([], locals).filter((anime) => {
             const isHentai =
               anime.genres?.some(
@@ -1386,14 +1416,35 @@ function SearchPage() {
             </section>
           )}
 
-          {!hasQuery && (
+          {!hasQuery && hasAnimes && (
+            <section className="space-y-4">
+              <div className="flex items-center gap-2">
+                <Sparkles className="size-4 text-purple-300" />
+                <h2 className="text-lg font-semibold text-white">Em alta no Kitsu</h2>
+              </div>
+              <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+                {items.map((anime) => (
+                  <AnimeCard key={anime.id} anime={anime} size="lg" />
+                ))}
+              </div>
+              <div ref={animeSentinelRef} className="h-6" aria-hidden="true" />
+              {result.hasNext && (
+                <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-400">
+                  <div className="size-3.5 animate-spin rounded-full border-2 border-purple-500 border-t-transparent" />
+                  <span>Carregando mais animes em alta...</span>
+                </div>
+              )}
+            </section>
+          )}
+
+          {!hasQuery && !hasAnimes && (
             <div className="py-20 text-center">
               <SearchIcon className="mx-auto size-8 text-zinc-500" />
               <p className="mt-4 font-display text-2xl text-zinc-200">
-                Pesquise um anime
+                Animes em alta
               </p>
               <p className="mt-2 text-sm text-zinc-400">
-                Digite o nome do anime para ver os resultados.
+                Não foi possível carregar os animes em alta agora.
               </p>
             </div>
           )}
