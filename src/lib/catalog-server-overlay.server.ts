@@ -1217,6 +1217,7 @@ export async function applyDbCatalogOverlayToSlimList(
   options?: {
     includeBlocked?: boolean;
     includeUnmatched?: boolean;
+    excludeMatched?: boolean;
     visCtx?: VisibilityIndexContext;
     catalogIndex?: CatalogIndex | null;
     redisOverride?: RedisEvalClient | null;
@@ -1228,6 +1229,7 @@ export async function applyDbCatalogOverlayToSlimList(
   }
   const includeBlocked = Boolean(options?.includeBlocked);
   const includeUnmatched = Boolean(options?.includeUnmatched);
+  const excludeMatched = Boolean(options?.excludeMatched);
   const [index, visCtx] = await Promise.all([
     options?.catalogIndex !== undefined
       ? Promise.resolve(options.catalogIndex)
@@ -1255,13 +1257,17 @@ export async function applyDbCatalogOverlayToSlimList(
         isDubbed: false,
       }));
     }
-    return includeUnmatched ? filterPublicAnimes(items, visCtx) : [];
+    // Sem o índice do Admin não é possível provar que um título é novo.
+    // Kitsu Global falha fechado para nunca exibir animes já cadastrados.
+    return excludeMatched ? [] : includeUnmatched ? filterPublicAnimes(items, visCtx) : [];
   }
 
   const next = items.flatMap((item) => {
     const match = findMatchingRow(index, item);
-    if (!match) return includeUnmatched ? [item] : [];
-    return [mergeRowIntoSlim(item, match)];
+    if (match) {
+      return excludeMatched ? [] : [mergeRowIntoSlim(item, match)];
+    }
+    return includeUnmatched ? [item] : [];
   });
 
   return visCtx ? filterPublicAnimes(next, visCtx) : next;
@@ -1271,6 +1277,7 @@ export async function applyDbCatalogOverlayToHome(
   catalog: HomeCatalog,
   options?: {
     includeUnmatched?: boolean;
+    excludeMatched?: boolean;
     visCtx?: VisibilityIndexContext;
     catalogIndex?: CatalogIndex | null;
     redisOverride?: RedisEvalClient | null;
@@ -1288,27 +1295,36 @@ export async function applyDbCatalogOverlayToHome(
   ]);
 
   const includeUnmatched = Boolean(options?.includeUnmatched);
-  const enrichList = (list: SlimAnime[]): SlimAnime[] => {
+  const excludeMatched = Boolean(options?.excludeMatched);
+  const enrichList = (
+    list: SlimAnime[],
+    excludeRegistered = excludeMatched,
+  ): SlimAnime[] => {
     if (!index) {
-      return includeUnmatched ? filterPublicAnimes(list, visCtx) : [];
+      // Sem índice autoritativo, não exibir listas Kitsu que podem conter
+      // títulos já cadastrados no HIKARI ADMIN.
+      return excludeRegistered ? [] : includeUnmatched ? filterPublicAnimes(list, visCtx) : [];
     }
     return filterPublicAnimes(
       list.flatMap((item) => {
         const match = findMatchingRow(index, item);
-        if (!match) return includeUnmatched ? [item] : [];
-        return [mergeRowIntoSlim(item, match)];
+        if (match) {
+          return excludeRegistered ? [] : [mergeRowIntoSlim(item, match)];
+        }
+        return includeUnmatched ? [item] : [];
       }),
       visCtx,
     );
   };
 
-  const todaySchedule = enrichList(catalog.todaySchedule);
+  // A agenda é local do Hikari; não é uma lista importada do Kitsu.
+  const todaySchedule = enrichList(catalog.todaySchedule, false);
   const trending = enrichList(catalog.trending);
   const popular = enrichList(catalog.popular);
   const top = enrichList(catalog.top);
   const resolvedSeasonCode = catalog.seasonCode ?? currentAnimeSeason().season;
   const season = mergeCurrentSeasonDbItems(
-    enrichList(catalog.season),
+    enrichList(catalog.season, false),
     resolvedSeasonCode,
     catalog.seasonYear,
     { index, visCtx },
