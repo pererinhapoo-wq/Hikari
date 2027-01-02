@@ -6581,7 +6581,7 @@ export const fetchHomeCatalog =
               visible.length < 18 && offset <= 80;
               offset += 20
             ) {
-              const page = await kitsuFetch<KitsuList>(
+              const page = await kitsuFetch<{ data?: KitsuAnimeItem[] }>(
                 `/anime?sort=-userCount&page[limit]=20&page[offset]=${offset}`,
               ).catch(() => ({ data: [] as KitsuAnimeItem[] }));
               if (!page.data?.length) break;
