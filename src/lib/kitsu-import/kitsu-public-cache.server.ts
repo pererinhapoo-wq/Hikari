@@ -3,7 +3,7 @@ import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 const FRESH_TTL_HOURS = 6;
 const STALE_TTL_DAYS = 30;
 const MIN_GLOBAL_INTERVAL_MS = 750;
-const LEASE_MS = 30_000;
+const LEASE_MS = 360_000;
 const WAIT_MS = 25_000;
 const POLL_MS = 400;
 const REQUEST_TIMEOUT_MS = 12_000;
@@ -106,7 +106,9 @@ function retryAfterMs(value: string | null): number {
 
 async function fetchKitsuJson<T>(path: string, token: string): Promise<T> {
   await waitForGlobalSlot();
-  const url = new URL(path, "https://kitsu.io/api/edge");
+  const url = /^https:\/\//i.test(path)
+    ? new URL(path)
+    : new URL(`https://kitsu.io/api/edge${path.startsWith("/") ? path : `/${path}`}`);
   if (url.origin !== "https://kitsu.io" || !url.pathname.startsWith("/api/edge/")) {
     throw new Error("Destino Kitsu inválido.");
   }
