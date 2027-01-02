@@ -87,8 +87,23 @@ function toSql(
   return sql;
 }
 
+function useNeonPooledEndpoint(connectionString: string): string {
+  try {
+    const url = new URL(connectionString);
+    const labels = url.hostname.split(".");
+    const endpoint = labels[0];
+    if (endpoint?.startsWith("ep-") && !endpoint.endsWith("-pooler")) {
+      labels[0] = `${endpoint}-pooler`;
+      url.hostname = labels.join(".");
+    }
+    return url.toString();
+  } catch {
+    return connectionString;
+  }
+}
+
 async function getPool(): Promise<import("pg").Pool> {
-  const connectionString = resolveHikariAdminDatabaseUrl();
+  const connectionString = useNeonPooledEndpoint(resolveHikariAdminDatabaseUrl());
   if (
     globalRef.__hikariAdminPool__ &&
     globalRef.__hikariAdminPoolUrl__ === connectionString
@@ -113,7 +128,7 @@ async function getPool(): Promise<import("pg").Pool> {
       // Um client é usado por checkout (inclusive toda a transação) e descartado
       // ao ser devolvido ao pool, evitando reutilizar conexões já fechadas.
       maxUses: 1,
-      connectionTimeoutMillis: 8000,
+      connectionTimeoutMillis: 30000,
       idleTimeoutMillis: 30000,
       types: {
         getTypeParser(oid, format) {
