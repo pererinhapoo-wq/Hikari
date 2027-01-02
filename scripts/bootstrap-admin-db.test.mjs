@@ -192,6 +192,8 @@ test("migrations/admin/ cria as 11 tabelas-base e as tabelas auxiliares Kitsu, e
         ...ADMIN_REQUIRED_TABLES,
         "admin_kitsu_entity_cache",
         "admin_kitsu_api_gate",
+        "hikari_kitsu_api_cache",
+        "hikari_kitsu_api_control",
         ADMIN_MIGRATIONS_TABLE,
       ].sort(),
     );
