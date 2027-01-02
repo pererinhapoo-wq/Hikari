@@ -16,7 +16,6 @@ import { withEpisodeTransaction } from "@/lib/episode-db";
 import {
   deleteEpisodeMetadataFromEpisodeDb,
   EpisodeMetadataConflictError,
-  upsertEpisodeMetadataInEpisodeDb,
 } from "@/lib/episode-persistence.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
