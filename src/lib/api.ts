@@ -6460,7 +6460,11 @@ export const fetchHomeCatalog =
         );
         const overlaid = await applyDbCatalogOverlayToHome(
           { ...catalog, todaySchedule: [] },
-          { visCtx: sharedVisCtx, includeUnmatched: true },
+          {
+            visCtx: sharedVisCtx,
+            includeUnmatched: true,
+            excludeMatched: true,
+          },
         );
         emitCacheDiagnostic({
           domain: "home",
@@ -6484,12 +6488,14 @@ export const fetchHomeCatalog =
                 heroItems: await applyDbCatalogOverlayToSlimList(heroItems, {
                   visCtx: sharedVisCtx,
                   includeUnmatched: true,
+                  excludeMatched: true,
                 }),
               }
             : {}),
           emAltaItems: await applyDbCatalogOverlayToSlimList(emAltaItems, {
             visCtx: sharedVisCtx,
             includeUnmatched: true,
+            excludeMatched: true,
           }),
         };
       } catch (err) {
@@ -7337,6 +7343,7 @@ export async function executeSearchCatalog(
       visCtx,
       redisOverride: options?.redisOverride,
       includeUnmatched: true,
+      excludeMatched: true,
     });
     const finalItems = sortByHasEpisodeFirst(overlaid);
     emitCacheDiagnostic({
@@ -7361,7 +7368,8 @@ export async function executeSearchCatalog(
   } catch {
     return {
       ...safeResult,
-      items: visibleCachedItems,
+      items: [],
+      hasNext: false,
     };
   }
 }
@@ -10385,22 +10393,18 @@ export async function executeBrowseCatalog(
   const visibleItems = filterPublicAnimes(result.items, visCtx);
 
   try {
-    const {
-      appendCurrentSeasonDbItems,
-      applyDbCatalogOverlayToSlimList,
-    } = await import("@/lib/catalog-server-overlay.server");
+    const { applyDbCatalogOverlayToSlimList } = await import(
+      "@/lib/catalog-server-overlay.server"
+    );
     let overlaid = await applyDbCatalogOverlayToSlimList(visibleItems, {
       visCtx,
       redisOverride: options?.redisOverride,
       includeUnmatched: true,
+      excludeMatched: true,
     });
     if (data.section === "season") {
-      if (page === 1 && !genre) {
-        overlaid = await appendCurrentSeasonDbItems(overlaid, season, year, {
-          visCtx,
-          redisOverride: options?.redisOverride,
-        });
-      }
+      // A exploração Kitsu deve conter apenas títulos ausentes do Admin.
+      // Não anexar registros locais da temporada a esta lista.
       overlaid = overlaid.filter((item) =>
         matchesAnimeSeasonYear(item, season, year),
       );
@@ -10426,12 +10430,8 @@ export async function executeBrowseCatalog(
   } catch {
     return {
       ...result,
-      items:
-        data.section === "season"
-          ? visibleItems.filter((item) =>
-              matchesAnimeSeasonYear(item, season, year),
-            )
-          : visibleItems,
+      items: [],
+      hasNext: false,
     };
   }
 }

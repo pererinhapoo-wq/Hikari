@@ -32,8 +32,6 @@ import {
 } from "@/lib/api";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import {
-  getCachedAnimeSearch,
-  setCachedAnimeSearch,
   getCachedUserSearch,
   setCachedUserSearch,
   setKnownSearchViewerId,
@@ -50,12 +48,7 @@ import {
   STATUS_PT,
 } from "@/lib/labels";
 
-import { overlayList } from "@/lib/overlay";
 import { normalizeSearchResult } from "@/lib/search-result-normalization";
-import {
-  mergeLocalAndRemoteSearchResults,
-  searchScore,
-} from "@/lib/anime-search-ranking";
 import { searchUsers, type SearchUserItem } from "@/lib/profile.functions";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
@@ -207,21 +200,12 @@ export const Route =
         };
       }
 
-      let result = getCachedAnimeSearch(searchParams);
-      if (!result) {
-        const fetched = await runWithAdaptiveChallenge(() =>
-          searchCatalog({
-            data: searchParams,
-          }),
-        );
-        result = normalizeSearchResult(fetched, page);
-        const fetchedItems = (fetched as unknown as { items?: unknown } | null)?.items;
-        if (Array.isArray(fetchedItems)) {
-          setCachedAnimeSearch(searchParams, result);
-        }
-      } else {
-        result = normalizeSearchResult(result, page);
-      }
+      const fetched = await runWithAdaptiveChallenge(() =>
+        searchCatalog({
+          data: searchParams,
+        }),
+      );
+      const result = normalizeSearchResult(fetched, page);
 
       return {
         result,
@@ -973,58 +957,10 @@ function SearchPage() {
       return [];
     }
 
-    const rawQuery = (search.q ?? "").trim();
-
-    const hasLocalSearchOrFilters = Boolean(
-      rawQuery ||
-      search.genre ||
-      search.year ||
-      search.format ||
-      search.status
-    );
-
-    const localHits =
-      currentPage === 1 && hasLocalSearchOrFilters
-        ? overlayList([], locals).filter((anime) => {
-            const isHentai =
-              anime.genres?.some(
-                (genre) => genre.trim().toLowerCase() === "hentai",
-              ) ?? false;
-
-            if (isHentai) return false;
-
-            if (rawQuery && searchScore(anime, rawQuery) <= 0) {
-              return false;
-            }
-
-            if (search.genre && !anime.genres.includes(search.genre)) {
-              return false;
-            }
-
-            if (search.year && String(anime.year ?? "") !== search.year) {
-              return false;
-            }
-
-            if (search.format && anime.format !== search.format) {
-              return false;
-            }
-
-            if (search.status && anime.status !== search.status) {
-              return false;
-            }
-
-            return true;
-          })
-        : [];
-
-    const remote = overlayList(remoteAnimeItems, locals, {
-      includeExtras: false,
-      mapMatched: (mapped, remoteItem) => ({
-        ...mapped,
-        popularity: mapped.popularity ?? remoteItem.popularity ?? null,
-        score: mapped.score ?? remoteItem.score ?? null,
-      }),
-    }).filter((anime) => {
+    // O servidor já removeu todos os Kitsu IDs encontrados no HIKARI ADMIN.
+    // Não mesclar resultados locais aqui, pois isso recolocaria animes do banco
+    // na lista que deve conter exclusivamente títulos ainda não cadastrados.
+    return remoteAnimeItems.filter((anime) => {
       const isHentai =
         anime.genres?.some(
           (genre) => genre.trim().toLowerCase() === "hentai",
@@ -1032,33 +968,7 @@ function SearchPage() {
 
       return !isHentai;
     });
-
-    if (currentPage === 1 && rawQuery) {
-      return mergeLocalAndRemoteSearchResults(
-        remote,
-        localHits,
-        rawQuery,
-        search.sort,
-      );
-    }
-
-    // Sem consulta ou páginas seguintes: preserva a ordenação natural do catálogo remoto
-    // (ou ordenação explícita selecionada) mantendo títulos com episódio primeiro.
-    return mergeLocalAndRemoteSearchResults(remote, localHits, undefined, search.sort);
-  }, [
-    activeTab,
-    currentPage,
-    locals,
-    remoteAnimeItems,
-    search.q,
-    search.genre,
-    search.year,
-    search.format,
-    search.status,
-    search.sort,
-    search.adult,
-  ]);
-
+  }, [activeTab, remoteAnimeItems]);
   /*
    * =========================================================
    * FILTROS
