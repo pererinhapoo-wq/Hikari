@@ -5,6 +5,7 @@ import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { getProfileSql } from "@/lib/profile-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getOperationsSql } from "@/lib/operations-db";
+import { getCore2Sql } from "@/lib/core2-db";
 import { getTursoEntitiesClient } from "@/lib/turso-entities";
 
 type SqlReader = {
@@ -113,18 +114,42 @@ export const Route = createFileRoute("/api/admin/anime-identity-migration")({
             return Response.json({ error: "Os IDs antigo e novo precisam ser diferentes." }, { status: 400 });
           }
 
-          const [adminSql, profileSql, commentsSql, operationsSql] = await Promise.all([
+          const [adminSql, profileSql, commentsSql, operationsSql, core2Sql] = await Promise.all([
             getHikariAdminSql(),
             getProfileSql(),
             getCommentsSql(),
             getOperationsSql(),
+            getCore2Sql(),
           ]);
 
-          const [adminRefs, profileRefs, commentsRefs, operationsRefs] = await Promise.all([
+          const [adminRefs, profileRefs, commentsRefs, operationsRefs, core2Refs, core2Calendar, core2Episodes] = await Promise.all([
             inspectPostgresReferences(adminSql, oldId),
             inspectPostgresReferences(profileSql, oldId),
             inspectPostgresReferences(commentsSql, oldId),
             inspectPostgresReferences(operationsSql, oldId),
+            inspectPostgresReferences(core2Sql, oldId),
+            core2Sql.query<{ schedules: number; anilist20Schedules: number; recurrences: number }>(
+              `SELECT
+                 (SELECT COUNT(*)::int FROM "catalog_airing_schedule" WHERE "animeId" = $1) AS schedules,
+                 (SELECT COUNT(*)::int FROM "catalog_airing_schedule" WHERE "anilistId" = 20) AS "anilist20Schedules",
+                 (SELECT COUNT(*)::int FROM "catalog_weekly_recurrence" WHERE "animeId" = $1) AS recurrences`,
+              [oldId],
+            ),
+            core2Sql.query<{
+              id: string;
+              animeId: string;
+              seasonNumber: number;
+              number: number;
+              audio: string | null;
+              published: boolean;
+              sync_source: string | null;
+            }>(
+              `SELECT "id", "animeId", "seasonNumber", "number", "audio", "published", "sync_source"
+               FROM "catalog_episode"
+               WHERE "animeId" = $1
+               ORDER BY "seasonNumber", "number", "audio", "id"`,
+              [oldId],
+            ),
           ]);
 
           const [sourceAnime, targetAnime, aliasRows] = await Promise.all([
@@ -165,11 +190,14 @@ export const Route = createFileRoute("/api/admin/anime-identity-migration")({
             sourceAnime: sourceAnime[0] ?? null,
             targetAnime: targetAnime[0] ?? null,
             adminAliases: aliasRows,
+            core2Calendar: core2Calendar[0] ?? { schedules: 0, anilist20Schedules: 0, recurrences: 0 },
+            core2Episodes,
             references: {
               admin: adminRefs,
               profile: profileRefs,
               comments: commentsRefs,
               operations: operationsRefs,
+              core2: core2Refs,
               entities: entitiesRefs,
             },
             totals: {
@@ -177,9 +205,10 @@ export const Route = createFileRoute("/api/admin/anime-identity-migration")({
               profile: profileRefs.reduce((sum, item) => sum + item.count, 0),
               comments: commentsRefs.reduce((sum, item) => sum + item.count, 0),
               operations: operationsRefs.reduce((sum, item) => sum + item.count, 0),
+              core2: core2Refs.reduce((sum, item) => sum + item.count, 0),
               entities: entitiesRefs.reduce((sum, item) => sum + item.count, 0),
             },
-            note: "Prévia somente leitura. Calendário/CORE2, cache, IDs de episódio e campos JSON ainda exigem validação específica antes de qualquer migração.",
+            note: "Prévia somente leitura. CORE2 foi incluído no inventário de referências animeId, calendário e IDs de episódios. Cache e campos JSON ainda exigem validação específica antes de qualquer migração.",
           });
         } catch (error) {
           if (error instanceof CrossSiteRequestError) {
