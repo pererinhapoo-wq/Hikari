@@ -3680,7 +3680,7 @@ function AnimePageContent({
       <section className="relative z-20 -mx-4 sm:-mx-6">
         <div
           key={`banner-${anime.id}`}
-          className="relative max-sm:aspect-[11/8] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden"
+          className="relative max-sm:h-[22rem] max-sm:min-[380px]:h-[24rem] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden"
         >
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#151126] via-[#0d0b18] to-bg" />
           {shouldRenderDesktopCoverBlur ? (
@@ -3696,7 +3696,7 @@ function AnimePageContent({
                 fetchPriority="low"
                 decoding="async"
                 className={cn(
-                  "size-full object-cover object-center blur-sm scale-110",
+                  "size-full object-cover object-center blur-sm scale-110 max-sm:hidden",
                   !effectiveMobileSourceUrl &&
                     !isAdminBanner &&
                     !activeMobileBannerState &&
@@ -3764,7 +3764,7 @@ function AnimePageContent({
                     activeMobileBannerState?.initialObjectPosition ?? "50% 24%",
                 }}
                 className={cn(
-                  "size-full object-cover max-sm:object-contain max-sm:!object-top object-center sm:!object-center",
+                  "size-full object-cover object-center sm:!object-center transition-[object-position,opacity] duration-500",
                   !effectiveMobileSourceUrl && "max-sm:hidden",
                   !validDesktopBannerUrl && "sm:hidden",
                 )}
