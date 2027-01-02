@@ -803,6 +803,9 @@ export async function handlePostCatalogEpisode(
 
       const upsertResult = await tx.query<{
         id: string;
+        animeId: string;
+        seasonNumber: number;
+        number: number;
         thumbnail: string | null;
         published: boolean;
         publishedAt: string | null;
