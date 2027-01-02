@@ -975,8 +975,16 @@ function SearchPage() {
 
     const rawQuery = (search.q ?? "").trim();
 
+    const hasLocalSearchOrFilters = Boolean(
+      rawQuery ||
+      search.genre ||
+      search.year ||
+      search.format ||
+      search.status
+    );
+
     const localHits =
-      currentPage === 1
+      currentPage === 1 && hasLocalSearchOrFilters
         ? overlayList([], locals).filter((anime) => {
             const isHentai =
               anime.genres?.some(
