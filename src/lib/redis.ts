@@ -2614,8 +2614,8 @@ export async function setRedisHomeSeason(
   }
 }
 
-const HOME_EPISODES_REDIS_KEY = "hikari:home:episodes:v3";
-const HOME_EPISODES_GEN_KEY = "hikari:home:episodes:gen:v3";
+const HOME_EPISODES_REDIS_KEY = "hikari:home:episodes:v4";
+const HOME_EPISODES_GEN_KEY = "hikari:home:episodes:gen:v4";
 const HOME_EPISODES_REDIS_TTL_SEC = 180; // 180 segundos
 
 const PUBLIC_CATALOG_EPISODES_REDIS_KEY = "hikari:catalog:episodes:public:v3";
