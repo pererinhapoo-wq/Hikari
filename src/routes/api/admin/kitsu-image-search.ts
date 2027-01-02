@@ -1,6 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { createServerOnlyFn } from "@tanstack/react-start";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
+
+const loadKitsuPublicCacheServer = createServerOnlyFn(() =>
+  import("@/lib/kitsu-import/kitsu-public-cache.server"),
+);
 
 type KitsuResource = {
   id: string;
@@ -56,23 +61,16 @@ export const Route = createFileRoute("/api/admin/kitsu-image-search")({
             return Response.json({ error: "Digite pelo menos 2 caracteres para pesquisar." }, { status: 400 });
           }
 
-          const kitsuUrl = new URL("https://kitsu.io/api/edge/anime");
-          kitsuUrl.searchParams.set("filter[text]", query);
-          kitsuUrl.searchParams.set("page[limit]", "10");
-          kitsuUrl.searchParams.set("include", "genres,categories,mappings");
-
-          const response = await fetch(kitsuUrl, {
-            headers: { Accept: "application/vnd.api+json", "User-Agent": "Hikari-Admin/1.0" },
-            signal: AbortSignal.timeout(10000),
+          const params = new URLSearchParams({
+            "filter[text]": query,
+            "page[limit]": "10",
+            include: "genres,categories,mappings",
           });
-          if (!response.ok) {
-            return Response.json(
-              { error: response.status === 429 ? "O Kitsu limitou temporariamente as pesquisas. Aguarde um pouco." : "Não foi possível consultar o Kitsu agora." },
-              { status: response.status === 429 ? 429 : 502 },
-            );
-          }
-
-          const payload = await response.json() as { data?: KitsuResource[]; included?: KitsuResource[] };
+          const { fetchKitsuPublicJson } = await loadKitsuPublicCacheServer();
+          const payload = await fetchKitsuPublicJson<{
+            data?: KitsuResource[];
+            included?: KitsuResource[];
+          }>(`/anime?${params.toString()}`);
           const included = new Map((payload.included ?? []).map((item) => [`${item.type ?? ""}:${item.id}`, item]));
           const items = (payload.data ?? []).slice(0, 10).map((anime) => {
             const attrs = anime.attributes ?? {};
@@ -136,8 +134,15 @@ export const Route = createFileRoute("/api/admin/kitsu-image-search")({
           if (err instanceof AdminGuardError) {
             return Response.json({ error: err.message }, { status: err.status });
           }
+          const message = err instanceof Error ? err.message : String(err ?? "");
+          if (/429|pausa global|cooldown/i.test(message)) {
+            return Response.json(
+              { error: "O Kitsu está em pausa temporária. Aguarde um pouco e tente novamente." },
+              { status: 429 },
+            );
+          }
           console.error("[api/admin/kitsu-image-search] Erro:", err);
-          return Response.json({ error: "Erro interno ao consultar o Kitsu." }, { status: 500 });
+          return Response.json({ error: "Não foi possível consultar o Kitsu agora." }, { status: 502 });
         }
       },
     },
