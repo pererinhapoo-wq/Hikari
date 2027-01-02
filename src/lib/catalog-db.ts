@@ -61,20 +61,19 @@ export async function getCatalogSql(): Promise<Sql> {
   return getNeonDatabaseSql("catalog");
 }
 
-/** True only when the dedicated, restricted legacy catalog secret exists. */
+/**
+ * CORE 1 is intentionally disabled for all public site reads.
+ * Keep the connection registration only for controlled maintenance/recovery;
+ * never let public catalog code treat its configured URL as an active source.
+ */
 export function isCoreCatalogDatabaseConfigured(
-  envObj: Record<string, string | undefined> =
+  _envObj: Record<string, string | undefined> =
     typeof process !== "undefined" ? process.env : {},
 ): boolean {
-  return Boolean(readDatabaseEnvUrl(CORE_CATALOG_DATABASE_ID, envObj));
+  return false;
 }
 
-/** Read-only CORE catalog access. Never expose this handle to mutations. */
+/** Public code must not open a connection to the retired CORE 1 catalog. */
 export async function getCoreCatalogSql(): Promise<Sql> {
-  if (typeof window !== "undefined") {
-    throw new Error(
-      "@/lib/catalog-db is server-only — call getCoreCatalogSql() from server code.",
-    );
-  }
-  return getNeonDatabaseSql(CORE_CATALOG_DATABASE_ID);
+  throw new Error("CORE 1 catalog reads are disabled for the public Hikari site.");
 }
