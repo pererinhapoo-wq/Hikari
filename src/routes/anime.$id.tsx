@@ -3707,11 +3707,24 @@ function AnimePageContent({
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#151126]/75 via-[#0d0b18]/65 to-bg" />
             </>
           ) : null}
+          {effectiveMobileSourceUrl && shouldRenderPicture ? (
+            <img
+              key={`banner-mobile-fill-${anime.id}-${effectiveMobileSourceUrl}`}
+              src={anilistImage(effectiveMobileSourceUrl, 640)}
+              alt=""
+              aria-hidden="true"
+              sizes="100vw"
+              loading="eager"
+              fetchPriority="low"
+              decoding="async"
+              className="pointer-events-none absolute inset-0 size-full object-cover object-center blur-xl scale-110 max-sm:block sm:hidden"
+            />
+          ) : null}
           {shouldRenderPicture ? (
             <picture
               key={`picture-${anime.id}-${validDesktopBannerUrl ?? "none"}-${effectiveMobileSourceUrl ?? "none"}`}
               className={cn(
-                "relative block size-full",
+                "relative z-10 block size-full",
                 !validDesktopBannerUrl && "sm:hidden",
                 !effectiveMobileSourceUrl && "max-sm:hidden",
               )}
@@ -3764,7 +3777,7 @@ function AnimePageContent({
                     activeMobileBannerState?.initialObjectPosition ?? "50% 24%",
                 }}
                 className={cn(
-                  "size-full object-cover object-center sm:!object-center",
+                  "size-full object-contain object-center max-sm:object-contain sm:!object-cover sm:!object-center",
                   !effectiveMobileSourceUrl && "max-sm:hidden",
                   !validDesktopBannerUrl && "sm:hidden",
                 )}
