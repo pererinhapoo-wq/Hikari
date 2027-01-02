@@ -1,5 +1,6 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { getCoreCatalogSql, isCoreCatalogDatabaseConfigured } from "@/lib/catalog-db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
@@ -1118,13 +1119,12 @@ export async function executeGetCatalogEpisodes(
 
 /**
  * Consulta segura de metadados/episódios para a página `/watch/$id/$ep`:
- * - Resolve ID AniList / aliases / ID canônico diretamente no Neon CORE (preservando rascunhos
- *   ainda não replicados no Turso).
- * - Recupera metadados e imagens mesmo quando `published = false`.
- * - Para visitantes não administradores, remove estritamente `hikariPlayerEpisodeId` e
- *   `videoUrl..videoUrl5` de episódios não publicados, impedindo vazamento/liberação de reprodução.
- * - Usa cache L1 (RAM) e L2 (Redis com fence) + singleflight estritamente para resultados públicos
- *   já sanitizados, mantendo o escopo administrativo rigorosamente isolado.
+ * - Resolve identidade, temporadas e episódios pelo PostgreSQL administrativo, fonte autoritativa
+ *   das publicações feitas no Admin.
+ * - O banco separado de episódios complementa somente ID do Hikari Player, áudio e thumbnail.
+ * - Para visitantes não administradores, remove fontes e IDs de reprodução de episódios não publicados.
+ * - Usa cache L1 (RAM) e L2 (Redis com fence) + singleflight para resultados públicos sanitizados,
+ *   sem depender de replicação do Admin para o CORE 1.
  */
 export async function executeGetWatchCatalogEpisodes(
   animeId: string,
@@ -1183,11 +1183,12 @@ export async function executeGetWatchCatalogEpisodes(
     > | null = null;
 
     try {
+      const sql = options?.sqlOverride ?? (await getHikariAdminSql());
       const {
         getServerPublicVisibilityContext,
         getAliasesForCanonicalFromVisibility,
       } = await import("@/lib/public-visibility-server");
-      visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      visCtx = await getServerPublicVisibilityContext(sql, { redisOverride });
       resolvedVisEpoch = getSharedPublicVisibilityEpoch();
       if (isPubliclyBlockedId(cleanId, visCtx)) {
         return { animeId: cleanId, seasons: [], episodes: [] };
@@ -1274,10 +1275,8 @@ export async function executeGetWatchCatalogEpisodes(
 
     try {
       const dbStart = performance.now();
-      if (!options?.sqlOverride && isLegacyCoreDisabled()) {
-        return { animeId: cleanId, seasons: [], episodes: [] };
-      }
-      const sql = options?.sqlOverride ?? (await getSql());
+      // O feed e a publicação usam o PostgreSQL do Admin; ler CORE 1 aqui
+      // deixava o episódio visível no início, mas inexistente para o /watch.
       const candidateIds = [...knownAliasIds];
       let canonicalAnimeId = cleanId;
 
