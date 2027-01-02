@@ -115,7 +115,7 @@ export const episodePostSchema = z
       })
       .optional()
       .nullable(),
-    published: z.boolean().default(false),
+    published: z.boolean().optional(),
     replaceSources: z.boolean().optional().default(false),
     replaceThumbnail: z.boolean().optional().default(false),
     animeTitle: z.string().max(255).optional().nullable(),
@@ -2699,7 +2699,7 @@ export async function persistEpisode(
     ...(episode.recentBadges !== undefined
       ? { recentBadges: normalizeAnimeRecentBadges(episode.recentBadges) }
       : {}),
-    published: isPublished,
+    ...(episode.published !== undefined ? { published: isPublished } : {}),
     replaceSources: true,
     replaceThumbnail: shouldReplaceThumbnail,
     animeTitle: animeTitle || null,
