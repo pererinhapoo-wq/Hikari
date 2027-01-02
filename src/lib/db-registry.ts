@@ -286,6 +286,21 @@ export function readDatabaseEnvUrl(
   return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 }
 
+function useNeonPooledEndpoint(connectionString: string): string {
+  try {
+    const url = new URL(connectionString);
+    const labels = url.hostname.split(".");
+    const endpoint = labels[0];
+    if (endpoint?.startsWith("ep-") && !endpoint.endsWith("-pooler")) {
+      labels[0] = `${endpoint}-pooler`;
+      url.hostname = labels.join(".");
+    }
+    return url.toString();
+  } catch {
+    return connectionString;
+  }
+}
+
 export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
   if (typeof window !== "undefined") {
     throw new Error(
@@ -294,7 +309,10 @@ export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
   }
 
   const spec = getDatabaseSpec(id);
-  const connectionString = readDatabaseEnvUrl(id);
+  const rawConnectionString = readDatabaseEnvUrl(id);
+  const connectionString = id === "coreCatalog" && rawConnectionString
+    ? useNeonPooledEndpoint(rawConnectionString)
+    : rawConnectionString;
   if (!connectionString) {
     throw new DatabaseConfigurationError(
       `${spec.envVar} não está configurada. A conexão com o banco "${spec.label}" requer ${spec.envVar} (sem fallback silencioso entre bancos).`,
@@ -312,7 +330,7 @@ export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
   return toSql(async <T>(text: string, params: unknown[]) => {
     const client = new Client({
       connectionString,
-      connectionTimeoutMillis: 8000,
+      connectionTimeoutMillis: 30000,
       query_timeout: 12000,
       statement_timeout: 10000,
       keepAlive: false,
