@@ -3764,7 +3764,7 @@ function AnimePageContent({
                     activeMobileBannerState?.initialObjectPosition ?? "50% 24%",
                 }}
                 className={cn(
-                  "size-full object-cover object-center sm:!object-center",
+                  "size-full object-cover max-sm:object-contain max-sm:!object-top object-center sm:!object-center",
                   !effectiveMobileSourceUrl && "max-sm:hidden",
                   !validDesktopBannerUrl && "sm:hidden",
                 )}
