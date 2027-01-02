@@ -617,18 +617,23 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      const visCtx = await getServerPublicVisibilityContext(options?.sqlOverride, {
-        redisOverride,
-        sourceOverride: activeSource,
-        allowNeonFallback: activeSource !== "turso",
-      });
-      const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
-      const fetchStartedAt = Date.now();
-      let result: HomeEpisodesResult;
       const adminDatabase = !options?.sqlOverride
         ? await loadHikariAdminDatabase()
         : null;
-      if (adminDatabase?.isHikariAdminDatabaseEnabled()) {
+      const useAdminEpisodeSource = Boolean(
+        adminDatabase?.isHikariAdminDatabaseEnabled(),
+      );
+      const visCtx = useAdminEpisodeSource
+        ? undefined
+        : await getServerPublicVisibilityContext(options?.sqlOverride, {
+            redisOverride,
+            sourceOverride: activeSource,
+            allowNeonFallback: activeSource !== "turso",
+          });
+      const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
+      const fetchStartedAt = Date.now();
+      let result: HomeEpisodesResult;
+      if (useAdminEpisodeSource && adminDatabase) {
         const dbStart = performance.now();
         const adminSql = await adminDatabase.getHikariAdminSql();
         const adminVisCtx = await getServerPublicVisibilityContext(adminSql);
