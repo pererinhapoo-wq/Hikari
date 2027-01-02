@@ -79,7 +79,7 @@ function imageExtension(contentType: string): string | null {
 
 /**
  * Transfere uma imagem hospedada no Kitsu para a conta exclusiva do catálogo.
- * É chamada somente pelo fluxo autenticado de gravação do Admin; nunca pelo site público.
+ * Executada somente no servidor TanStack Start; nunca pelo navegador.
  */
 export async function persistKitsuCatalogImage(
   sourceUrl: string | null | undefined,
