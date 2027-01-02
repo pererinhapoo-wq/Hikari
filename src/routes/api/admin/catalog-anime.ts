@@ -44,7 +44,6 @@ export interface CatalogAnimeAdminDeps {
   envOverride?: CatalogFeatureFlagEnv;
   executeUpsert?: typeof executeAdminUpsertCatalogAnime;
   executeArchive?: typeof executeAdminArchiveCatalogAnime;
-  saveKitsuAnimeMetadata?: typeof import("@/lib/turso-catalog-admin.server").saveKitsuAnimeMetadataToTurso;
   redisOverride?: RedisEvalClient | null;
   withTransactionOverride?: typeof withHikariAdminTransaction;
   withEpisodeTransactionOverride?: typeof withEpisodeTransaction;
@@ -195,114 +194,28 @@ export async function handlePostCatalogAnime(
       data.showInRecentExplicitlyEdited === true &&
       typeof data.showInRecent === "boolean";
 
-    // Importação explícita do Kitsu é persistida diretamente no hikari-catalog.
-    // Não consultar nem gravar no PostgreSQL Admin neste caminho: ele continua
-    // reservado aos registros administrativos legados e às demais operações do Admin.
+    // Kitsu fornece apenas os metadados externos. A identidade física é sempre
+    // um UUID gerado pelo Hikari e o registro é persistido no PostgreSQL Admin.
     const isKitsuCatalogImport =
       data.kitsuCatalogImport === true ||
       (data.id.startsWith("kitsu-") && Number.isSafeInteger(data.kitsuId) && Number(data.kitsuId) > 0);
-    if (isKitsuCatalogImport) {
-      try {
-        const saveKitsuAnimeMetadata =
-          deps?.saveKitsuAnimeMetadata ??
-          (await import("@/lib/turso-catalog-admin.server")).saveKitsuAnimeMetadataToTurso;
-        const result = await saveKitsuAnimeMetadata(data);
-        let adminSelectionSaved = false;
-        if (hasShowInRecentWrite) {
-          try {
-            await (deps?.executeUpsert ?? executeAdminUpsertCatalogAnime)(
-              { ...data, id: result.animeId },
-              {
-                ...(deps?.redisOverride !== undefined
-                  ? { redisOverride: deps.redisOverride }
-                  : {}),
-                ...(deps?.withTransactionOverride
-                  ? { withTransactionOverride: deps.withTransactionOverride }
-                  : {}),
-              },
-            );
-            adminSelectionSaved = true;
-          } catch (adminError) {
-            console.error(
-              "[api/admin/catalog-anime] Anime Kitsu salvo no Turso, mas a seleção do Admin falhou:",
-              adminError,
-            );
-            return Response.json(
-              {
-                error: "O anime foi salvo no hikari-catalog, mas não foi possível confirmar a seleção no PostgreSQL administrativo.",
-                code: "ADMIN_RECENT_WRITE_FAILED",
-                tursoCommitted: true,
-                adminCommitted: false,
-                animeId: result.animeId,
-              },
-              { status: 503 },
-            );
-          }
-        }
-        // A gravação já foi confirmada no hikari-catalog. Falha de cache não
-        // pode transformar um commit concluído em HTTP 500 e induzir reenvio.
-        let cacheInvalidation;
-        try {
-          cacheInvalidation = await invalidateCatalogIndexAsync(
-            deps?.redisOverride,
-            "turso",
-          );
-        } catch (cacheError) {
-          console.warn(
-            "[api/admin/catalog-anime] Anime Kitsu salvo; invalidação de cache pendente:",
-            cacheError instanceof Error ? cacheError.message : cacheError,
-          );
-          cacheInvalidation = { ok: false, pending: true };
-        }
-        let recentCacheInvalidation;
-        if (adminSelectionSaved) {
-          recentCacheInvalidation = await invalidateHomeRecentlyAddedAllScopesAsync(
-            deps?.redisOverride,
-          );
-        }
-        return Response.json({
-          ok: true,
-          neonCommitted: false,
-          tursoCommitted: true,
-          ...(adminSelectionSaved
-            ? { adminCommitted: true, showInRecent: data.showInRecent }
-            : {}),
-          ...(recentCacheInvalidation
-            ? { recentCacheInvalidation }
-            : {}),
-          animeId: result.animeId,
-          reusedOriginalId: result.reusedOriginalId,
-          matchedBy: result.reusedOriginalId ? "external_id" : "kitsu_id",
-          aliases: [result.animeId],
-          cover: result.cover,
-          banner: result.banner,
-          updatedAt: result.updatedAt,
-          cacheInvalidation,
-          adminId,
-        });
-      } catch (tursoError) {
-        console.error(
-          "[api/admin/catalog-anime] Falha ao gravar novo anime Kitsu no hikari-catalog:",
-          tursoError,
-        );
-        return Response.json(
-          {
-            error: tursoError instanceof Error
-              ? tursoError.message
-              : "Não foi possível gravar o anime no hikari-catalog.",
-            code: "TURSO_CATALOG_WRITE_FAILED",
-            neonCommitted: false,
-            tursoCommitted: false,
-          },
-          { status: 503 },
-        );
-      }
+
+    if (isKitsuCatalogImport && (!Number.isSafeInteger(data.kitsuId) || Number(data.kitsuId) <= 0)) {
+      return Response.json(
+        { error: "A importação Kitsu exige um kitsuId válido.", code: "INVALID_KITSU_ID" },
+        { status: 400 },
+      );
     }
 
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.id);
+    const adminData = isKitsuCatalogImport
+      ? { ...data, id: isUuid ? data.id : crypto.randomUUID() }
+      : data;
+
     const corePayload = hasShowInRecentWrite
-      ? data
+      ? adminData
       : {
-          ...data,
+          ...adminData,
           showInRecent: undefined,
           showInRecentExplicitlyEdited: false,
         };
@@ -352,7 +265,7 @@ export async function handlePostCatalogAnime(
       ? await triggerSync({
           trigger: "admin_anime_post",
           request,
-          animeIds: [result.animeId, data.id, ...(result.aliases ?? [])],
+          animeIds: [result.animeId, adminData.id, ...(result.aliases ?? [])],
           syncOptions: deps?.envOverride
             ? { envOverride: deps.envOverride }
             : undefined,
