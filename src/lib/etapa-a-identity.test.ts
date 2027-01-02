@@ -656,4 +656,32 @@ describe("Hikari Etapa A — Anime Identity & Duplication Prevention Suite", () 
     assert.equal(rows.length, 0, "Importação conflitante não deve criar registro nem transferir a identidade legada.");
   });
 
+  it("Teste 23 — Importação Kitsu com variante dublada incompatível não lança ReferenceError", async () => {
+    const sql = await getSql();
+    const kitsuId = 9900023;
+    const hikariId = "123e4567-e89b-42d3-a456-426614174023";
+
+    await executeAdminUpsertCatalogAnime({
+      id: "kitsu-dubbed-regression-23",
+      title: "Kitsu Dubbed Regression Anime (Dublado)",
+      format: "TV",
+      year: 2026,
+      kitsuId,
+    });
+
+    const resolution = await resolveReregistrationTargetId(sql, {
+      requestedId: hikariId,
+      kitsuCatalogImport: true,
+      kitsuId,
+      title: "Kitsu Dubbed Regression Anime",
+      format: "TV",
+      year: 2026,
+      isDubbed: false,
+    });
+
+    assert.equal(resolution.targetId, hikariId);
+    assert.equal(resolution.matchedBy, "new");
+  });
+
 });
+
