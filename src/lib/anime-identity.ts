@@ -64,6 +64,8 @@ export type IdentityMatchInput = {
   isDubbed?: boolean | null;
   duplicateOfId?: string | null;
   duplicate_of_id?: string | null;
+  /** Kitsu import treats Kitsu ID as the authoritative external identity. */
+  kitsuCatalogImport?: boolean;
 };
 
 export type CanonicalLookupResult = {
@@ -995,6 +997,53 @@ async function findMatchingTombstoneAliasesDetailed(
   const malId = parsePositiveIntId(input.malId);
   const kitsuId = parsePositiveIntId(input.kitsuId);
   const normTitles = collectNormalizedTitles(input);
+
+  // Explicit Kitsu imports must never be captured by AniList/MAL IDs or title matches.
+  // Reuse only an active row with the exact Kitsu ID; otherwise keep the incoming Hikari UUID.
+  if (input.kitsuCatalogImport && kitsuId !== null) {
+    const kitsuRows = await sql<CatalogAnimeIdentityRow>`
+      SELECT "id", "title", "anilistId", "malId", "kitsuId",
+             "titleRomaji", "titleEnglish", "titleNative",
+             "cover", "banner", "synopsis", "format", "status",
+             "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+             "country_of_origin", "duplicate_of_id"
+      FROM "catalog_anime"
+      WHERE "kitsuId" = ${kitsuId}
+        AND "archived_at" IS NULL
+      LIMIT 2
+    `;
+    const compatibleKitsuRows = kitsuRows.filter((row) => rowIsDubbed(row) === isDubbed);
+    if (compatibleKitsuRows.length === 1) {
+      const row = compatibleKitsuRows[0]!;
+      return {
+        targetId: row.id,
+        reusedOriginalId: row.id !== requestedId,
+        matchedBy: "active_external",
+        sourceOldIds: [],
+        mergedEpisodeHistory: parseEpisodeHistoryArray(row.episode_history),
+      };
+    }
+    if (compatibleKitsuRows.length > 1) {
+      return {
+        targetId: requestedId || `local-${crypto.randomUUID()}`,
+        reusedOriginalId: false,
+        matchedBy: "new",
+        sourceOldIds: [],
+        mergedEpisodeHistory: [],
+        ambiguous: true,
+        conflictingCandidateIds: compatibleKitsuRows.map((row) => row.id),
+      };
+    }
+    return {
+      targetId: requestedId && requestedId.toLowerCase() !== "new"
+        ? requestedId
+        : crypto.randomUUID(),
+      reusedOriginalId: false,
+      matchedBy: "new",
+      sourceOldIds: [],
+      mergedEpisodeHistory: [],
+    };
+  }
   const inputDubbed = inferIsDubbedFromTitles(input);
 
   const tombstones = await sql<CatalogAnimeIdAliasRow>`
