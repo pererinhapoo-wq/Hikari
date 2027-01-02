@@ -3707,6 +3707,21 @@ function AnimePageContent({
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#151126]/75 via-[#0d0b18]/65 to-bg" />
             </>
           ) : null}
+          {effectiveMobileSourceUrl ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 overflow-hidden sm:hidden"
+            >
+              <img
+                src={anilistImage(effectiveMobileSourceUrl, 640)}
+                alt=""
+                loading="eager"
+                decoding="async"
+                className="size-full scale-110 object-cover object-center blur-2xl opacity-65"
+              />
+              <div className="absolute inset-0 bg-[#080710]/35" />
+            </div>
+          ) : null}
           {shouldRenderPicture ? (
             <picture
               key={`picture-${anime.id}-${validDesktopBannerUrl ?? "none"}-${effectiveMobileSourceUrl ?? "none"}`}
@@ -3764,7 +3779,7 @@ function AnimePageContent({
                     activeMobileBannerState?.initialObjectPosition ?? "50% 24%",
                 }}
                 className={cn(
-                  "size-full object-cover object-center sm:!object-center",
+                  "size-full object-contain object-center sm:!object-cover sm:!object-center",
                   !effectiveMobileSourceUrl && "max-sm:hidden",
                   !validDesktopBannerUrl && "sm:hidden",
                 )}
