@@ -160,6 +160,20 @@ async function resolveCanonicalAnimeRecord(
     }
   }
 
+  // Um UUID Hikari fornecido pela página é a identidade canônica.
+  // Nunca substituí-lo por um ID legado encontrado via Kitsu/MAL/AniList.
+  const isHikariUuid = Boolean(
+    cleanId && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(cleanId),
+  );
+  if (cleanId && isHikariUuid) {
+    return {
+      id: cleanId,
+      kitsuId: input.kitsuId,
+      malId: input.malId,
+      anilistId: input.anilistId,
+    };
+  }
+
   if (catalogClient) {
     const lookupChecks: Array<{ col: "kitsuId" | "malId" | "anilistId"; val: number }> = [];
     if (input.kitsuId && input.kitsuId > 0) lookupChecks.push({ col: "kitsuId", val: input.kitsuId });
