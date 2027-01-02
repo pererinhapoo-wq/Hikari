@@ -153,7 +153,7 @@ function setServerCatalogEpisodesRamCache(
 
 const WATCH_CATALOG_EPISODES_L1_TTL_MS = 60 * 1000; // 60s por instância (somente público sanitizado)
 const WATCH_CATALOG_EPISODES_L1_MAX_ENTRIES = 300;
-const WATCH_CATALOG_EPISODES_REDIS_KEY_PREFIX = "hikari:watch:episodes:public:v1:";
+const WATCH_CATALOG_EPISODES_REDIS_KEY_PREFIX = "hikari:watch:episodes:public:v2:";
 const WATCH_CATALOG_EPISODES_REDIS_TTL_SEC = 120; // 120s compatível com as invalidações existentes
 const serverWatchCatalogEpisodesCache = new Map<
   string,
