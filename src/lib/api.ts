@@ -46,6 +46,7 @@ import {
 import { invalidateAnimeSearchCache } from "@/lib/search-client-cache";
 import { normalizeSearchResult } from "@/lib/search-result-normalization";
 import { selectRecentKitsuTrending } from "@/lib/home-kitsu-trending";
+import { fetchKitsuPublicJson } from "@/lib/kitsu-import/kitsu-public-cache.server";
 
 import {
   getEmergencyFallbackCatalog,
@@ -6085,8 +6086,8 @@ async function _fetchHomeFromJikan(): Promise<HomeCatalog> {
   };
 }
 
-async function kitsuFetch<T>(_path: string): Promise<T> {
-  throw new Error("A API pública do Kitsu está desativada no Hikari.");
+async function kitsuFetch<T>(path: string): Promise<T> {
+  return fetchKitsuPublicJson<T>(path);
 }
 
 type KitsuAnimeItem = {
@@ -6223,22 +6224,16 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     data?: KitsuAnimeItem[];
   };
 
-  const [trending, popularPages, seasonList] = await Promise.all([
-    kitsuFetch<KitsuList>("/trending/anime?limit=20").catch(() => ({ data: [] })),
-    Promise.all(
-      [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240, 260, 280, 300].map((offset) =>
-        kitsuFetch<KitsuList>(
-          `/anime?sort=-userCount&page[limit]=20&page[offset]=${offset}`,
-        ).catch(() => ({ data: [] })),
-      ),
-    ),
-    kitsuFetch<KitsuList>(
-      `/anime?filter[season]=${season.toLowerCase()}&filter[seasonYear]=${year}&sort=-userCount&page[limit]=18`,
-    ).catch(() => ({ data: [] })),
-  ]);
-  const popular: KitsuList = {
-    data: popularPages.flatMap((page) => page.data ?? []),
-  };
+  // Três conjuntos pequenos e cacheados: sem varrer 16 páginas populares
+  // em paralelo na reconstrução da Home.
+  const trending = await kitsuFetch<KitsuList>("/trending/anime?limit=20")
+    .catch(() => ({ data: [] as KitsuAnimeItem[] }));
+  const popular = await kitsuFetch<KitsuList>(
+    "/anime?sort=-userCount&page[limit]=20&page[offset]=0",
+  ).catch(() => ({ data: [] as KitsuAnimeItem[] }));
+  const seasonList = await kitsuFetch<KitsuList>(
+    `/anime?filter[season]=${season.toLowerCase()}&filter[seasonYear]=${year}&sort=-userCount&page[limit]=18`,
+  ).catch(() => ({ data: [] as KitsuAnimeItem[] }));
 
   // Em Alta usa os resultados recentes do Kitsu sem filtragem do catálogo local.
   const trendingItems = (trending.data ?? []).map(mapKitsuSlim);
