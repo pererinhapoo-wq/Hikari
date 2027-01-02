@@ -8502,6 +8502,7 @@ export async function executeFetchAnimeDetail(
             resolvedPreAliases = await resolveCatalogDetailAliasesForId(id, {
               visCtx: initialVisCtx,
               redisOverride,
+              skipCatalogIndex: id.startsWith("local-"),
             });
           } catch {
             resolvedPreAliases = [id];
@@ -8716,9 +8717,10 @@ export async function executeFetchAnimeDetail(
             "@/lib/catalog-server-overlay.server"
           );
           preAliases = await resolveCatalogDetailAliasesForId(id, {
-            visCtx: initialVisCtx,
-            redisOverride,
-          });
+              visCtx: initialVisCtx,
+              redisOverride,
+              skipCatalogIndex: id.startsWith("local-"),
+            });
         } catch {
           preAliases = [id];
         }
@@ -9600,9 +9602,10 @@ export async function executeFetchAnimeDetail(
           "@/lib/catalog-server-overlay.server"
         );
         preAliases = await resolveCatalogDetailAliasesForId(id, {
-          visCtx: initialVisCtx,
-          redisOverride,
-        });
+              visCtx: initialVisCtx,
+              redisOverride,
+              skipCatalogIndex: id.startsWith("local-"),
+            });
       } catch {
         preAliases = [id];
       }
