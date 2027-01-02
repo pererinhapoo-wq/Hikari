@@ -7368,7 +7368,8 @@ export async function executeSearchCatalog(
   } catch {
     return {
       ...safeResult,
-      items: visibleCachedItems,
+      items: [],
+      hasNext: false,
     };
   }
 }
@@ -10403,12 +10404,8 @@ export async function executeBrowseCatalog(
       excludeMatched: true,
     });
     if (data.section === "season") {
-      if (page === 1 && !genre) {
-        overlaid = await appendCurrentSeasonDbItems(overlaid, season, year, {
-          visCtx,
-          redisOverride: options?.redisOverride,
-        });
-      }
+      // A exploração Kitsu deve conter apenas títulos ausentes do Admin.
+      // Não anexar registros locais da temporada a esta lista.
       overlaid = overlaid.filter((item) =>
         matchesAnimeSeasonYear(item, season, year),
       );
@@ -10434,12 +10431,8 @@ export async function executeBrowseCatalog(
   } catch {
     return {
       ...result,
-      items:
-        data.section === "season"
-          ? visibleItems.filter((item) =>
-              matchesAnimeSeasonYear(item, season, year),
-            )
-          : visibleItems,
+      items: [],
+      hasNext: false,
     };
   }
 }
