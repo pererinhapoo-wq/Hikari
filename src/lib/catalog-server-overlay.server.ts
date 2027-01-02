@@ -1250,6 +1250,7 @@ export async function applyDbCatalogOverlayToSlimList(
   // Fluxos explicitamente integrados ao Kitsu Global podem manter resultados
   // externos não cadastrados, sempre respeitando o contexto de visibilidade.
   if (!index) {
+    if (excludeMatched) return [];
     if (includeBlocked) {
       return items.map((item) => ({
         ...item,
