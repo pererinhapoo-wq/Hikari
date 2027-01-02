@@ -10507,11 +10507,10 @@ export async function executeBrowseCatalog(
       visCtx,
       redisOverride: options?.redisOverride,
       includeUnmatched: true,
-      excludeMatched: true,
     });
     if (data.section === "season") {
-      // A exploração Kitsu deve conter apenas títulos ausentes do Admin.
-      // Não anexar registros locais da temporada a esta lista.
+      // Títulos já cadastrados no Admin permanecem visíveis e recebem os
+      // metadados canônicos do banco; o overlay também evita duplicá-los.
       overlaid = overlaid.filter((item) =>
         matchesAnimeSeasonYear(item, season, year),
       );
