@@ -632,11 +632,11 @@ export async function queryHomeRecentlyAddedFromDb(
   }
 }
 
-async function resolveAdminShowInRecentState(): Promise<ShowInRecentAuthoritativeState> {
-  if (!isHikariAdminDatabaseEnabled()) {
+async function resolveAdminShowInRecentState(sqlOverride?: Sql): Promise<ShowInRecentAuthoritativeState> {
+  if (!sqlOverride && !isHikariAdminDatabaseEnabled()) {
     throw new Error("HIKARI_ADMIN_DATABASE_URL não está habilitado para Recém-Adicionados.");
   }
-  const adminSql = await getHikariAdminSql();
+  const adminSql = sqlOverride ?? (await getHikariAdminSql());
   const rows = await adminSql.query<{ id: string; showInRecent: unknown }>(
     `SELECT "id", "show_in_recent" AS "showInRecent"
      FROM "catalog_anime"
@@ -682,7 +682,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       authState = legacyAuth.state;
     } else {
       catalogSqlOverride = catalogSqlOverride ?? (await getHikariAdminSql());
-      authState = await resolveAdminShowInRecentState();
+      authState = await resolveAdminShowInRecentState(catalogSqlOverride);
     }
   } catch (error) {
     return {
@@ -870,7 +870,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
           options?.episodeSqlOverride,
           authState,
         );
-      }
 
       if (
         result.status !== "error" &&
