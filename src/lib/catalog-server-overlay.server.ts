@@ -1678,6 +1678,74 @@ async function buildLocalAnimeFromDb(
     // Episódios Turso são opcionais: uma falha nessa leitura não pode
     // impedir a abertura dos detalhes do anime carregados pelo Neon CORE.
     const episodeData = await (async () => {
+      if (options?.sqlOverride) {
+        // Quando o detalhe foi resolvido pelo PostgreSQL Admin, temporadas e
+        // episódios também devem vir do Admin. Não consultar Turso/CORE nesse fluxo.
+        const [adminSeasons, adminEpisodes] = await Promise.all([
+          options.sqlOverride.query<{
+            number: number;
+            title: string | null;
+          }>(
+            `SELECT "number", "title"
+             FROM "catalog_season"
+             WHERE "animeId" = $1
+             ORDER BY "number" ASC;`,
+            [row.id],
+          ),
+          options.sqlOverride.query<{
+            id: string;
+            seasonNumber: number;
+            number: number;
+            title: string | null;
+            thumbnail: string | null;
+            duration: string | null;
+            synopsis: string | null;
+            videoUrl: string | null;
+            videoUrl2: string | null;
+            videoUrl3: string | null;
+            videoUrl4: string | null;
+            videoUrl5: string | null;
+            hikariPlayerEpisodeId: string | null;
+            audio: string | null;
+            published: boolean;
+            publishedAt: Date | string | null;
+            createdAt: Date | string | null;
+            badgeLancamento: boolean;
+            badgeNovo: boolean;
+            badgeFinal: boolean;
+          }>(
+            `SELECT
+               "id", "seasonNumber", "number", "title", "thumbnail",
+               "duration", "synopsis", "videoUrl", "videoUrl2", "videoUrl3",
+               "videoUrl4", "videoUrl5",
+               "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+               "audio", "published", "publishedAt", "createdAt",
+               "badge_lancamento" AS "badgeLancamento",
+               "badge_novo" AS "badgeNovo",
+               "badge_final" AS "badgeFinal"
+             FROM "catalog_episode"
+             WHERE "animeId" = $1 AND "published" = TRUE
+             ORDER BY "seasonNumber" ASC, "number" ASC, "createdAt" ASC;`,
+            [row.id],
+          ),
+        ]);
+        return {
+          seasons: adminSeasons,
+          episodes: adminEpisodes.map((episode) => ({
+            ...episode,
+            hasValidDubSource:
+              episode.audio === "dub" &&
+              Boolean(
+                episode.videoUrl ||
+                  episode.videoUrl2 ||
+                  episode.videoUrl3 ||
+                  episode.videoUrl4 ||
+                  episode.videoUrl5,
+              ),
+          })),
+        };
+      }
+
       try {
         const { getTursoPublishedEpisodesByCanonicalAnimeId } = await import(
           "@/lib/turso-catalog-read.server"
