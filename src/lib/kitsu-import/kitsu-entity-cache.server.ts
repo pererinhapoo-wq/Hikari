@@ -1,9 +1,16 @@
 import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 
 const CACHE_TTL_DAYS = 30;
-const GATE_LEASE_MINUTES = 10;
-const GATE_WAIT_MS = 60_000;
+const GATE_LEASE_MINUTES = 15;
+const GATE_WAIT_MS = 20_000;
 const POLL_INTERVAL_MS = 1_000;
+
+export class KitsuApiGateBusyError extends Error {
+  constructor() {
+    super("O importador Kitsu está ocupado. Aguarde um momento e tente novamente.");
+    this.name = "KitsuApiGateBusyError";
+  }
+}
 
 export class KitsuAnimeNotFoundError extends Error {
   constructor() {
@@ -102,7 +109,7 @@ export async function getOrFetchKitsuEntityBundle(
   }
 
   if (!acquired) {
-    throw new Error("O importador Kitsu está ocupado. Aguarde um momento e tente novamente.");
+    throw new KitsuApiGateBusyError();
   }
 
   try {
