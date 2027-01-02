@@ -804,7 +804,8 @@ function SearchPage() {
 
     const q = draft.trim();
 
-    if (q.length > 0 && q.length < 2) {
+    // Evita chamadas Kitsu para fragmentos curtos durante a digitação.
+    if (q.length > 0 && q.length < 3) {
       return;
     }
 
@@ -824,7 +825,7 @@ function SearchPage() {
         },
         replace: true,
       });
-    }, 450);
+    }, 1000);
 
     return () => {
       if (animeDebounceTimerRef.current !== null) {
