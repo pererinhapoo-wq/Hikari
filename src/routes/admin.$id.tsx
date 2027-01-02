@@ -3504,7 +3504,8 @@ function AdminEditor() {
           onChange={set}
           onImportAnime={(anime) => {
             pendingKitsuEntitiesImportRef.current = anime.kitsuId;
-            pendingKitsuCatalogImportRef.current = id === "new";
+            // A seleção explícita no Kitsu deve manter a identidade Kitsu também ao editar um anime existente.
+            pendingKitsuCatalogImportRef.current = true;
             setForm((current) => current ? {
               ...current,
               kitsuId: anime.kitsuId,
