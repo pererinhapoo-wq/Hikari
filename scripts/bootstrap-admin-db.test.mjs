@@ -154,6 +154,7 @@ test("migrations/admin/ cria as 11 tabelas-base e as tabelas auxiliares Kitsu, e
       "0006_admin_reports.sql",
       "0007_feedback.sql",
       "0008_kitsu_entity_cache.sql",
+      "0009_kitsu_public_api_cache.sql",
     ]);
 
     const applyFirst = await runBootstrapAdminDb({
@@ -177,6 +178,7 @@ test("migrations/admin/ cria as 11 tabelas-base e as tabelas auxiliares Kitsu, e
       "0006_admin_reports.sql",
       "0007_feedback.sql",
       "0008_kitsu_entity_cache.sql",
+      "0009_kitsu_public_api_cache.sql",
     ]);
 
     // Apenas as 11 tabelas administrativas + _admin_migrations (sem tabelas de auth/social/calendário)
