@@ -3664,6 +3664,8 @@ function AnimePageContent({
     );
   }
 
+  const isKizumonogatariFilm = ["21291", "21399", "21400"].includes(String(anime.id));
+
   const continueTarget =
     isAuthenticated && continueEpisode
       ? continueEpisode
@@ -3680,7 +3682,7 @@ function AnimePageContent({
       <section className="relative z-20 -mx-4 sm:-mx-6">
         <div
           key={`banner-${anime.id}`}
-          className="relative max-sm:aspect-[11/8] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden"
+          className={cn("relative max-sm:aspect-[11/8] sm:h-[22rem] md:h-[26rem] lg:h-[28rem] w-full bg-elevated overflow-hidden", isKizumonogatariFilm && "max-sm:aspect-auto")}
         >
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#151126] via-[#0d0b18] to-bg" />
           {shouldRenderDesktopCoverBlur ? (
@@ -3697,6 +3699,7 @@ function AnimePageContent({
                 decoding="async"
                 className={cn(
                   "size-full object-cover object-center blur-sm scale-110",
+                  isKizumonogatariFilm && "max-sm:hidden",
                   !effectiveMobileSourceUrl &&
                     !isAdminBanner &&
                     !activeMobileBannerState &&
@@ -3712,6 +3715,7 @@ function AnimePageContent({
               key={`picture-${anime.id}-${validDesktopBannerUrl ?? "none"}-${effectiveMobileSourceUrl ?? "none"}`}
               className={cn(
                 "relative block size-full",
+                isKizumonogatariFilm && "max-sm:h-auto max-sm:w-full",
                 !validDesktopBannerUrl && "sm:hidden",
                 !effectiveMobileSourceUrl && "max-sm:hidden",
               )}
@@ -3765,6 +3769,7 @@ function AnimePageContent({
                 }}
                 className={cn(
                   "size-full object-cover max-sm:object-contain max-sm:!object-top object-center sm:!object-center",
+                  isKizumonogatariFilm && "max-sm:h-auto max-sm:w-full max-sm:object-[initial]",
                   !effectiveMobileSourceUrl && "max-sm:hidden",
                   !validDesktopBannerUrl && "sm:hidden",
                 )}
