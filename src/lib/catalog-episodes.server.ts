@@ -889,7 +889,7 @@ export async function executeGetCatalogEpisodes(
 
       const candidateIds = [...knownAliasIds];
       try {
-        const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+        const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId, { includeUserSnapshotFallback: false });
         for (const c of candidateInfo.candidateIds) {
           if (c && !candidateIds.includes(c)) {
             candidateIds.push(c);
