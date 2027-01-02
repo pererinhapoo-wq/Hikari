@@ -136,6 +136,34 @@ async function fetchKitsuJson<T>(path: string, token: string): Promise<T> {
   return (await response.json()) as T;
 }
 
+function hasExpiredSignedKitsuMediaUrl(value: unknown): boolean {
+  const inspect = (candidate: unknown): boolean => {
+    if (typeof candidate === "string") {
+      if (!candidate.includes("X-Amz-Signature")) return false;
+      try {
+        const url = new URL(candidate);
+        const date = url.searchParams.get("X-Amz-Date") ?? "";
+        const expires = Number(url.searchParams.get("X-Amz-Expires"));
+        const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(date);
+        if (!match || !Number.isFinite(expires) || expires <= 0) return true;
+        const signedAt = Date.UTC(
+          Number(match[1]), Number(match[2]) - 1, Number(match[3]),
+          Number(match[4]), Number(match[5]), Number(match[6]),
+        );
+        return Date.now() >= signedAt + expires * 1000 - 30_000;
+      } catch {
+        return true;
+      }
+    }
+    if (Array.isArray(candidate)) return candidate.some(inspect);
+    if (candidate && typeof candidate === "object") {
+      return Object.values(candidate as Record<string, unknown>).some(inspect);
+    }
+    return false;
+  };
+  return inspect(value);
+}
+
 /**
  * Cache público compartilhado no PostgreSQL Admin. Só faz chamadas externas
  * após obter o gate global; em falhas, devolve dados stale quando disponíveis.
@@ -144,7 +172,7 @@ export async function fetchKitsuPublicJson<T>(rawPath: string): Promise<T> {
   if (typeof window !== "undefined") throw new Error("Kitsu público é server-only.");
   const path = cacheKey(rawPath);
   const fresh = await readCache<T>(path, true);
-  if (fresh !== null) return fresh;
+  if (fresh !== null && !hasExpiredSignedKitsuMediaUrl(fresh)) return fresh;
 
   const stale = await readCache<T>(path, false);
   const token = crypto.randomUUID();
@@ -155,7 +183,9 @@ export async function fetchKitsuPublicJson<T>(rawPath: string): Promise<T> {
     acquired = await acquireGate(token);
     if (!acquired) {
       const appeared = await readCache<T>(path, true);
-      if (appeared !== null) return appeared;
+      if (appeared !== null && !hasExpiredSignedKitsuMediaUrl(appeared)) {
+        return appeared;
+      }
       await sleep(POLL_MS);
     }
   }
@@ -166,7 +196,9 @@ export async function fetchKitsuPublicJson<T>(rawPath: string): Promise<T> {
 
   try {
     const secondRead = await readCache<T>(path, true);
-    if (secondRead !== null) return secondRead;
+    if (secondRead !== null && !hasExpiredSignedKitsuMediaUrl(secondRead)) {
+      return secondRead;
+    }
 
     try {
       const payload = await fetchKitsuJson<T>(path, token);
