@@ -5,7 +5,6 @@ import {
 } from "@/lib/entity-works.functions";
 
 const TENRAI_API = "https://api.tenrai.org/v1";
-const KITSU_API = "https://kitsu.io/api/edge";
 
 export interface StudioWorkAnime {
   id: string;
@@ -486,70 +485,16 @@ async function resolveTenraiPersonId(name: string): Promise<number | null> {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-async function mapMalAnimeToKitsu(malId: number): Promise<StudioWorkAnime | null> {
-  const params = new URLSearchParams({
-    "filter[externalSite]": "myanimelist/anime",
-    "filter[externalId]": String(malId),
-    include: "item",
-  });
-  const json = await fetchPublicJson(`${KITSU_API}/mappings?${params}`);
-  const mapping = Array.isArray(json?.data) ? json.data.find((row: any) =>
-    row?.attributes?.externalSite === "myanimelist/anime" &&
-    String(row?.attributes?.externalId) === String(malId) &&
-    row?.relationships?.item?.data?.type === "anime",
-  ) : null;
-  const kitsuId = String(mapping?.relationships?.item?.data?.id ?? "");
-  if (!kitsuId) return null;
-
-  const included = Array.isArray(json?.included) ? json.included : [];
-  let anime = included.find((row: any) =>
-    row?.type === "anime" && String(row?.id) === kitsuId,
-  );
-  if (!anime) {
-    const detail = await fetchPublicJson(`${KITSU_API}/anime/${encodeURIComponent(kitsuId)}`);
-    anime = detail?.data?.type === "anime" ? detail.data : null;
-  }
-  if (!anime) return null;
-
-  const attrs = anime.attributes ?? {};
-  const titles = attrs.titles ?? {};
-  const poster = attrs.posterImage ?? {};
-  const title = String(
-    attrs.canonicalTitle || titles.en || titles.en_jp || titles.ja_jp || "Anime",
-  ).trim();
-  const yearValue = attrs.startDate ? Number(String(attrs.startDate).slice(0, 4)) : null;
-
-  return {
-    id: kitsuId,
-    title,
-    cover: poster.large || poster.medium || poster.small || poster.original || null,
-    format: attrs.subtype || "Anime",
-    year: Number.isFinite(yearValue) && yearValue! > 0 ? yearValue : null,
-  };
-}
-
+/**
+ * O fallback legado de entidades não consulta a API REST do Kitsu.
+ * O catálogo de personagens/staff vem do hikari-entities; este fallback
+ * permanece sem mapeamento externo quando o runtime local está indisponível.
+ */
 async function mapMalAnimeList<T>(
-  rows: T[],
-  getMalId: (row: T) => unknown,
+  _rows: T[],
+  _getMalId: (row: T) => unknown,
 ): Promise<Map<number, StudioWorkAnime>> {
-  const ids = Array.from(new Set(rows.map((row) => Number(getMalId(row))).filter(
-    (id) => Number.isSafeInteger(id) && id > 0,
-  ))).slice(0, 24);
-  const mapped = new Map<number, StudioWorkAnime>();
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(8, ids.length) }, async () => {
-    while (cursor < ids.length) {
-      const id = ids[cursor++];
-      try {
-        const anime = await mapMalAnimeToKitsu(id);
-        if (anime) mapped.set(id, anime);
-      } catch (error) {
-        console.warn("[entity-works] Falha ao mapear anime MAL para Kitsu:", id, error);
-      }
-    }
-  });
-  await Promise.all(workers);
-  return mapped;
+  return new Map<number, StudioWorkAnime>();
 }
 
 export async function getPersonWorks(
