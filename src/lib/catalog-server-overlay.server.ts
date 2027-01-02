@@ -1462,7 +1462,7 @@ async function buildLocalAnimeFromDb(
       const { buildTursoLocalAnimeById } = await import(
         "@/lib/turso-catalog-read.server"
       );
-      return await buildTursoLocalAnimeById(animeId, {
+      const tursoAnime = await buildTursoLocalAnimeById(animeId, {
         includeBlocked: options?.includeBlocked,
         ...(visCtx ? { visCtx } : {}),
         ...(options?.visitedDuplicateIds
@@ -1472,6 +1472,9 @@ async function buildLocalAnimeFromDb(
           ? { resolveExternalSource: options.resolveExternalSource }
           : {}),
       });
+      // Turso pode estar sem um registro publicado recentemente ou sem o alias local.
+      // Nesse caso, continua para o fallback PostgreSQL CORE + identidade do Admin.
+      if (tursoAnime) return tursoAnime;
     } catch (tursoErr) {
       if (!isTursoSchemaNotReadyError(tursoErr)) {
         throw tursoErr;
